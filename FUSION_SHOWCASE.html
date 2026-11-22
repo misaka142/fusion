@@ -474,7 +474,7 @@
     const REPO_MODULES = [
       { title: '① 核心创新包 supermimic/', sub: 'source/sugar_rl/sugar_rl/supermimic/', files: ['rotations.py：零角安全梯度四元数与行优先 6D 旋转', 'urdf_kinematics.py：纯 PyTorch 29-DoF 可微正向运动学与质心速度递推', 'hoi_task.py：84维状态、123维SE(2)防碰撞特征、890/510维观测、22项奖励+5项软终止', 'networks.py + replay.py + env_bridge.py + trainer.py：世界模型（含delta_rms）、残差掩码Actor、双头Critic与确定性32步BPTT训练主循环'] },
       { title: '② 仿真环境层 tasks/', sub: 'source/sugar_rl/sugar_rl/tasks/', files: ['mdp/commands.py：参考轨迹加载、自适应初始状态池 init_pool、Rollout 采集与 Generator 调用', 'robots/g129dof/：6 个任务在 Refiner / Tracker / Inference 三种模式下的环境配置'] },
-      { title: '③ 扩散大脑包 sugar_il/', sub: 'source/sugar_il/sugar_il/', files: ['generator_state_encoder.py：物体(9D)+指令(36D)+目标(9D)编码为 256D Token', 'generator.py：匈牙利最优传输噪声匹配训练 12层 Transformer + DDIM 16步去噪', 'sugar_il_wrapper.py：10Hz 8步路点 → 50Hz 36帧线性插值外壳'] },
+      { title: '③ 扩散大脑包 sugar_il/', sub: 'source/sugar_il/sugar_il/', files: ['generator_state_encoder.py：物体(9D)+指令(36D)+目标(9D)编码为 256D Token', 'generator.py：独立高斯先验加噪训练 12层 Transformer + DDIM 16步确定性去噪', 'sugar_il_wrapper.py：动态对齐 DDIMScheduler + 10Hz 8步路点 → 50Hz 36帧线性插值外壳'] },
       { title: '④ 本地跨引擎 scripts/sim2sim/', sub: 'scripts/sim2sim/ & tests/', files: ['scene_builder.py：动态生成全6任务对齐的 MuJoCo XML（CAD惯量、转子armature、橡胶手碰撞）', 'policy_runner.py：10Hz+50Hz+500Hz多频闭环控制 + 鼠标实时拖拽绿色目标点', 'tests/：15项核心单元测试 + 6项 MuJoCo Sim2Sim 端到端测试'] }
     ];
     let curRepoIdx = 0;
@@ -498,7 +498,7 @@
       { num: 'Stage 2', short: '物理回放过滤', role: '残酷的牛顿力学筛子', script: 'scripts/supermimic/play.py + process_refiner_rollout.py', input: 'refiner.pt + 原始库 data/<TASK>', process: '1000并行环境实机回放，只保留全程未摔倒未掉物的完整轨迹（SitChair自动抹平初态微抖）', output: 'rollout_datasets/refiner/rl_dataset/' },
       { num: 'Stage 3', short: 'Tracker 训练', role: '蒙眼练功的全身执行小脑', script: 'scripts/supermimic/train.py (--task *-Tracker)', input: '精炼库 rl_dataset + 冻结 refiner.pt + 510维单帧指令与5帧传感器历史', process: '32步想象中同时叠加【世界模型物理奖励 BPTT】与【冻结老师行为克隆蒸馏(1.0线性退火至0.05)】', output: 'ckpts/tracker.pt (510维可部署权重)' },
       { num: 'Stage 4', short: 'Zarr 数据打包', role: '50Hz→10Hz 浓缩装订机', script: 'scripts/supermimic/play.py + process_tracker_rollout.py', input: 'tracker.pt + rl_dataset', process: '采集闭环成功轨迹，按 stride=5 降采样为 10Hz 36维指令标签，首帧补1帧、末帧重复补7帧', output: 'rollout_datasets/tracker/il_dataset (Zarr)' },
-      { num: 'Stage 5', short: 'Generator 训练', role: '看终点画路线的规划大脑', script: 'scripts/sugar_il/train.py', input: 'Zarr 数据库 il_dataset', process: '匈牙利最优传输噪声匹配训练 12 层 8 头动作扩散 Transformer，学会根据物体与目标生成未来 8 步指令', output: 'ckpts/generator.ckpt' },
+      { num: 'Stage 5', short: 'Generator 训练', role: '看终点画路线的规划大脑', script: 'scripts/sugar_il/train.py', input: 'Zarr 数据库 il_dataset', process: '独立高斯先验加噪训练 12 层 8 头动作扩散 Transformer（修复原版跨条件匈牙利配对偏置），根据物体与目标生成未来 8 步指令', output: 'ckpts/generator.ckpt' },
       { num: 'Stage 6', short: '自主闭环 / Sim2Sim', role: '大小脑合体完全体', script: 'run_sim2sim.py 或 supermimic/play.py', input: 'generator.ckpt + tracker.pt (无需 refiner.pt)', process: '每0.4s DDIM 16步去噪插值出36帧50Hz指令 → 50Hz Tracker算关节目标 → 500Hz隐式PD输出力矩', output: '实时3D交互窗口 & 50fps MP4视频' }
     ];
     let curStageIdx = 0;
@@ -770,7 +770,7 @@
       { q: 'Q7：Stage 3 为什么要加冻结 Refiner 的 BC 蒸馏并从 1.0 退火到 0.05？', loc: 'trainer.py', a: '初期借特权老师快速学会全身协同发力，中后期（3500轮）退火至 0.05 释放信息不对称束缚，让世界模型 BPTT 引导盲打学生利用 5 帧历史适应噪声。' },
       { q: 'Q8：怎么保证手写的纯 PyTorch 观测与 IsaacLab 底层一模一样？', loc: 'env_bridge.py', a: '启动时自动步进 2 步并对 890 维特权观测的全部 18 个语义切片执行 <5e-3 最大绝对误差硬断言（实测误差 1e-5 ~ 1e-6）。' },
       { q: 'Q9：为什么采样时前 25% 环境固定跑确定性动作（collect_det_frac=0.25）？', loc: 'trainer.py & commands.py', a: '保护 SUGAR 从第 0 帧拓荒填充自适应初始状态池 init_pool 的前 25% 环境成功率，同时后 75% 加噪探索丰富世界模型分布。' },
-      { q: 'Q10：Stage 5 扩散模型里的 noise_assignment（匈牙利匹配）有什么用？', loc: 'sugar_il/policy/generator.py', a: '在 Batch 内计算轨迹与随机噪声的距离矩阵做最优传输配对再加噪，大幅减少扩散流线交叉，使 16 步 DDIM 采样即可输出平滑指令。' },
+      { q: 'Q10：为什么移除了原版 SUGAR Generator 的匈牙利匹配并修复了 Wrapper 调度器？', loc: 'sugar_il/policy/generator.py & sugar_il_wrapper.py', a: '原版跨不同条件 c 做全局匈牙利配对导致条件噪声先验偏移 E[ε|c]≠0 且破坏 x0⊥ε 假设，Wrapper 又硬编码 DDPMScheduler 混入跳步随机噪声；恢复独立高斯先验与动态 DDIMScheduler 后消除了先验偏移与重规划抖动。' },
       { q: 'Q11：10Hz 扩散大脑是怎么跟 50Hz Tracker 丝滑衔接的？', loc: 'sugar_il_wrapper.py & policy_runner.py', a: '8 个 10Hz 路点经线性插值升频为 36 帧 50Hz 指令序列，并按 20 步（0.4s）滚动时域重规划（RHC）不断刷新缓冲池。' },
       { q: 'Q12：本地 Sim-to-Sim 若误传了 Stage 1 的 refiner.pt 会怎样？', loc: 'scripts/sim2sim/policy_runner.py', a: '检测到 obs_dim=890 != 510 立即报错拦截，因为真实部署不存在未来 8 帧参考真值，部署仅需 generator.ckpt + tracker.pt。' }
     ];

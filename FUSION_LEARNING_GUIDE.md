@@ -152,7 +152,7 @@ D:\robot\rework\fusion\
 │           ├── model/
 │           │   ├── encoder/              # GeneratorStateObsEncoder（把物体、机器人、目标编码成 256 维 Token）
 │           │   └── diffusion/            # TransformerForActionDiffusion（12层8头动作去噪 Transformer）
-│           ├── policy/generator.py       # Generator 主类（含匈牙利噪声最优匹配 noise_assignment 与 DDIM 采样）
+│           ├── policy/generator.py       # Generator 主类（独立高斯先验加噪训练与 DDIM 采样）
 │           ├── workspace/                # 训练循环、Top-K 与原子断点保存管理
 │           └── wrapper/sugar_il_wrapper.py # GeneratorWrapper：供 Stage 6 和 Sim2Sim 调用的 50Hz<->10Hz 插值推理外壳
 │
@@ -225,8 +225,8 @@ D:\robot\rework\fusion\
   2. 上一时刻执行的指令 `last_action` = **36 维** → MLP 编码成 1 个 `256` 维 Token；
   3. （当 `use_target=True`，即 `CarryBox`、`PushBox` 等有明确终点任务时）目标物体在 `torso_link` 下的位置(3) + 6D朝向(6) = **9 维** → MLP 编码成 1 个 `256` 维 Token。
 - **扩散去噪生成**：[Generator](file:///D:/robot/rework/fusion/source/sugar_il/sugar_il/policy/generator.py) 使用 12 层 8 头 `TransformerForActionDiffusion`：
-  - 训练时采用 **匈牙利最优传输噪声匹配（`noise_assignment`）**：在一个 Batch 内用 `scipy.optimize.linear_sum_assignment` 把随机高斯噪声和干净动作轨迹按欧氏距离最小配对后再加噪（借鉴自 $\pi_0$ / Flow Matching 思想，大幅减少扩散路径交叉，加速收敛！），总扩散步数 50 步，预测噪声 $\epsilon$ 的 MSE 损失。
-  - 推理时用 **DDIM 16 步快速采样**，一次输出 `horizon = n_obs_steps(1) + n_action_steps(8) - 1 = 8` 个 10Hz 路点的 36 维指令！
+  - 训练时采用与推理严格同分布的**独立标准高斯噪声采样** $p(\epsilon \mid c) = \mathcal{N}(0, I)$（移除了原版 SUGAR 中跨条件误用匈牙利匹配导致的条件先验偏移），总扩散步数 50 步（余弦 $\beta$ 调度），预测噪声 $\epsilon$ 的 MSE 损失。
+  - 推理时由 `GeneratorWrapper` 动态对齐训练配置的 **`DDIMScheduler`（16 步确定性快速采样）**，一次输出 `horizon = n_obs_steps(1) + n_action_steps(8) - 1 = 8` 个 10Hz 路点的 36 维指令！
 - **吐出什么产物**：高层规划器权重 **`generator.ckpt`**。
 
 ---
@@ -583,11 +583,12 @@ bash train_fusion.sh CarryBox colab_verify 301 512 256 101
   3. `GeneratorWrapper` 立即用一维线性插值将其升采样回 $(8-1)\times 5 + 1 = 36$ 帧 50Hz 指令序列；
   4. 控制器并不会傻傻把 36 帧全部执行完，而是每过 `20` 个 50Hz 控制步（即 `0.4s`）就根据最新的箱子和目标相对位姿重新调用一次 `Generator` 覆盖缓冲区，兼顾了扩散动作的平滑性与闭环抗干扰实时性！
 
-#### Q10：在 Stage 5 `Generator` 训练代码里，有一个 `noise_assignment` 函数调用了 `linear_sum_assignment`，它是干什么的？
-- **考察点**：看你有没有真读过 `sugar_il/policy/generator.py`（第 17-22 行 & 199 行）！
+#### Q10：为什么你在 Stage 5 `Generator` 中移除了原版 SUGAR 的匈牙利噪声匹配（`noise_assignment`），并修改了 `GeneratorWrapper` 的调度器加载？
+- **考察点**：对条件扩散模型先验一致性（Optimal Transport 适用边界）与工程细节的深度洞察（对应 `sugar_il/policy/generator.py` 与 `sugar_il_wrapper.py`）！
 - **满分回答**：
-  这是借鉴最优传输（Mini-batch Optimal Transport / $\pi_0$）的扩散训练加速技巧。标准 DDPM 训练时，一个 Batch 里的干净动作轨迹 $x_0$ 和随机采样的高斯噪声 $\epsilon$ 是纯随机配对的，这会导致不同样本的加噪轨迹在空间中大量交叉，去噪网络在交叉点只能学到模糊的平均方向。
-  `noise_assignment` 计算当前 Batch 内所有干净轨迹与所有噪声样本之间的两两欧氏距离矩阵 `torch.cdist`，然后用匈牙利算法 `linear_sum_assignment` 找到总距离最小的一一配对方案后再加噪！这样大大减少了扩散流线的交叉弯曲，使 DDIM 仅需 16 步采样就能生成非常高精度的动作指令。
+  原版 SUGAR 存在两处隐蔽的扩散模型实现缺陷：
+  1. **跨条件匈牙利匹配导致先验偏移（Condition Leakage）**：原版 `noise_assignment` 无视状态条件 $c$，直接在整个 Batch（$B=256$ 个不同状态）的干净轨迹 $x_0$ 与高斯噪声 $\epsilon$ 之间做欧氏距离最小化配对，本质上强行最大化了内积 $\sum_i x_{0,i}^\top \epsilon_{\pi(i)}$，使训练时条件噪声分布偏离零均值高斯（$\mathbb{E}[\tilde{\epsilon} \mid c] \neq 0$）且破坏了 DDPM/DDIM 分数匹配所需的 $x_0 \perp \epsilon$ 独立性假设；而推理时 $x_T \sim \mathcal{N}(0, I)$ 独立采样，造成严重的训练-推理先验不匹配与每步 GPU→CPU 同步阻塞。移除配对恢复 `torch.randn_like(trajectory)` 后，训练与推理先验严格同分布。
+  2. **训练/部署调度器错位**：训练 YAML 配置为 `DDIMScheduler`（50 步训练、16 步确定性采样），但原版 `GeneratorWrapper.load()` 硬编码写死了 `DDPMScheduler`，导致闭环部署 16 步跳步采样时被强行注入马尔可夫随机方差噪声。我们将其改为按 Checkpoint 配置动态构建 `DDIMScheduler`，消除了重规划时的无谓随机抖动。
 
 #### Q11：从 IsaacLab (PhysX) 把模型迁移到本地 MuJoCo 做 Sim-to-Sim 时，你遇到了哪些跨物理引擎的坑？是怎么对齐的？
 - **考察点**：具身智能最吃香的 Sim-to-Sim / Sim-to-Real 实战对齐能力（对应 `scripts/sim2sim/`）。

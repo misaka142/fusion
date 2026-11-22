@@ -1,30 +1,21 @@
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Union
 import torch
 import torch.nn.functional as F
 import numpy as np
-from einops import rearrange
+from diffusers.schedulers.scheduling_ddim import DDIMScheduler
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
 import inspect
 from sugar_il.model.common.normalizer import LinearNormalizer
 from sugar_il.model.common.module_attr_mixin import ModuleAttrMixin
 from sugar_il.model.diffusion.transformer_for_action_diffusion import TransformerForActionDiffusion
 from sugar_il.model.encoder.generator_state_encoder import *
-from scipy.optimize import linear_sum_assignment
 import pickle
 
-
-# Adapted from https://github.com/lucidrains/pi-zero-pytorch/blob/e82fced40e55023a0ded22ab3bda495964353253/pi_zero_pytorch/pi_zero.py#L216
-def noise_assignment(data, noise):
-    device = data.device
-    data, noise = tuple(rearrange(t, 'b ... -> b (...)') for t in (data, noise))
-    dist = torch.cdist(data, noise)
-    _, assign = linear_sum_assignment(dist.cpu())
-    return torch.from_numpy(assign).to(device)
 
 class Generator(ModuleAttrMixin):
     def __init__(self, 
             shape_meta: dict,
-            noise_scheduler: DDPMScheduler,
+            noise_scheduler: Union[DDPMScheduler, DDIMScheduler],
             obs_encoder,
             num_inference_steps=None,
             # arch
@@ -194,10 +185,8 @@ class Generator(ModuleAttrMixin):
         obs_tokens = self.obs_encoder(nobs, training)
         # (B, N, n_emb)
         
-        # Sample noise that we'll add to the images
-        noise = torch.randn(trajectory.shape, device=trajectory.device)
-        assignment = noise_assignment(trajectory, noise)
-        noise = noise[assignment]
+        # Sample independent Gaussian noise matching the inference prior p(eps | c) = N(0, I)
+        noise = torch.randn_like(trajectory)
 
         # Sample a random timestep for each image
         timesteps = torch.randint(

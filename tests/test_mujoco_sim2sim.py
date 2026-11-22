@@ -34,6 +34,7 @@ for _p in (FUSION_ROOT, SUGAR_RL_SRC, SUGAR_IL_SRC):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from diffusers.schedulers.scheduling_ddim import DDIMScheduler  # noqa: E402
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler  # noqa: E402
 from scripts.sim2sim.policy_runner import MuJoCoSim2SimRunner, load_tracker_checkpoint  # noqa: E402
 from scripts.sim2sim.scene_builder import (  # noqa: E402
@@ -153,7 +154,9 @@ def _save_dummy_legacy_rsl_tracker(path: Path) -> Path:
     return path
 
 
-def _save_dummy_generator_ckpt(path: Path, use_target: bool = True) -> Path:
+def _save_dummy_generator_ckpt(
+    path: Path, use_target: bool = True, scheduler_target: str = "diffusers.DDIMScheduler"
+) -> Path:
     n_obs_steps = 1
     n_action_steps = 8
     horizon = n_obs_steps + n_action_steps - 1
@@ -164,14 +167,26 @@ def _save_dummy_generator_ckpt(path: Path, use_target: bool = True) -> Path:
     obs_enc = GeneratorStateObsEncoder(
         shape_meta=shape_meta, feature_dim=64, use_last_action=True, use_target=use_target
     )
-    sched = DDPMScheduler(
-        num_train_timesteps=10,
-        beta_start=1e-4,
-        beta_end=0.02,
-        beta_schedule="squaredcos_cap_v2",
-        clip_sample=True,
-        prediction_type="epsilon",
-    )
+    if "DDPMScheduler" in scheduler_target:
+        sched = DDPMScheduler(
+            num_train_timesteps=10,
+            beta_start=1e-4,
+            beta_end=0.02,
+            beta_schedule="squaredcos_cap_v2",
+            clip_sample=True,
+            prediction_type="epsilon",
+        )
+    else:
+        sched = DDIMScheduler(
+            num_train_timesteps=10,
+            beta_start=1e-4,
+            beta_end=0.02,
+            beta_schedule="squaredcos_cap_v2",
+            clip_sample=True,
+            set_alpha_to_one=True,
+            steps_offset=0,
+            prediction_type="epsilon",
+        )
     gen = Generator(
         shape_meta=shape_meta,
         noise_scheduler=sched,
@@ -190,6 +205,23 @@ def _save_dummy_generator_ckpt(path: Path, use_target: bool = True) -> Path:
         gen.normalizer[k] = SingleFieldLinearNormalizer.create_identity()
     gen.normalizer["action"] = SingleFieldLinearNormalizer.create_identity()
 
+    # Quick sanity check on `compute_loss` (independent Gaussian noise, valid finite gradient)
+    dummy_batch = {
+        "obs": {
+            "obj_pos_b": torch.randn(4, n_obs_steps, 3),
+            "obj_ori_b": torch.randn(4, n_obs_steps, 6),
+            "last_action": torch.randn(4, n_obs_steps, 36),
+        },
+        "action": torch.randn(4, horizon, 36),
+    }
+    if use_target:
+        dummy_batch["obs"]["target_obj_pos_b"] = torch.randn(4, n_obs_steps, 3)
+        dummy_batch["obs"]["target_obj_ori_b"] = torch.randn(4, n_obs_steps, 6)
+    loss_val = gen.compute_loss(dummy_batch, training=True)
+    assert torch.isfinite(loss_val), f"Generator compute_loss returned non-finite value: {loss_val}"
+    loss_val.backward()
+    gen.zero_grad(set_to_none=True)
+
     cfg = OmegaConf.create(
         {
             "n_obs_steps": n_obs_steps,
@@ -200,11 +232,14 @@ def _save_dummy_generator_ckpt(path: Path, use_target: bool = True) -> Path:
                 "shape_meta": shape_meta,
                 "obs_encoder": {"feature_dim": 64},
                 "noise_scheduler": {
+                    "_target_": scheduler_target,
                     "num_train_timesteps": 10,
                     "beta_start": 1e-4,
                     "beta_end": 0.02,
                     "beta_schedule": "squaredcos_cap_v2",
                     "clip_sample": True,
+                    "set_alpha_to_one": True,
+                    "steps_offset": 0,
                     "prediction_type": "epsilon",
                 },
                 "num_inference_steps": 2,
@@ -472,7 +507,18 @@ def test_5_autonomous_generator_closed_loop_and_cli_video(tmp_path: Path) -> Non
         generator_call_interval=10,
         device=dev,
     )
+    assert isinstance(runner.generator.policy.noise_scheduler, DDIMScheduler), (
+        f"Expected DDIMScheduler from training config, got {type(runner.generator.policy.noise_scheduler)}"
+    )
     runner.reset(custom_obj_pos=(0.55, 0.0, 0.22), custom_target_pos=(1.25, 0.20, 0.22))
+
+    # Also verify backward-compatibility when checkpoint config explicitly specifies DDPMScheduler
+    from sugar_il.wrapper.sugar_il_wrapper import GeneratorWrapper
+    ddpm_ckpt = _save_dummy_generator_ckpt(
+        tmp_dir / "generator_ddpm.ckpt", use_target=True, scheduler_target="diffusers.DDPMScheduler"
+    )
+    ddpm_wrap = GeneratorWrapper.load(str(ddpm_ckpt), device=dev)
+    assert isinstance(ddpm_wrap.policy.noise_scheduler, DDPMScheduler)
 
     # Step across replanning boundary (step 10 & step 20) and test live mocap target dragging
     for s in range(25):

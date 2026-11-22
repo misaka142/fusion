@@ -10,6 +10,7 @@ import numpy as np
 import torch.nn.functional as F
 import dill
 from omegaconf import OmegaConf
+from diffusers.schedulers.scheduling_ddim import DDIMScheduler
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
 
 # Import model classes from local planner directory
@@ -97,15 +98,29 @@ class GeneratorWrapper:
             use_target=use_target
         )
         
-        # Create noise scheduler
-        noise_scheduler = DDPMScheduler(
-            num_train_timesteps=policy_cfg.noise_scheduler.num_train_timesteps,
-            beta_start=policy_cfg.noise_scheduler.beta_start,
-            beta_end=policy_cfg.noise_scheduler.beta_end,
-            beta_schedule=policy_cfg.noise_scheduler.beta_schedule,
-            clip_sample=policy_cfg.noise_scheduler.clip_sample,
-            prediction_type=policy_cfg.noise_scheduler.prediction_type
-        )
+        # Create noise scheduler matching training config (DDIMScheduler by default; backward-compatible with DDPMScheduler)
+        sched_cfg = policy_cfg.noise_scheduler
+        sched_target = str(sched_cfg.get("_target_", "diffusers.DDIMScheduler"))
+        if "DDPMScheduler" in sched_target:
+            noise_scheduler = DDPMScheduler(
+                num_train_timesteps=sched_cfg.num_train_timesteps,
+                beta_start=sched_cfg.beta_start,
+                beta_end=sched_cfg.beta_end,
+                beta_schedule=sched_cfg.beta_schedule,
+                clip_sample=sched_cfg.clip_sample,
+                prediction_type=sched_cfg.prediction_type,
+            )
+        else:
+            noise_scheduler = DDIMScheduler(
+                num_train_timesteps=sched_cfg.num_train_timesteps,
+                beta_start=sched_cfg.beta_start,
+                beta_end=sched_cfg.beta_end,
+                beta_schedule=sched_cfg.beta_schedule,
+                clip_sample=sched_cfg.clip_sample,
+                set_alpha_to_one=sched_cfg.get("set_alpha_to_one", True),
+                steps_offset=sched_cfg.get("steps_offset", 0),
+                prediction_type=sched_cfg.prediction_type,
+            )
         
         # Create policy
         policy = Generator(
