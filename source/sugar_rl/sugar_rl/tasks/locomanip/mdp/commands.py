@@ -388,6 +388,9 @@ class MotionCommand(CommandTerm):
         self.generated_command_buffer = {
             'action': torch.zeros(self.num_envs, (n_action_steps-1)*DOWNSAMPLE_RATE+1, 36, device=self.device)
         }
+        # M1.0: Maintain 5-step (DOWNSAMPLE_RATE=5) FIFO executed-command queue so `last_command` matches t - 5
+        self.cmd_exec_hist = torch.zeros(self.num_envs, DOWNSAMPLE_RATE, 36, device=self.device)
+        self.last_command = torch.zeros(self.num_envs, 1, 36, device=self.device)
         
         
         print(f"[Generator] Buffers initialized. Ready for inference.")
@@ -1274,6 +1277,17 @@ class MotionCommand(CommandTerm):
         # Because time_steps=0 after reset and 0 % call_interval == 0, the generator will be triggered automatically
         if self.generator is not None and len(env_ids) > 0:
             env_ids_tensor = env_ids if isinstance(env_ids, torch.Tensor) else torch.tensor(env_ids, device=self.device)
+            init_cmd_36 = torch.cat(
+                [
+                    self.joint_pos[env_ids_tensor],
+                    self.root_lin_vel_b[env_ids_tensor],
+                    self.root_ang_vel_b[env_ids_tensor],
+                    self.contact_label[env_ids_tensor].float().unsqueeze(-1),
+                ],
+                dim=-1,
+            )
+            self.cmd_exec_hist[env_ids_tensor] = init_cmd_36.unsqueeze(1).expand(-1, DOWNSAMPLE_RATE, -1).clone()
+            self.last_command[env_ids_tensor] = self.cmd_exec_hist[env_ids_tensor, 0:1, :].clone()
             self._fill_generator_obs_buffer(env_ids_tensor)
 
     def _update_target_visualization(self):
@@ -1290,6 +1304,17 @@ class MotionCommand(CommandTerm):
         # Generator logic
         
         if self.generator is not None:
+            # 0. Push just-executed command (at `time_steps - 1`) into 5-step FIFO so `last_command` matches t - 5
+            moved_mask = self.time_steps > 0
+            if moved_mask.any():
+                moved_ids = moved_mask.nonzero(as_tuple=False).squeeze(-1)
+                exec_idx = (self.time_steps[moved_ids] - 1) % self.generator_call_interval
+                exec_cmd = self.generated_command_buffer['action'][moved_ids, exec_idx]
+                if DOWNSAMPLE_RATE > 1:
+                    self.cmd_exec_hist[moved_ids, :-1] = self.cmd_exec_hist[moved_ids, 1:].clone()
+                self.cmd_exec_hist[moved_ids, -1] = exec_cmd
+                self.last_command[moved_ids] = self.cmd_exec_hist[moved_ids, 0:1, :].clone()
+
             # 1. Update the observation buffer
             self._update_generator_obs_buffer()
             
@@ -1496,8 +1521,6 @@ class MotionCommand(CommandTerm):
         t = idx.unsqueeze(1) + torch.arange(future_frames, device=self.device)
         
         buf = self.generated_command_buffer
-        # import ipdb; ipdb.set_trace()
-        self.last_command = buf['action'][e, t]
         return {
             'action':  buf['action'][e, t],
         }

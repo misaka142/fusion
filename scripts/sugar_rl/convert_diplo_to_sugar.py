@@ -58,9 +58,11 @@ from scripts.sugar_rl.lafan_walk_stitcher import (
     _rotvec_to_rotmat,
     _smooth_savgol_np,
     build_bfs_sagittal_mirror_map,
+    load_lafan_turn_segments,
     load_lafan_walk_segments,
     mirror_sagittal_pose_Arrays,
     stitch_lafan_walk_to_omni_clip,
+    stitch_scurve_walk_to_omni_clip,
 )
 from sugar_rl.supermimic.urdf_kinematics import FastTreeKinematics, G1_29DOF_SDK_JOINT_NAMES
 
@@ -985,6 +987,134 @@ class _MuJoCoHygieneAuditor:
         }
         return True, "OK", stats
 
+    def append_quintic_decel_to_stand(
+        self,
+        r_pos: np.ndarray,
+        r_quat_wxyz: np.ndarray,
+        q_bfs: np.ndarray,
+        o_pos: np.ndarray,
+        o_rot: np.ndarray,
+        o_lin_vel: np.ndarray,
+        o_ang_vel: np.ndarray,
+        contact: np.ndarray,
+        fk_35: FastTreeKinematics,
+        ang_vel_fn,
+        dt: float = 0.02,
+        decel_frames: int = 30,
+        hold_frames: int = 6,
+    ) -> dict[str, np.ndarray]:
+        """Append a 36-frame quintic deceleration + double-sole pinned upright hold (`M3.1`)."""
+        m, d = self.model, self.data
+        n_tail = min(6, len(r_pos))
+        v_0 = np.clip(_estimate_initial_slope(r_pos[::-1], -dt, n_frames=n_tail), -0.8, 0.8)
+        qd_0 = np.clip(_estimate_initial_slope(q_bfs[::-1], -dt, n_frames=n_tail), -4.5, 4.5)
+        w_0 = ang_vel_fn(r_quat_wxyz[-n_tail:].astype(np.float64), dt)[-1]
+
+        d.qpos[self.p_adr : self.p_adr + 3] = r_pos[-1]
+        d.qpos[self.p_adr + 3 : self.p_adr + 7] = r_quat_wxyz[-1]
+        d.qpos[self.b_adrs] = q_bfs[-1]
+        mujoco.mj_forward(m, d)
+        R_LF = d.xmat[self.lf_id].reshape(3, 3).copy()
+        R_RF = d.xmat[self.rf_id].reshape(3, 3).copy()
+        sole_L = d.xpos[self.lf_id].copy() + R_LF @ self.sole_mid_local
+        sole_R = d.xpos[self.rf_id].copy() + R_RF @ self.sole_mid_local
+        sole_L[2] = float(np.clip(sole_L[2], 0.002, 0.008))
+        sole_R[2] = float(np.clip(sole_R[2], 0.002, 0.008))
+        R_LF_tgt = _rotate_z_mat(float(np.arctan2(R_LF[1, 0], R_LF[0, 0])))
+        R_RF_tgt = _rotate_z_mat(float(np.arctan2(R_RF[1, 0], R_RF[0, 0])))
+
+        yaw_end = float(_quat_yaw(r_quat_wxyz[-1]))
+        R_pel_tgt = _rotate_z_mat(yaw_end) @ _rotvec_to_rotmat(np.array([0.0, 0.03, 0.0]))
+        quat_tgt = _rotmat_to_quat_wxyz(R_pel_tgt[None, ...])[0]
+        if np.dot(quat_tgt, r_quat_wxyz[-1]) < 0.0:
+            quat_tgt = -quat_tgt
+
+        mid_sole = 0.5 * (sole_L[:2] + sole_R[:2])
+        span_xy = float(np.linalg.norm(sole_L[:2] - sole_R[:2]))
+        pel_z_tgt = float(np.sqrt(max(0.40, 0.718**2 - (0.5 * max(0.0, span_xy - 0.16)) ** 2)))
+        pel_tgt = np.array([mid_sole[0], mid_sole[1], pel_z_tgt], dtype=np.float64)
+        pel_tgt, q_tgt = self._solve_coupled_pelvis_legs_ik(
+            pel_tgt, quat_tgt, self.stand_q_init, sole_L, R_LF_tgt, sole_R, R_RF_tgt,
+            pelvis_mobility=0.55, n_iters=20,
+        )
+
+        # Quintic zero-velocity/zero-acceleration Hermite spline (`v1=0, a1=0`)
+        T_dur = decel_frames * dt
+        u = np.arange(1, decel_frames + 1, dtype=np.float64) / float(decel_frames)
+        u2 = u * u
+        u3 = u2 * u
+        u4 = u3 * u
+        u5 = u4 * u
+        h0 = (1.0 - 10.0 * u3 + 15.0 * u4 - 6.0 * u5)[:, None]
+        h1 = (u - 6.0 * u3 + 8.0 * u4 - 3.0 * u5)[:, None]
+        h3 = (10.0 * u3 - 15.0 * u4 + 6.0 * u5)[:, None]
+
+        p_decel = h0 * r_pos[-1] + h1 * (T_dur * v_0) + h3 * pel_tgt
+        q_decel = h0 * q_bfs[-1] + h1 * (T_dur * qd_0) + h3 * q_tgt
+
+        R_start = _quat_to_rotmat_np(r_quat_wxyz[-1])
+        theta_rel = _rotmat_to_rotvec(R_start.T @ R_pel_tgt)
+        theta_u = h1 * (T_dur * (R_start.T @ w_0)) + h3 * theta_rel
+        quat_decel = _rotmat_to_quat_wxyz(np.stack([R_start @ _rotvec_to_rotmat(tv) for tv in theta_u], axis=0))
+        if np.dot(quat_decel[0], r_quat_wxyz[-1]) < 0.0:
+            quat_decel = -quat_decel
+
+        # Project decel frames through coupled leg IK to keep soles grounded without skating
+        s_z = 3.0 * u2 - 2.0 * u3
+        sole_L_0 = d.xpos[self.lf_id].copy() + R_LF @ self.sole_mid_local
+        sole_R_0 = d.xpos[self.rf_id].copy() + R_RF @ self.sole_mid_local
+        for k in range(decel_frames):
+            sL_k = (1.0 - s_z[k]) * sole_L_0 + s_z[k] * sole_L
+            sR_k = (1.0 - s_z[k]) * sole_R_0 + s_z[k] * sole_R
+            p_decel[k], q_decel[k] = self._solve_coupled_pelvis_legs_ik(
+                p_decel[k], quat_decel[k], q_decel[k], sL_k, R_LF_tgt, sR_k, R_RF_tgt,
+                pelvis_mobility=0.25, n_iters=10,
+            )
+
+        p_tail = np.concatenate([p_decel, np.repeat(pel_tgt[None, :], hold_frames, axis=0)], axis=0)
+        q_tail = np.concatenate([q_decel, np.repeat(q_tgt[None, :], hold_frames, axis=0)], axis=0)
+        quat_tail = np.concatenate([quat_decel, np.repeat(quat_tgt[None, :], hold_frames, axis=0)], axis=0)
+
+        full_pos = np.concatenate([r_pos.astype(np.float64), p_tail], axis=0)
+        full_q = np.concatenate([q_bfs.astype(np.float64), q_tail], axis=0)
+        full_quat = np.concatenate([r_quat_wxyz.astype(np.float64), quat_tail], axis=0)
+        for t in range(1, len(full_quat)):
+            if np.dot(full_quat[t], full_quat[t - 1]) < 0.0:
+                full_quat[t] = -full_quat[t]
+
+        full_lin_vel = np.gradient(full_pos, dt, axis=0).astype(np.float32)
+        full_ang_vel = ang_vel_fn(full_quat, dt).astype(np.float32)
+        full_q_vel = np.gradient(full_q, dt, axis=0).astype(np.float32)
+        # Guarantee exact zero velocity on terminal hold frames
+        full_lin_vel[-hold_frames:] = 0.0
+        full_ang_vel[-hold_frames:] = 0.0
+        full_q_vel[-hold_frames:] = 0.0
+
+        with torch.no_grad():
+            fk_full = fk_35(
+                torch.from_numpy(full_pos.astype(np.float32)),
+                torch.from_numpy(full_quat.astype(np.float32)),
+                torch.from_numpy(full_q.astype(np.float32)),
+                torch.from_numpy(full_lin_vel),
+                torch.from_numpy(full_ang_vel),
+                torch.from_numpy(full_q_vel),
+            )
+
+        n_ext = len(p_tail)
+        return {
+            "joint_pos": full_q.astype(np.float32),
+            "joint_vel": full_q_vel,
+            "body_pos_w": fk_full.tracked_pos_w.numpy().astype(np.float32),
+            "body_quat_w": fk_full.tracked_quat_w.numpy().astype(np.float32),
+            "body_lin_vel_w": fk_full.tracked_lin_vel_w.numpy().astype(np.float32),
+            "body_ang_vel_w": fk_full.tracked_ang_vel_w.numpy().astype(np.float32),
+            "obj_pos": np.concatenate([o_pos, np.repeat(o_pos[-1:], n_ext, axis=0)], axis=0).astype(np.float32),
+            "obj_rot": np.concatenate([o_rot, np.repeat(o_rot[-1:], n_ext, axis=0)], axis=0).astype(np.float32),
+            "obj_lin_vel": np.concatenate([o_lin_vel, np.zeros((n_ext, 3), dtype=np.float32)], axis=0).astype(np.float32),
+            "obj_ang_vel": np.concatenate([o_ang_vel, np.zeros((n_ext, 3), dtype=np.float32)], axis=0).astype(np.float32),
+            "contact": np.concatenate([contact.astype(bool), np.zeros(n_ext, dtype=bool)], axis=0),
+        }
+
 
 def stretch_pickup_window(
     r_pos: np.ndarray,
@@ -1082,6 +1212,9 @@ def main() -> None:
     ap.add_argument("--pickup_stretch", type=float, default=1.65, help="Smooth time-stretch factor for rapid pickup->standup phase (default: 1.65).")
     ap.add_argument("--max_solves_per_base", type=int, default=6, help="Max top clean SBTO solves per base motion.")
     ap.add_argument("--approaches_per_variant", type=int, default=3, help="Distinct LAFAN1 + D4 box variants per clean solve (x2 mirror).")
+    ap.add_argument("--append_decel_tail", action="store_true", help="M3.1: Append unified 36-frame quintic deceleration + stand hold to every clip.")
+    ap.add_argument("--oblique_scurve_count", type=int, default=0, help="M3.1: Number of additional S-curve oblique approach clips to generate (e.g. 90).")
+    ap.add_argument("--max_clips_limit", type=int, default=None, help="Optional cap on total saved clips (for fast local smoke verification).")
     args = ap.parse_args()
 
     t_start_wall = time.perf_counter()
@@ -1103,7 +1236,7 @@ def main() -> None:
     box_mesh.export(str(out_root / "obj_aligned.obj"))
     _write_usda_convex_hull(box_mesh, out_root / "obj_aligned.usda", mass_kg=DIPLO_BOX_MASS_KG)
     box_spec = {
-        "dataset": "diplo_sbto_lafan1_palmgrasp_v3",
+        "dataset": "diplo_sbto_lafan1_v4_oblique" if (args.append_decel_tail or args.oblique_scurve_count > 0) else "diplo_sbto_lafan1_palmgrasp_v3",
         "task": "CarryBox",
         "box_size_xyz": [round(float(x), 5) for x in DIPLO_BOX_SIZE_XYZ],
         "box_center_xyz": [0.0, 0.0, 0.0],
@@ -1348,7 +1481,7 @@ def main() -> None:
     print("=" * 86)
 
     # 4. Stage B: Expand with exact D4 symmetries (Sagittal Mirror x2 + 90-deg square-box rotations)
-    #    + Stance-Foot Pinned LAFAN1 walk-to-stand approach + Final end-to-end MuJoCo gatekeeper!
+    #    + Stance-Foot Pinned LAFAN1 walk-to-stand approach (+ optional S-curve oblique & quintic decel tail)
     lafan_usage: dict[str, int] = {}
     manifest: list[dict] = []
     kept_idx = 0
@@ -1357,45 +1490,141 @@ def main() -> None:
     yaw_offsets_deg = (0.0, -3.5, 3.5, -2.0, 2.0)
     c4_yaws = (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi)
 
+    def _finalize_and_save_clip(
+        accepted_stitched: dict,
+        accepted_stats: dict,
+        oang_core: np.ndarray,
+        src_name: str,
+        n_pre_bend: int,
+    ) -> None:
+        nonlocal kept_idx
+        bpos_out = accepted_stitched["body_pos_w"]
+        bquat_out = accepted_stitched["body_quat_w"]
+        q_out = accepted_stitched["joint_pos"]
+        jvel_out = accepted_stitched["joint_vel"]
+        blin_out = accepted_stitched["body_lin_vel_w"]
+        bang_out = accepted_stitched["body_ang_vel_w"]
+        opos_out = accepted_stitched["obj_pos"]
+        orot_out = accepted_stitched["obj_rot"]
+        olin_out = accepted_stitched["obj_lin_vel"]
+        contact_out = accepted_stitched["contact"]
+        oang_out = np.concatenate([accepted_stitched["obj_ang_vel_pre"], oang_core], axis=0).astype(np.float32)
+
+        if args.append_decel_tail:
+            dec = auditor.append_quintic_decel_to_stand(
+                r_pos=bpos_out[:, 0],
+                r_quat_wxyz=bquat_out[:, 0],
+                q_bfs=q_out,
+                o_pos=opos_out,
+                o_rot=orot_out,
+                o_lin_vel=olin_out,
+                o_ang_vel=oang_out,
+                contact=contact_out,
+                fk_35=fk_35,
+                ang_vel_fn=_ang_vel_world_from_quats,
+                dt=DT,
+            )
+            q_out = dec["joint_pos"]
+            jvel_out = dec["joint_vel"]
+            bpos_out = dec["body_pos_w"]
+            bquat_out = dec["body_quat_w"]
+            blin_out = dec["body_lin_vel_w"]
+            bang_out = dec["body_ang_vel_w"]
+            opos_out = dec["obj_pos"]
+            orot_out = dec["obj_rot"]
+            olin_out = dec["obj_lin_vel"]
+            oang_out = dec["obj_ang_vel"]
+            contact_out = dec["contact"]
+
+        clip_folder = out_root / f"data_{kept_idx:03d}"
+        clip_folder.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            clip_folder / "robot_50hz.npz",
+            fps=np.array([50], dtype=np.int32),
+            joint_pos=q_out,
+            joint_vel=jvel_out,
+            body_pos_w=bpos_out,
+            body_quat_w=bquat_out,
+            body_lin_vel_w=blin_out,
+            body_ang_vel_w=bang_out,
+        )
+        with open(clip_folder / "obj_motion_global_50hz.pkl", "wb") as f:
+            pickle.dump(
+                {
+                    "obj_trans": opos_out,
+                    "obj_rot": orot_out,
+                    "obj_scale": float(1.0),
+                    "obj_lin_vel": olin_out,
+                    "obj_ang_vel": oang_out,
+                },
+                f,
+            )
+        np.save(clip_folder / "contact_labels_50hz.npy", contact_out)
+
+        t0_up_z = float(_quat_to_rotmat(bquat_out[0:1, torso_idx_35].astype(np.float64))[0, 2, 2])
+        manifest.append(
+            {
+                "index": kept_idx,
+                "folder": clip_folder.name,
+                "source": src_name,
+                "frames_50hz": int(len(q_out)),
+                "t0_torso_up_z": round(t0_up_z, 4),
+                "stand_bend_frames_50hz": n_pre_bend,
+                "decel_tail_appended": bool(args.append_decel_tail),
+                **accepted_stitched["meta"],
+                **accepted_stats,
+            }
+        )
+        kept_idx += 1
+
+    def _prepare_base_variant(core: dict, is_mirror: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not is_mirror:
+            rp_b, rq_b, qb_b = core["r_pos"].copy(), core["r_quat"].copy(), core["q_bfs"].copy()
+            op_b, oq_b, m_tag = core["o_pos"].copy(), core["o_quat"].copy(), ""
+        else:
+            rp_b, rq_b, qb_b = mirror_sagittal_pose_Arrays(
+                core["r_pos"], core["r_quat"], core["q_bfs"], mir_perm, mir_signs
+            )
+            op_b = core["o_pos"] * np.array([1.0, -1.0, 1.0], dtype=np.float64)
+            oq_b = core["o_quat"] * np.array([1.0, -1.0, 1.0, -1.0], dtype=np.float64)
+            m_tag = "__mirror"
+        rest_z = min(float(np.median(op_b[:8, 2])), float(np.median(op_b[-8:, 2])))
+        dz = DIPLO_BOX_HALF_EXT[2] - rest_z
+        if abs(dz) < 0.015:
+            op_b[:, 2] += dz
+        with torch.no_grad():
+            fk_core = fk_35(
+                torch.from_numpy(rp_b.astype(np.float32)),
+                torch.from_numpy(rq_b.astype(np.float32)),
+                torch.from_numpy(qb_b.astype(np.float32)),
+            )
+        bpos_c = fk_core.tracked_pos_w.numpy().astype(np.float64)
+        bquat_c = fk_core.tracked_quat_w.numpy().astype(np.float64)
+        R_lh = _quat_to_rotmat(bquat_c[:, 33])
+        R_rh = _quat_to_rotmat(bquat_c[:, 34])
+        pL = bpos_c[:, 33] + np.einsum("tij,j->ti", R_lh, auditor.palm_pad_L_pts[1])
+        pR = bpos_c[:, 34] + np.einsum("tij,j->ti", R_rh, auditor.palm_pad_R_pts[1])
+        ol = np.gradient(op_b, DT, axis=0).astype(np.float32)
+        return rp_b, rq_b, qb_b, op_b, oq_b, m_tag, bpos_c, pL, pR, ol
+
+    straight_cap = (
+        max(1, args.max_clips_limit - args.oblique_scurve_count)
+        if (args.max_clips_limit is not None and args.oblique_scurve_count > 0)
+        else args.max_clips_limit
+    )
+
     for core_i, core in enumerate(clean_cores):
+        if straight_cap is not None and kept_idx >= straight_cap:
+            break
         n_pre_bend = int(core.get("n_pre_bend", 32))
         for is_mirror in (False, True):
-            if not is_mirror:
-                rp_base = core["r_pos"].copy()
-                rq_base = core["r_quat"].copy()
-                qb_base = core["q_bfs"].copy()
-                op_base = core["o_pos"].copy()
-                oq_base = core["o_quat"].copy()
-                mir_tag = ""
-            else:
-                rp_base, rq_base, qb_base = mirror_sagittal_pose_Arrays(
-                    core["r_pos"], core["r_quat"], core["q_bfs"], mir_perm, mir_signs
-                )
-                op_base = core["o_pos"] * np.array([1.0, -1.0, 1.0], dtype=np.float64)
-                oq_base = core["o_quat"] * np.array([1.0, -1.0, 1.0, -1.0], dtype=np.float64)
-                mir_tag = "__mirror"
-
-            # Constant resting floor Z calibration so box rests flush on z=0.170m
-            rest_z = min(float(np.median(op_base[:8, 2])), float(np.median(op_base[-8:, 2])))
-            dz = DIPLO_BOX_HALF_EXT[2] - rest_z
-            if abs(dz) < 0.015:
-                op_base[:, 2] += dz
-
-            with torch.no_grad():
-                fk_core = fk_35(
-                    torch.from_numpy(rp_base.astype(np.float32)),
-                    torch.from_numpy(rq_base.astype(np.float32)),
-                    torch.from_numpy(qb_base.astype(np.float32)),
-                )
-            bpos_core = fk_core.tracked_pos_w.numpy().astype(np.float64)
-            bquat_core = fk_core.tracked_quat_w.numpy().astype(np.float64)
-            R_lh_core = _quat_to_rotmat(bquat_core[:, 33])
-            R_rh_core = _quat_to_rotmat(bquat_core[:, 34])
-            palm_L_core = bpos_core[:, 33] + np.einsum("tij,j->ti", R_lh_core, auditor.palm_pad_L_pts[1])
-            palm_R_core = bpos_core[:, 34] + np.einsum("tij,j->ti", R_rh_core, auditor.palm_pad_R_pts[1])
-            olin_core = np.gradient(op_base, DT, axis=0).astype(np.float32)
+            if straight_cap is not None and kept_idx >= straight_cap:
+                break
+            rp_base, rq_base, qb_base, op_base, oq_base, mir_tag, bpos_core, palm_L_core, palm_R_core, olin_core = _prepare_base_variant(core, is_mirror)
 
             for app_k in range(args.approaches_per_variant):
+                if straight_cap is not None and kept_idx >= straight_cap:
+                    break
                 box_c4_yaw = c4_yaws[(core_i + int(is_mirror) * 2 + app_k) % 4]
                 qz_box = np.array([np.cos(0.5 * box_c4_yaw), 0.0, 0.0, np.sin(0.5 * box_c4_yaw)], dtype=np.float64)
                 oq_rot = _quat_norm(_quat_mul(oq_base, np.broadcast_to(qz_box, oq_base.shape)))
@@ -1481,57 +1710,112 @@ def main() -> None:
                     post_stitch_drops += 1
                     continue
 
-                bpos_out = accepted_stitched["body_pos_w"]
-                bquat_out = accepted_stitched["body_quat_w"]
-                q_out = accepted_stitched["joint_pos"]
-                opos_out = accepted_stitched["obj_pos"]
-                orot_out = accepted_stitched["obj_rot"]
-                contact_out = accepted_stitched["contact"]
-                oang_out = np.concatenate([accepted_stitched["obj_ang_vel_pre"], oang_core], axis=0).astype(np.float32)
-
-                clip_folder = out_root / f"data_{kept_idx:03d}"
-                clip_folder.mkdir(parents=True, exist_ok=True)
-
-                np.savez(
-                    clip_folder / "robot_50hz.npz",
-                    fps=np.array([50], dtype=np.int32),
-                    joint_pos=q_out,
-                    joint_vel=accepted_stitched["joint_vel"],
-                    body_pos_w=bpos_out,
-                    body_quat_w=bquat_out,
-                    body_lin_vel_w=accepted_stitched["body_lin_vel_w"],
-                    body_ang_vel_w=accepted_stitched["body_ang_vel_w"],
-                )
-                with open(clip_folder / "obj_motion_global_50hz.pkl", "wb") as f:
-                    pickle.dump(
-                        {
-                            "obj_trans": opos_out,
-                            "obj_rot": orot_out,
-                            "obj_scale": float(1.0),
-                            "obj_lin_vel": accepted_stitched["obj_lin_vel"],
-                            "obj_ang_vel": oang_out,
-                        },
-                        f,
-                    )
-                np.save(clip_folder / "contact_labels_50hz.npy", contact_out)
-
                 c90 = int(round(np.degrees(box_c4_yaw))) % 360
                 rot_tag = f"__rot{c90}" if c90 > 0 else ""
                 src_name = f"{core['base']}#sbto{core['solve_idx']:02d}{mir_tag}{rot_tag}"
-                t0_up_z = float(_quat_to_rotmat(bquat_out[0:1, torso_idx_35].astype(np.float64))[0, 2, 2])
+                _finalize_and_save_clip(accepted_stitched, accepted_stats, oang_core, src_name, n_pre_bend)
 
-                entry = {
-                    "index": kept_idx,
-                    "folder": clip_folder.name,
-                    "source": src_name,
-                    "frames_50hz": int(len(q_out)),
-                    "t0_torso_up_z": round(t0_up_z, 4),
-                    "stand_bend_frames_50hz": n_pre_bend,
-                    **accepted_stitched["meta"],
-                    **accepted_stats,
-                }
-                manifest.append(entry)
-                kept_idx += 1
+    # Optional Phase III M3.1: Generate S-curve two-segment oblique approach clips (`25~45 deg`, `0.95~1.50m`)
+    if args.oblique_scurve_count > 0:
+        entry_segs, settle_segs = load_lafan_turn_segments(
+            lafan_dir=lafan_dir,
+            fk_35=fk_35,
+            sdk_for_bfs=sdk_for_bfs,
+            body_names=SUGAR_RAW_35_BODY_NAMES,
+            resample_catmull_rom_fn=_resample_catmull_rom,
+            resample_quat_slerp_fn=_resample_quat_slerp,
+            ang_vel_fn=_ang_vel_world_from_quats,
+            dt=DT,
+            include_mirrored=True,
+        )
+        print(f"[S-Curve Augment] Loaded {len(entry_segs)} entry & {len(settle_segs)} settle turn segments; generating up to {args.oblique_scurve_count} oblique clips...")
+        scurve_saved = 0
+        for pass_seed in range(3):
+            if scurve_saved >= args.oblique_scurve_count:
+                break
+            for core_i, core in enumerate(clean_cores):
+                if scurve_saved >= args.oblique_scurve_count:
+                    break
+                n_pre_bend = int(core.get("n_pre_bend", 32))
+                is_mirror = bool((core_i + pass_seed) % 2)
+                rp_base, rq_base, qb_base, op_base, oq_base, mir_tag, bpos_core, palm_L_core, palm_R_core, olin_core = _prepare_base_variant(core, is_mirror)
+                box_c4_yaw = c4_yaws[(core_i + pass_seed) % 4]
+                qz_box = np.array([np.cos(0.5 * box_c4_yaw), 0.0, 0.0, np.sin(0.5 * box_c4_yaw)], dtype=np.float64)
+                oq_rot = _quat_norm(_quat_mul(oq_base, np.broadcast_to(qz_box, oq_base.shape)))
+                orot_mat = _quat_to_rotmat(oq_rot)
+                oang_core = _ang_vel_world_from_quats(oq_rot, DT).astype(np.float32)
+                contact_core = _extract_clean_contact_labels(
+                    op_base,
+                    olin_core,
+                    oang_core,
+                    palm_L_core,
+                    palm_R_core,
+                    DIPLO_BOX_HALF_EXT,
+                    orot_mat,
+                )
+                moving_idx = np.flatnonzero(np.linalg.norm(olin_core, axis=-1) > 0.035)
+                if len(moving_idx) > 0:
+                    contact_core[: max(1, int(moving_idx[0]) - 4)] = False
+                if bool(contact_core[0]):
+                    continue
+
+                t_sign = 1 if ((core_i + pass_seed) % 2 == 0) else -1
+                try:
+                    stitched_sc = stitch_scurve_walk_to_omni_clip(
+                        omni_pos=rp_base,
+                        omni_quat_wxyz=rq_base,
+                        omni_q_bfs=qb_base,
+                        omni_bpos=bpos_core,
+                        omni_obj_pos=op_base,
+                        omni_obj_rot=orot_mat,
+                        omni_contact=contact_core,
+                        box_half_extents=DIPLO_BOX_HALF_EXT,
+                        entry_segments=entry_segs,
+                        settle_segments=settle_segs,
+                        fk_35=fk_35,
+                        body_names=SUGAR_RAW_35_BODY_NAMES,
+                        ang_vel_fn=_ang_vel_world_from_quats,
+                        target_sign=t_sign,
+                        blend_frames=args.blend_frames,
+                        dt=DT,
+                        seed=core_i + pass_seed * 100,
+                    )
+                except RuntimeError:
+                    post_stitch_drops += 1
+                    continue
+
+                bpos_sc = stitched_sc["body_pos_w"]
+                bquat_sc = stitched_sc["body_quat_w"]
+                q_sc = stitched_sc["joint_pos"]
+                opos_sc = stitched_sc["obj_pos"]
+                oquat_sc = _rotmat_to_quat_wxyz(stitched_sc["obj_rot"].astype(np.float64))
+                t_pre = int(stitched_sc["meta"]["lafan_frames_50hz"])
+                b_n = int(stitched_sc["meta"]["blend_frames_50hz"])
+                lf_idx = np.flatnonzero(opos_sc[:, 2] > (float(opos_sc[0, 2]) + 0.035))
+                if len(lf_idx) < 25:
+                    continue
+
+                ok_sc, _, stats_sc = auditor.evaluate_sequence(
+                    bpos_sc[:, 0].astype(np.float64),
+                    bquat_sc[:, 0].astype(np.float64),
+                    q_sc.astype(np.float64),
+                    opos_sc.astype(np.float64),
+                    oquat_sc,
+                    first_lift=int(lf_idx[0]),
+                    last_lift=int(lf_idx[-1]),
+                    blend_range=(max(0, t_pre - b_n), t_pre + n_pre_bend),
+                    stand_bend_start=t_pre,
+                )
+                if not ok_sc:
+                    post_stitch_drops += 1
+                    continue
+
+                c90 = int(round(np.degrees(box_c4_yaw))) % 360
+                rot_tag = f"__rot{c90}" if c90 > 0 else ""
+                src_name = f"{core['base']}#sbto{core['solve_idx']:02d}{mir_tag}{rot_tag}__scurve"
+                _finalize_and_save_clip(stitched_sc, stats_sc, oang_core, src_name, n_pre_bend)
+                scurve_saved += 1
+        print(f"[S-Curve Augment] Generated {scurve_saved}/{args.oblique_scurve_count} MuJoCo-verified S-curve clips.")
 
     (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     elapsed = time.perf_counter() - t_start_wall

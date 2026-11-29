@@ -14,7 +14,8 @@ Constructs a physics-aligned MuJoCo scene containing:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
 import math
 from pathlib import Path
 import re
@@ -375,43 +376,61 @@ def _try_extract_usd_to_stl(usd_path: Path, out_stl_path: Path) -> Path | None:
         return None
 
 
+def _load_box_spec_mesh(
+    spec: Sim2SimTaskSpec,
+    spec_json: Path,
+    cache_dir: Path,
+) -> tuple[Path, np.ndarray, np.ndarray, str, float | None]:
+    """Load dataset-local `box_spec.json` & convex-hull mesh without silent fallback."""
+    meta = json.loads(spec_json.read_text(encoding="utf-8"))
+    mesh_rel = meta.get("mesh_file", "obj_aligned.obj")
+    local_mesh = spec_json.parent / mesh_rel
+    if not local_mesh.is_file():
+        raise FileNotFoundError(
+            f"[Scene Builder] Found `{spec_json}`, but missing dataset mesh `{local_mesh}`. "
+            f"Refusing silent box fallback; please re-run `convert_diplo_to_sugar.py` or `convert_omniretarget_to_sugar.py`."
+        )
+    import trimesh
+
+    loaded = trimesh.load(str(local_mesh), force="mesh")
+    # Use convex hull for clean fast MuJoCo collision/visual (<2k verts)
+    hull = loaded.convex_hull
+    bounds = np.asarray(hull.bounds, dtype=np.float64)
+    center = 0.5 * (bounds[0] + bounds[1])
+    half_ext = np.maximum(0.5 * (bounds[1] - bounds[0]), 0.01)
+    ds_tag = str(meta.get("dataset", "custom")).lower()
+    mass_override = float(meta["mass_kg"]) if "mass_kg" in meta else None
+    stl_cache = cache_dir / f"{spec.object_subdir}_{ds_tag}.stl"
+    if (not stl_cache.exists()) or (stl_cache.stat().st_mtime < local_mesh.stat().st_mtime):
+        stl_cache.parent.mkdir(parents=True, exist_ok=True)
+        hull.export(str(stl_cache))
+    return stl_cache.resolve(), center, half_ext, ds_tag, mass_override
+
+
 def _discover_object_mesh(
     spec: Sim2SimTaskSpec,
     descriptions_dir: Path | None,
     cache_dir: Path,
     motion_folder: Path | None = None,
-) -> tuple[Path | None, np.ndarray | None, np.ndarray | None, str]:
-    """Find object `.obj`/`.stl`/`.ply` (or extract from `.usd`) and return `(mesh_path, center_xyz, half_extents, tag)`."""
-    # Priority 0: Dataset-local object override (`box_spec.json` / `obj_aligned.obj` inside `motion_folder`, e.g. OmniRetarget)
+) -> tuple[Path | None, np.ndarray | None, np.ndarray | None, str, float | None]:
+    """Find object `.obj`/`.stl`/`.ply` (or extract from `.usd`) and return `(mesh_path, center_xyz, half_extents, tag, mass_override)`."""
+    # Priority 0: Dataset-local object override (`box_spec.json` / `obj_aligned.obj` inside `motion_folder`)
     if motion_folder is not None:
         m_dir = Path(motion_folder).resolve()
         for cand_dir in (m_dir, m_dir.parent):
             spec_json = cand_dir / "box_spec.json"
             if spec_json.is_file():
-                import json
+                return _load_box_spec_mesh(spec, spec_json, cache_dir)
 
-                meta = json.loads(spec_json.read_text(encoding="utf-8"))
-                mesh_rel = meta.get("mesh_file", "obj_aligned.obj")
-                local_mesh = cand_dir / mesh_rel
-                if not local_mesh.is_file():
-                    raise FileNotFoundError(
-                        f"[Scene Builder] Found `{spec_json}`, but missing dataset mesh `{local_mesh}`. "
-                        f"Refusing silent box fallback; please re-run `convert_omniretarget_to_sugar.py`."
-                    )
-                import trimesh
-
-                loaded = trimesh.load(str(local_mesh), force="mesh")
-                # Use convex hull for clean fast MuJoCo collision/visual (<2k verts)
-                hull = loaded.convex_hull
-                bounds = np.asarray(hull.bounds, dtype=np.float64)
-                center = 0.5 * (bounds[0] + bounds[1])
-                half_ext = np.maximum(0.5 * (bounds[1] - bounds[0]), 0.01)
-                ds_tag = str(meta.get("dataset", "custom")).lower()
-                stl_cache = cache_dir / f"{spec.object_subdir}_{ds_tag}.stl"
-                if (not stl_cache.exists()) or (stl_cache.stat().st_mtime < local_mesh.stat().st_mtime):
-                    stl_cache.parent.mkdir(parents=True, exist_ok=True)
-                    hull.export(str(stl_cache))
-                return stl_cache.resolve(), center, half_ext, ds_tag
+    # M1.1: CarryBox must strictly bind to OmniCarryBox `box_spec.json` (never silently fall back to `small_box`)
+    if spec.task_name == "CarryBox":
+        default_spec_json = _FUSION_ROOT / "data" / "OmniCarryBox" / "box_spec.json"
+        if not default_spec_json.is_file():
+            raise FileNotFoundError(
+                f"[Scene Builder] CarryBox requires `{default_spec_json}` (or `--motion_folder` containing `box_spec.json`). "
+                f"Silent fallback to `descriptions/objects/small_box` is disabled to prevent geometry/mass mismatch."
+            )
+        return _load_box_spec_mesh(spec, default_spec_json, cache_dir)
 
     roots: list[Path] = []
     if descriptions_dir is not None:
@@ -441,7 +460,7 @@ def _discover_object_mesh(
                 break
 
     if mesh_file is None:
-        return None, None, None, "default"
+        return None, None, None, "default", None
 
     try:
         import trimesh
@@ -458,9 +477,9 @@ def _discover_object_mesh(
                 stl_cache.parent.mkdir(parents=True, exist_ok=True)
                 loaded.export(str(stl_cache))
             mesh_file = stl_cache.resolve()
-        return mesh_file, center, half_ext, "sugar"
+        return mesh_file, center, half_ext, "sugar", None
     except Exception:
-        return None, None, None, "default"
+        return None, None, None, "default", None
 
 
 # -----------------------------------------------------------------------------
@@ -830,13 +849,24 @@ def build_mujoco_scene_xml(
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     g1_mesh_dir = _discover_g1_mesh_dir(desc_path)
-    obj_mesh_path, obj_center, obj_half_ext, obj_tag = _discover_object_mesh(
+    obj_mesh_path, obj_center, obj_half_ext, obj_tag, mass_override = _discover_object_mesh(
         spec, desc_path, cache_dir / "meshes", motion_folder=motion_path
     )
 
     if obj_center is None or obj_half_ext is None:
         obj_half_ext = np.asarray(spec.default_half_extents, dtype=np.float64)
         obj_center = np.zeros(3, dtype=np.float64)
+    else:
+        spec_updates: dict[str, object] = {
+            "default_half_extents": tuple(float(x) for x in obj_half_ext),
+        }
+        if mass_override is not None:
+            spec_updates["object_mass"] = float(mass_override)
+        if spec.task_name == "CarryBox":
+            rest_z = float(obj_half_ext[2] - obj_center[2])
+            spec_updates["default_obj_pos"] = (spec.default_obj_pos[0], spec.default_obj_pos[1], rest_z)
+            spec_updates["default_target_pos"] = (spec.default_target_pos[0], spec.default_target_pos[1], rest_z)
+        spec = replace(spec, **spec_updates)
 
     mj_el = ET.Element("mujoco", model=f"sugar_g1_{spec.task_name.lower()}_sim2sim")
     ET.SubElement(mj_el, "compiler", angle="radian", autolimits="true")

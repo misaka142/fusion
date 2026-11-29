@@ -1,18 +1,51 @@
+"""Process Stage 4 Tracker rollout `.npz` trajectories into 10 Hz `sugar_il` Zarr dataset.
+
+Supports Phase II (`M2.1` + `M2.2`) offline reconstruction:
+- Diagnostic summary of terminal `ref_root_lin_vel_b`, `ref_root_ang_vel_b`, and original target errors.
+- `--hindsight_relabel`: Physics-only completion gating + Hindsight Experience Replay (HER)
+  goal relabeling strictly on terminal rollout windows (never backfilling prior sliding windows).
+- `--zero_pad_vel`: Zero out reference velocity/contact dims `[29:36]` on the 7 terminal `end_padding` frames
+  and shift `last_action` consistently.
+- `--prepend_stand_start`: Prepend 3 static-start ramp frames (`[q_stand, 0*6, 0]` -> `action[0]`)
+  on `rollout_start == 0` windows so `Generator` learns static standing start.
+- `--base_generator_ckpt` + `--export_union_normalizer`: Export a `normalizer.pkl` taking the
+  elementwise union of `[min, max]` across the pretrained checkpoint and new dataset.
+"""
+
+from __future__ import annotations
+
 import argparse
 import glob
 import os
+from pathlib import Path
+import pickle
+import sys
+from typing import Any
+
 import numpy as np
 import torch
-import numpy as np
-from tqdm import tqdm
-import zarr
-import pickle
-import matplotlib.pyplot as plt
+
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover
+    def tqdm(x):
+        return x
+
+_FUSION_ROOT = Path(__file__).resolve().parents[2]
+_SUGAR_RL_SRC = _FUSION_ROOT / "source" / "sugar_rl"
+_SUGAR_IL_SRC = _FUSION_ROOT / "source" / "sugar_il"
+for _p in (_FUSION_ROOT, _SUGAR_RL_SRC, _SUGAR_IL_SRC):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from scripts.sim2sim.scene_builder import G1_ISAACLAB_BFS_JOINT_NAMES  # noqa: E402
+from sugar_rl.supermimic.urdf_kinematics import build_g1_actuator_params  # noqa: E402
+
 
 def matrix_from_quat_np(quaternions: np.ndarray) -> np.ndarray:
     # w, x, y, z
     r, i, j, k = np.moveaxis(quaternions, -1, 0)
-    two_s = 2.0 / np.sum(quaternions**2, axis=-1)
+    two_s = 2.0 / np.clip(np.sum(quaternions**2, axis=-1), 1e-12, None)
 
     o = np.stack(
         (
@@ -30,31 +63,34 @@ def matrix_from_quat_np(quaternions: np.ndarray) -> np.ndarray:
     )
     return o.reshape(quaternions.shape[:-1] + (3, 3))
 
+
 def quat_conjugate_np(q: np.ndarray) -> np.ndarray:
     q_conj = q.copy()
     q_conj[..., 1:] *= -1
     return q_conj
 
+
 def quat_inv_np(q: np.ndarray, eps: float = 1e-9) -> np.ndarray:
     return quat_conjugate_np(q) / np.clip(np.sum(q**2, axis=-1, keepdims=True), eps, None)
+
 
 def quat_mul_np(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
     if q1.shape != q2.shape:
         raise ValueError(f"Shape mismatch: {q1.shape} != {q2.shape}")
-    
+
     orig_shape = q1.shape
     q1 = q1.reshape(-1, 4)
     q2 = q2.reshape(-1, 4)
-    
+
     w1, x1, y1, z1 = q1[:, 0], q1[:, 1], q1[:, 2], q1[:, 3]
     w2, x2, y2, z2 = q2[:, 0], q2[:, 1], q2[:, 2], q2[:, 3]
-    
+
     ww = (z1 + x1) * (x2 + y2)
     yy = (w1 - y1) * (w2 + z2)
     zz = (w1 + y1) * (w2 - z2)
     xx = ww + yy + zz
     qq = 0.5 * (xx + (z1 - x1) * (x2 - y2))
-    
+
     w = qq - ww + (z1 - y1) * (y2 - z2)
     x = qq - xx + (x1 + w1) * (x2 + w2)
     y = qq - yy + (w1 - x1) * (y2 + z2)
@@ -62,172 +98,376 @@ def quat_mul_np(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
 
     return np.stack([w, x, y, z], axis=-1).reshape(orig_shape)
 
+
 def quat_apply_np(quat: np.ndarray, vec: np.ndarray) -> np.ndarray:
     orig_shape = vec.shape
     quat = quat.reshape(-1, 4)
     vec = vec.reshape(-1, 3)
-    
+
     xyz = quat[:, 1:]
     t = np.cross(xyz, vec) * 2
     res = vec + quat[:, 0:1] * t + np.cross(xyz, t)
     return res.reshape(orig_shape)
 
-def subtract_frame_transforms_np(t01, q01, t02=None, q02=None):
+
+def subtract_frame_transforms_np(t01: np.ndarray, q01: np.ndarray, t02: np.ndarray | None = None, q02: np.ndarray | None = None):
     q10 = quat_inv_np(q01)
     q12 = quat_mul_np(q10, q02) if q02 is not None else q10
-    
+
     diff_t = (t02 - t01) if t02 is not None else -t01
     t12 = quat_apply_np(q10, diff_t)
     return t12, q12
 
 
-def extract_motion_id(npz_path: str) -> int:
-    """Extract motion_id from filename like motion_{motion_id}_env_{env_id}_t{t_start}-{t_end}_idx_{id}.npz."""
-    basename = os.path.splitext(os.path.basename(npz_path))[0]
-    return int(basename.split('_')[1])
-
-def extract_env_id(npz_path: str) -> int:
-    """Extract env_id from filename like motion_{motion_id}_env_{env_id}_t{t_start}-{t_end}_idx_{id}.npz."""
-    basename = os.path.splitext(os.path.basename(npz_path))[0]
-    return int(basename.split('_')[3])
-
-def extract_t_start(npz_path: str) -> int:
-    """Extract t_start from filename like motion_{motion_id}_env_{env_id}_t{t_start}-{t_end}_idx_{id}.npz."""
-    basename = os.path.splitext(os.path.basename(npz_path))[0]
-    t_range = basename.split('_')[4]  # 't0-99'
-    t_start = int(t_range[1:].split('-')[0])  # Remove 't' prefix and get start
-    return t_start
-
-def collect_npz_files(input_dir: str) -> list:
+def collect_npz_files(input_dir: str) -> list[str]:
     """Collect all NPZ files from input directory."""
     pattern = os.path.join(input_dir, "*.npz")
     files = sorted(glob.glob(pattern))
-    
-    # Also check for motion_*_env_*.npz pattern in subdirectories
+
     if len(files) == 0:
         pattern = os.path.join(input_dir, "**", "*.npz")
         files = sorted(glob.glob(pattern, recursive=True))
-    
+
     return files
 
-def process_data_to_dict(npz_path):
-    data = np.load(npz_path,allow_pickle=True)
 
-    # 50Hz -> 10Hz 
-    stride = 5
+def check_terminal_physics_gate(data: Any) -> tuple[bool, str]:
+    """Physics-only completion gate for terminal rollout windows (`rollout_end >= max_t - 1`)."""
+    obj_q_last = np.asarray(data["obj_quat_w"][-1], dtype=np.float64)
+    obj_up_z = float(matrix_from_quat_np(obj_q_last)[2, 2])
+    if obj_up_z < 0.94:
+        return False, f"box_tilted(up_z={obj_up_z:.3f})"
 
-    T_raw = data['body_pos_w'].shape[0] # t, nb, 3
-    nb = data['body_pos_w'].shape[1]
+    obj_z_last = float(data["obj_pos_w"][-1, 2])
+    if obj_z_last > 0.195:
+        return False, f"box_not_landed(z={obj_z_last:.3f})"
 
-    action_full = np.concatenate([
-        data['ref_joint_pos'],          # T, 29
-        data['ref_root_lin_vel_b'],   # T, 3
-        data['ref_root_ang_vel_b'],   # T, 3
-        data['ref_contact_label'][:, None], # T, 1
-    ], axis=-1)  # T, 36
+    obj_v_last = float(np.linalg.norm(data["obj_lin_vel_w"][-1]))
+    if obj_v_last > 0.08:
+        return False, f"box_moving(v={obj_v_last:.3f})"
 
-    episode_data = {
-        # state
-        'obj_pos_b': data['obj_pos_b'][::stride], # t,3
-        'obj_ori_b': matrix_from_quat_np(data['obj_quat_b'])[::stride,:,:2].reshape(-1,6), # t,6
-        'joint_pos': data['joint_pos'][::stride],   # t,29
-        'project_gravity': data['project_gravity'][::stride], # t,3
-        # command(optional)
-        'target_obj_pos_b': data['target_obj_pos_b'][::stride],   # t,3
-        'target_obj_ori_b': matrix_from_quat_np(data['target_obj_quat_b'])[::stride,:,:2].reshape(-1,6),  # t,6
-        'action': action_full[::stride], 
-        'last_action': np.concatenate([action_full[::stride][0:1], action_full[::stride][:-1]], axis=0), # t,36
-    }
+    hands_c = bool(np.asarray(data["hands_contact_label"][-1]).item())
+    if hands_c:
+        return False, "hands_still_in_contact"
+
+    pg_z = float(data["project_gravity"][-1, 2])
+    if pg_z >= -0.90:
+        return False, f"robot_tilted(pg_z={pg_z:.3f})"
+
+    return True, "ok"
 
 
-    rollout_start = int(data['rollout_start'])
-    rollout_end = int(data['rollout_end'])
-    original_max_timestep = int(data['original_max_timestep'])
-    
-    start_padded = False
-    end_padded = False
-    
-    if rollout_start == 0:
-        for key in episode_data.keys():
-            first_frame = episode_data[key][0:1]
-            episode_data[key] = np.concatenate([first_frame, episode_data[key]], axis=0)
-        start_padded = True
-    
-    if rollout_end >= original_max_timestep - 1:
-        for key in episode_data.keys():
-            last_frame = episode_data[key][-1:]
-            padding = np.repeat(last_frame, 7, axis=0)
-            episode_data[key] = np.concatenate([episode_data[key], padding], axis=0)
-        end_padded = True
+def process_data_to_dict(
+    npz_path: str,
+    hindsight_relabel: bool = False,
+    zero_pad_vel: bool = False,
+    prepend_stand_start: bool = False,
+    q_stand_bfs: np.ndarray | None = None,
+) -> tuple[dict[str, np.ndarray] | None, bool, bool, str]:
+    """Convert one 50 Hz rollout `.npz` to 10 Hz `sugar_il` episode dict."""
+    with np.load(npz_path, allow_pickle=True) as data:
+        stride = 5
+
+        rollout_start = int(data["rollout_start"])
+        rollout_end = int(data["rollout_end"])
+        original_max_timestep = int(data["original_max_timestep"])
+        is_terminal = rollout_end >= (original_max_timestep - 1)
+
+        if hindsight_relabel and is_terminal:
+            ok_phys, gate_reason = check_terminal_physics_gate(data)
+            if not ok_phys:
+                return None, False, False, gate_reason
+
+        action_full = np.concatenate(
+            [
+                data["ref_joint_pos"],  # T, 29
+                data["ref_root_lin_vel_b"],  # T, 3
+                data["ref_root_ang_vel_b"],  # T, 3
+                data["ref_contact_label"][:, None],  # T, 1
+            ],
+            axis=-1,
+        ).astype(np.float32)
+
+        action_10 = action_full[::stride]
+        last_action_10 = np.concatenate([action_10[0:1], action_10[:-1]], axis=0)
+
+        target_pos_b = data["target_obj_pos_b"][::stride].astype(np.float32)
+        target_ori_b = matrix_from_quat_np(data["target_obj_quat_b"])[::stride, :, :2].reshape(-1, 6).astype(np.float32)
+
+        # M2.1 HER: Strictly terminal windows only, recomputed in anchor frame using final settled box pose
+        if hindsight_relabel and is_terminal:
+            anchor_p = data["anchor_pos_w"][::stride].astype(np.float64)
+            anchor_q = data["anchor_quat_w"][::stride].astype(np.float64)
+            goal_p_w = np.broadcast_to(data["obj_pos_w"][-1:].astype(np.float64), anchor_p.shape)
+            goal_q_w = np.broadcast_to(data["obj_quat_w"][-1:].astype(np.float64), anchor_q.shape)
+            her_pos_b, her_quat_b = subtract_frame_transforms_np(anchor_p, anchor_q, goal_p_w, goal_q_w)
+            target_pos_b = her_pos_b.astype(np.float32)
+            target_ori_b = matrix_from_quat_np(her_quat_b)[:, :, :2].reshape(-1, 6).astype(np.float32)
+
+        episode_data: dict[str, np.ndarray] = {
+            "obj_pos_b": data["obj_pos_b"][::stride].astype(np.float32),
+            "obj_ori_b": matrix_from_quat_np(data["obj_quat_b"])[::stride, :, :2].reshape(-1, 6).astype(np.float32),
+            "joint_pos": data["joint_pos"][::stride].astype(np.float32),
+            "project_gravity": data["project_gravity"][::stride].astype(np.float32),
+            "target_obj_pos_b": target_pos_b,
+            "target_obj_ori_b": target_ori_b,
+            "action": action_10,
+            "last_action": last_action_10,
+        }
+
+        start_padded = False
+        end_padded = False
+
+        if rollout_start == 0:
+            if prepend_stand_start:
+                if q_stand_bfs is None:
+                    q_stand_bfs = build_g1_actuator_params(G1_ISAACLAB_BFS_JOINT_NAMES, device="cpu").default_joint_pos.numpy()
+                a_stand = np.zeros((1, 36), dtype=np.float32)
+                a_stand[0, :29] = q_stand_bfs.astype(np.float32)
+                a0 = episode_data["action"][0:1]
+                alphas = np.array([0.0, 1.0 / 3.0, 2.0 / 3.0], dtype=np.float32)[:, None]
+                pre_actions = (1.0 - alphas) * a_stand + alphas * a0  # (3, 36)
+                pre_last_actions = np.concatenate([a_stand, pre_actions[:-1]], axis=0)
+
+                for key in episode_data.keys():
+                    if key == "action":
+                        episode_data[key] = np.concatenate([pre_actions, episode_data[key]], axis=0)
+                    elif key == "last_action":
+                        episode_data[key][0:1] = pre_actions[-1:]
+                        episode_data[key] = np.concatenate([pre_last_actions, episode_data[key]], axis=0)
+                    elif key == "joint_pos":
+                        episode_data[key] = np.concatenate([pre_actions[:, :29].copy(), episode_data[key]], axis=0)
+                    else:
+                        first_frame = episode_data[key][0:1]
+                        episode_data[key] = np.concatenate([np.repeat(first_frame, 3, axis=0), episode_data[key]], axis=0)
+            else:
+                for key in episode_data.keys():
+                    first_frame = episode_data[key][0:1]
+                    episode_data[key] = np.concatenate([first_frame, episode_data[key]], axis=0)
+            start_padded = True
+
+        if is_terminal:
+            orig_last_action = episode_data["action"][-1:].copy()
+            for key in episode_data.keys():
+                last_frame = episode_data[key][-1:]
+                padding = np.repeat(last_frame, 7, axis=0)
+                if zero_pad_vel and key == "action":
+                    padding[:, 29:36] = 0.0
+                elif zero_pad_vel and key == "last_action":
+                    pad_act = orig_last_action.copy()
+                    pad_act[:, 29:36] = 0.0
+                    padding[0:1] = orig_last_action
+                    padding[1:] = np.repeat(pad_act, 6, axis=0)
+                episode_data[key] = np.concatenate([episode_data[key], padding], axis=0)
+            end_padded = True
+
+        return episode_data, start_padded, end_padded, "ok"
 
 
-    return episode_data, start_padded, end_padded
+def export_union_normalizer(
+    combined_by_key: dict[str, np.ndarray],
+    base_ckpt_path: str | Path,
+    out_normalizer_path: str | Path,
+) -> Any:
+    """Build & save a `LinearNormalizer` whose `[min, max]` is the union of base ckpt & new dataset."""
+    import dill
+    from sugar_il.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
 
-def main():
+    with open(base_ckpt_path, "rb") as f:
+        payload = torch.load(f, pickle_module=dill, map_location="cpu")
+
+    sd = payload["state_dicts"]["model"]
+    old_stats: dict[str, dict[str, torch.Tensor]] = {}
+    prefix = "normalizer.params_dict."
+    for k, v in sd.items():
+        if not k.startswith(prefix):
+            continue
+        rest = k[len(prefix) :]
+        parts = rest.split(".")
+        if len(parts) == 3 and parts[1] == "input_stats":
+            field, stat_name = parts[0], parts[2]
+            old_stats.setdefault(field, {})[stat_name] = v.detach().cpu().float().clone()
+
+    if not old_stats:
+        raise ValueError(f"No `normalizer.params_dict.*.input_stats.*` found in `{base_ckpt_path}`.")
+
+    union_norm = LinearNormalizer()
+    output_min, output_max, range_eps = -1.0, 1.0, 1e-4
+
+    print("\n[Normalizer Union Protection] Comparing base ckpt vs new dataset ranges:")
+    for field, arr in combined_by_key.items():
+        t_arr = torch.from_numpy(arr.reshape(-1, arr.shape[-1])).float()
+        new_min = t_arr.min(dim=0).values
+        new_max = t_arr.max(dim=0).values
+        new_mean = t_arr.mean(dim=0)
+        new_std = t_arr.std(dim=0)
+
+        if field in old_stats and "min" in old_stats[field] and "max" in old_stats[field]:
+            old_min = old_stats[field]["min"]
+            old_max = old_stats[field]["max"]
+            u_min = torch.minimum(old_min, new_min)
+            u_max = torch.maximum(old_max, new_max)
+            min_shift = float((old_min - u_min).abs().max().item())
+            max_shift = float((u_max - old_max).abs().max().item())
+            print(f"  {field:18s}: expand_low={min_shift:.4f} | expand_high={max_shift:.4f}")
+        else:
+            u_min, u_max = new_min, new_max
+            print(f"  {field:18s}: (no old stats, using new dataset min/max)")
+
+        input_range = u_max - u_min
+        ignore_dim = input_range < range_eps
+        eff_range = input_range.clone()
+        eff_range[ignore_dim] = output_max - output_min
+        scale = (output_max - output_min) / eff_range
+        offset = output_min - scale * u_min
+        offset[ignore_dim] = (output_max + output_min) / 2.0 - u_min[ignore_dim]
+
+        union_norm[field] = SingleFieldLinearNormalizer.create_manual(
+            scale=scale.float(),
+            offset=offset.float(),
+            input_stats_dict={
+                "min": u_min.float(),
+                "max": u_max.float(),
+                "mean": new_mean.float(),
+                "std": new_std.float(),
+            },
+        )
+
+    out_p = Path(out_normalizer_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_p, "wb") as f_out:
+        pickle.dump(union_norm, f_out)
+    print(f"[Normalizer Union Protection] Saved union normalizer -> {out_p}")
+    return union_norm
+
+
+def print_rollout_diagnostics(npz_file_paths: list[str]) -> None:
+    """Print terminal velocity leakage & original target error statistics across rollout `.npz` files."""
+    term_lin_norms: list[float] = []
+    term_ang_norms: list[float] = []
+    term_goal_errs: list[float] = []
+    term_phys_pass = 0
+    term_total = 0
+
+    for p in npz_file_paths:
+        with np.load(p, allow_pickle=True) as d:
+            rollout_end = int(d["rollout_end"])
+            max_t = int(d["original_max_timestep"])
+            if rollout_end >= max_t - 1:
+                term_total += 1
+                term_lin_norms.append(float(np.linalg.norm(d["ref_root_lin_vel_b"][-1])))
+                term_ang_norms.append(float(np.linalg.norm(d["ref_root_ang_vel_b"][-1])))
+                term_goal_errs.append(float(np.linalg.norm(d["obj_pos_b"][-1, :2] - d["target_obj_pos_b"][-1, :2])))
+                ok, _ = check_terminal_physics_gate(d)
+                term_phys_pass += int(ok)
+
+    if term_total > 0:
+        lv = np.asarray(term_lin_norms, dtype=np.float64)
+        av = np.asarray(term_ang_norms, dtype=np.float64)
+        ge = np.asarray(term_goal_errs, dtype=np.float64)
+        print("\n[Tracker Rollout Diagnostics (Terminal Windows)]")
+        print(f"  Terminal windows           : {term_total}/{len(npz_file_paths)} (physics-gate pass={term_phys_pass}/{term_total})")
+        print(f"  ref_root_lin_vel_b[-1] norm: median={np.median(lv):.4f} m/s | p90={np.percentile(lv, 90):.4f} | max={lv.max():.4f}")
+        print(f"  ref_root_ang_vel_b[-1] norm: median={np.median(av):.4f} rad/s | p90={np.percentile(av, 90):.4f} | max={av.max():.4f}")
+        print(f"  orig target xy error[-1]   : median={np.median(ge):.4f} m | p90={np.percentile(ge, 90):.4f} | max={ge.max():.4f}\n")
+
+
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_dir", type=str, required=True)
+    parser.add_argument("--out_zarr_name", type=str, default="il_dataset", help="Output Zarr directory name under `--data_dir`.")
+    parser.add_argument("--hindsight_relabel", action="store_true", help="M2.1: Physics-only gate + HER relabel on terminal windows.")
+    parser.add_argument("--zero_pad_vel", action="store_true", help="M2.1: Zero action[29:36] on terminal 7-frame end_padding.")
+    parser.add_argument("--prepend_stand_start", action="store_true", help="M2.1: Prepend 3 static-stand ramp frames on t=0 windows.")
+    parser.add_argument("--base_generator_ckpt", type=str, default=None, help="M2.2: Base generator.ckpt for union normalizer.")
+    parser.add_argument("--export_union_normalizer", type=str, default=None, help="M2.2: Output path for union normalizer.pkl.")
     args = parser.parse_args()
-    npz_file_paths = collect_npz_files(f'{args.data_dir}/raw_npz/trajectory_complete')
-    # Fail before creating `il_dataset/.zgroup`, otherwise an empty group is mistaken as "done" on resume
+
+    npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete")
     if not npz_file_paths:
         raise SystemExit(f"No complete tracker rollouts under {args.data_dir}/raw_npz/trajectory_complete")
 
-    zroot = zarr.open(f'{args.data_dir}/il_dataset', mode='w', zarr_version=2)
-    data_group = zroot.create_group('data')
-    meta_group = zroot.create_group('meta')
+    print_rollout_diagnostics(npz_file_paths)
 
-    all_episode_data = []
-    episode_ends = []
+    q_stand_bfs = (
+        build_g1_actuator_params(G1_ISAACLAB_BFS_JOINT_NAMES, device="cpu").default_joint_pos.numpy()
+        if args.prepend_stand_start
+        else None
+    )
+
+    all_episode_data: list[dict[str, np.ndarray]] = []
+    episode_ends: list[int] = []
     current_end = 0
-    
     start_padding_count = 0
     end_padding_count = 0
+    rejected_reasons: dict[str, int] = {}
 
     print(f"Processing {len(npz_file_paths)} files...")
-    for idx,npz_path in enumerate(tqdm(npz_file_paths)):
-
-
-        e_data, start_padded, end_padded = process_data_to_dict(npz_path)
+    for npz_path in tqdm(npz_file_paths):
+        e_data, start_padded, end_padded, reason = process_data_to_dict(
+            npz_path,
+            hindsight_relabel=args.hindsight_relabel,
+            zero_pad_vel=args.zero_pad_vel,
+            prepend_stand_start=args.prepend_stand_start,
+            q_stand_bfs=q_stand_bfs,
+        )
+        if e_data is None:
+            rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
+            continue
         all_episode_data.append(e_data)
-        
         if start_padded:
             start_padding_count += 1
         if end_padded:
             end_padding_count += 1
-        
-        current_end += e_data['action'].shape[0]
+        current_end += e_data["action"].shape[0]
         episode_ends.append(current_end)
 
-    keys = all_episode_data[0].keys()
-    for key in keys:
-        combined_data = np.concatenate([d[key] for d in all_episode_data], axis=0)
-                
-        shape = combined_data.shape
+    if not all_episode_data:
+        raise SystemExit(f"All rollouts were filtered out! Rejections: {rejected_reasons}")
 
+    keys = list(all_episode_data[0].keys())
+    combined_by_key: dict[str, np.ndarray] = {
+        key: np.concatenate([d[key] for d in all_episode_data], axis=0) for key in keys
+    }
+
+    if args.export_union_normalizer:
+        if not args.base_generator_ckpt:
+            raise ValueError("`--base_generator_ckpt` is required when `--export_union_normalizer` is set.")
+        export_union_normalizer(
+            combined_by_key=combined_by_key,
+            base_ckpt_path=args.base_generator_ckpt,
+            out_normalizer_path=args.export_union_normalizer,
+        )
+
+    import zarr
+
+    out_zarr_path = os.path.join(args.data_dir, args.out_zarr_name)
+    zroot = zarr.open(out_zarr_path, mode="w", zarr_version=2)
+    data_group = zroot.create_group("data")
+    meta_group = zroot.create_group("meta")
+
+    for key, combined_data in combined_by_key.items():
+        shape = combined_data.shape
         if combined_data.ndim == 2:
             chunks = (1000, shape[1])
         elif combined_data.ndim == 3:
             chunks = (1000, shape[1], shape[2])
         else:
             raise ValueError(f"Unsupported ndim: {combined_data.ndim}")
-
-        data_group.create_dataset(
-            name=key,
-            data=combined_data,
-            chunks=chunks,
-            overwrite=True
-        )
+        data_group.create_dataset(name=key, data=combined_data, chunks=chunks, overwrite=True)
 
     meta_group.create_dataset(
-        name='episode_ends',
+        name="episode_ends",
         data=np.array(episode_ends, dtype=np.int64),
-        overwrite=True
+        overwrite=True,
     )
 
-    print(f"Successfully saved to {args.data_dir}/zarr")
-    print(f"\nPadding Statistics:")
-    print(f"  Start padding (t=0): {start_padding_count}/{len(npz_file_paths)} trajectories")
-    print(f"  End padding (t=max): {end_padding_count}/{len(npz_file_paths)} trajectories")
+    print(f"Successfully saved {len(all_episode_data)} episodes to {out_zarr_path}")
+    if rejected_reasons:
+        print(f"  Terminal gate rejections: {rejected_reasons}")
+    print("\nPadding Statistics:")
+    print(f"  Start padding (t=0): {start_padding_count}/{len(all_episode_data)} trajectories")
+    print(f"  End padding (t=max): {end_padding_count}/{len(all_episode_data)} trajectories")
 
 
 if __name__ == "__main__":

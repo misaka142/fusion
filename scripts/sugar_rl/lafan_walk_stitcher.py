@@ -784,3 +784,467 @@ def stitch_lafan_walk_to_omni_clip(
     raise RuntimeError(
         f"No collision-free & ground-safe LAFAN1 walk match found among top-150 candidates (best score={ranked[0][0]:.3f})."
     )
+
+
+def load_lafan_turn_segments(
+    lafan_dir: Path,
+    fk_35: FastTreeKinematics,
+    sdk_for_bfs: np.ndarray,
+    body_names: list[str],
+    resample_catmull_rom_fn,
+    resample_quat_slerp_fn,
+    ang_vel_fn,
+    dt: float = 0.02,
+    arm_smooth_window: int = 19,
+    max_arm_vel: float = 4.5,
+    max_arm_acc: float = 40.0,
+    include_mirrored: bool = True,
+) -> tuple[list[LafanWalkSegment], list[LafanWalkSegment]]:
+    """Extract clean curved-walk entry segments (`seg1`) and turn-to-stand settle segments (`seg2`) for S-curve stitching."""
+    g1_dir = lafan_dir / "g1"
+    csv_files = sorted(g1_dir.glob("walk*.csv"))
+    if not csv_files:
+        raise FileNotFoundError(f"No `walk*.csv` files found under `{g1_dir}`.")
+
+    torso_idx = body_names.index("torso_link")
+    la_idx = body_names.index("left_ankle_roll_link")
+    ra_idx = body_names.index("right_ankle_roll_link")
+    lh_idx = body_names.index("left_rubber_hand")
+    rh_idx = body_names.index("right_rubber_hand")
+    arm_idxs = [i for i, n in enumerate(fk_35.env_joint_names) if any(k in n for k in ("shoulder", "elbow", "wrist"))]
+    mir_perm, mir_signs = build_bfs_sagittal_mirror_map(list(fk_35.env_joint_names))
+
+    entry_segs: list[LafanWalkSegment] = []
+    settle_segs: list[LafanWalkSegment] = []
+
+    for csv_path in csv_files:
+        arr = np.loadtxt(csv_path, delimiter=",", dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 36 or len(arr) < 120:
+            continue
+
+        pos_50_base = resample_catmull_rom_fn(arr[:, 0:3], 30.0, 50.0)
+        quat_wxyz_30 = arr[:, [6, 3, 4, 5]]
+        quat_50_base = resample_quat_slerp_fn(quat_wxyz_30, 30.0, 50.0)
+        q_bfs_50_base = resample_catmull_rom_fn(arr[:, 7:36][:, sdk_for_bfs], 30.0, 50.0)
+        if arm_idxs and arm_smooth_window >= 3:
+            q_bfs_50_base[:, arm_idxs] = _smooth_savgol_np(q_bfs_50_base[:, arm_idxs], window=arm_smooth_window, polyorder=2)
+
+        variants = [(csv_path.name, pos_50_base, quat_50_base, q_bfs_50_base)]
+        if include_mirrored:
+            p_m, q_m, j_m = mirror_sagittal_pose_Arrays(pos_50_base, quat_50_base, q_bfs_50_base, mir_perm, mir_signs)
+            variants.append((f"{csv_path.stem}__mirror.csv", p_m, q_m, j_m))
+
+        for src_label, pos_50, quat_50, q_bfs_50 in variants:
+            lin_vel = np.gradient(pos_50, dt, axis=0)
+            ang_vel = ang_vel_fn(quat_50, dt)
+            qd_bfs = np.gradient(q_bfs_50, dt, axis=0)
+            arm_vel = np.abs(np.diff(q_bfs_50[:, arm_idxs], axis=0) / dt).max(axis=1) if arm_idxs else np.zeros(len(pos_50) - 1)
+            arm_acc = np.abs(np.diff(q_bfs_50[:, arm_idxs], n=2, axis=0) / (dt * dt)).max(axis=1) if arm_idxs else np.zeros(len(pos_50) - 2)
+
+            with torch.no_grad():
+                fk_res = fk_35(
+                    torch.from_numpy(pos_50.astype(np.float32)),
+                    torch.from_numpy(quat_50.astype(np.float32)),
+                    torch.from_numpy(q_bfs_50.astype(np.float32)),
+                )
+            bpos = fk_res.tracked_pos_w.numpy().astype(np.float64)
+            torso_up_z = _quat_to_rotmat_np(fk_res.tracked_quat_w.numpy().astype(np.float64)[:, torso_idx])[:, 2, 2]
+            yaw = np.unwrap(_quat_yaw(quat_50))
+            v_xy = np.linalg.norm(lin_vel[:, :2], axis=-1)
+            min_foot_z = np.minimum(bpos[:, la_idx, 2], bpos[:, ra_idx, 2])
+            T50 = len(pos_50)
+
+            def _try_add(t_start: int, t_end: int, is_stand: bool, min_dyaw: float, max_dyaw: float, target_list: list[LafanWalkSegment]) -> bool:
+                if t_start < 5 or t_end > T50 - 5:
+                    return False
+                if float(arm_vel[t_start : t_end - 1].max()) > max_arm_vel:
+                    return False
+                if float(arm_acc[t_start : t_end - 2].max()) > max_arm_acc:
+                    return False
+                if float(torso_up_z[t_start:t_end].min()) < 0.91:
+                    return False
+                foot_slice = min_foot_z[t_start:t_end]
+                if float(foot_slice.min()) < 0.026 or float(foot_slice.max()) > 0.062:
+                    return False
+                dvec = pos_50[t_end - 1, :2] - pos_50[t_start, :2]
+                disp = float(np.linalg.norm(dvec))
+                if disp < 0.35 or disp > 1.25:
+                    return False
+                dyaw_deg = abs(float(np.degrees(yaw[t_end - 1] - yaw[t_start])))
+                if not (min_dyaw <= dyaw_deg <= max_dyaw):
+                    return False
+                v_win = v_xy[t_start:t_end]
+                if float(v_win[: len(v_win) // 2].mean()) < 0.30 or float(v_win.max()) > 1.10:
+                    return False
+
+                end_idx = t_end - 1
+                end_Rz_T = _rotate_z_mat(float(yaw[end_idx])).T
+                lh_rel = end_Rz_T @ (bpos[end_idx, lh_idx] - pos_50[end_idx])
+                rh_rel = end_Rz_T @ (bpos[end_idx, rh_idx] - pos_50[end_idx])
+                if max(float(lh_rel[0]), float(rh_rel[0])) > 0.36 or float(lh_rel[1] - rh_rel[1]) < 0.24:
+                    return False
+                la_loc, ra_loc = _local_ankle_features(
+                    pos_50[end_idx], float(yaw[end_idx]), bpos[end_idx, la_idx], bpos[end_idx, ra_idx]
+                )
+                if float(la_loc[1] - ra_loc[1]) < 0.08:
+                    return False
+                fwd_vec = np.array([np.cos(yaw[end_idx]), np.sin(yaw[end_idx])], dtype=np.float64)
+                v_fwd = float(np.dot(lin_vel[end_idx, :2], fwd_vec))
+
+                target_list.append(
+                    LafanWalkSegment(
+                        source_name=src_label,
+                        start_frame_50hz=t_start,
+                        end_frame_50hz=t_end,
+                        pos_w=pos_50[t_start:t_end].copy(),
+                        quat_wxyz=quat_50[t_start:t_end].copy(),
+                        q_bfs=q_bfs_50[t_start:t_end].copy(),
+                        qd_bfs_end=qd_bfs[end_idx].copy(),
+                        v_pelvis_end=lin_vel[end_idx].copy(),
+                        w_pelvis_end=ang_vel[end_idx].copy(),
+                        local_la_end=la_loc,
+                        local_ra_end=ra_loc,
+                        v_fwd_end=v_fwd,
+                        walk_disp_m=disp,
+                        is_stand_buffer=is_stand,
+                    )
+                )
+                return True
+
+            # 1) Turn-to-stand settle segments (Seg2): decelerating double-support ending + turn 20..65 deg
+            last_s = -100
+            for t_end in range(70, T50 - 5, 5):
+                if t_end - last_s < 10:
+                    continue
+                if (
+                    float(v_xy[t_end - 8 : t_end].max()) < 0.24
+                    and float(bpos[t_end - 1, la_idx, 2]) <= 0.058
+                    and float(bpos[t_end - 1, ra_idx, 2]) <= 0.058
+                ):
+                    slow_tail = int((v_xy[t_end - 30 : t_end] < 0.24).sum())
+                    if 4 <= slow_tail <= 20:
+                        for win_len in (55, 70, 85):
+                            if _try_add(t_end - win_len, t_end, True, 18.0, 65.0, settle_segs):
+                                last_s = t_end
+                                break
+
+            # 2) Curved entry walk segments (Seg1): moving walk windows with turn 10..45 deg
+            last_e = -100
+            for t_end in range(70, T50 - 5, 12):
+                if t_end - last_e < 16:
+                    continue
+                if float(v_xy[t_end - 1]) < 0.35:
+                    continue
+                for win_len in (50, 65):
+                    if _try_add(t_end - win_len, t_end, False, 10.0, 45.0, entry_segs):
+                        last_e = t_end
+                        break
+
+    if not entry_segs or not settle_segs:
+        raise RuntimeError(
+            f"Insufficient turn segments in `{g1_dir}` (entry={len(entry_segs)}, settle={len(settle_segs)})."
+        )
+    return entry_segs, settle_segs
+
+
+def _blend_two_segments_hermite(
+    pos_A: np.ndarray,
+    quat_A: np.ndarray,
+    q_A: np.ndarray,
+    pos_B: np.ndarray,
+    quat_B: np.ndarray,
+    q_B: np.ndarray,
+    target_yaw_A_end: float,
+    blend_frames: int,
+    dt: float,
+    ang_vel_fn,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rotate/translate segment A in SE(2) so its end meets `pos_B[0]` smoothly across `blend_frames`."""
+    yaw_A_end = float(_quat_yaw(quat_A[-1]))
+    d_yaw = float((target_yaw_A_end - yaw_A_end + np.pi) % (2.0 * np.pi) - np.pi)
+    Rz = _rotate_z_mat(d_yaw)
+    qz = np.array([np.cos(0.5 * d_yaw), 0.0, 0.0, np.sin(0.5 * d_yaw)], dtype=np.float64)
+
+    rel_p = pos_A - pos_A[-1]
+    pos_A_rot = (Rz @ rel_p.T).T
+    aw, ax, ay, az = qz
+    bw, bx, by, bz = quat_A[:, 0], quat_A[:, 1], quat_A[:, 2], quat_A[:, 3]
+    quat_A_rot = np.stack(
+        [
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        ],
+        axis=-1,
+    )
+    if np.dot(quat_A_rot[-1], quat_B[0]) < 0.0:
+        quat_A_rot = -quat_A_rot
+
+    v_A = np.clip(_estimate_initial_slope(pos_A_rot[::-1], -dt, n_frames=5), -1.1, 1.1)
+    v_A[2] = float(np.clip(v_A[2], -0.25, 0.25))
+    v_B = np.clip(_estimate_initial_slope(pos_B, dt, n_frames=5), -1.1, 1.1)
+    v_B[2] = float(np.clip(v_B[2], -0.25, 0.25))
+    qd_A = np.clip(_estimate_initial_slope(q_A[::-1], -dt, n_frames=5), -4.5, 4.5)
+    qd_B = np.clip(_estimate_initial_slope(q_B, dt, n_frames=5), -4.5, 4.5)
+    w_A = ang_vel_fn(quat_A_rot[-min(5, len(quat_A_rot)) :], dt)[-1]
+    w_B = ang_vel_fn(quat_B[: min(5, len(quat_B))], dt)[0]
+
+    T_dur = (blend_frames + 1) * dt
+    u = np.arange(1, blend_frames + 1, dtype=np.float64) / float(blend_frames + 1)
+    pos_A_end_xy = pos_B[0, :2] - 0.5 * (v_A[:2] + v_B[:2]) * T_dur
+    pos_A_end = np.array([pos_A_end_xy[0], pos_A_end_xy[1], float(pos_A[-1, 2])], dtype=np.float64)
+    pos_A_aligned = pos_A_rot + pos_A_end
+    blend_pos = _cubic_hermite(pos_A_end, v_A, pos_B[0], v_B, u, T_dur)
+    blend_q = _cubic_hermite(q_A[-1], qd_A, q_B[0], qd_B, u, T_dur)
+
+    R_A = _quat_to_rotmat_np(quat_A_rot[-1])
+    R_B = _quat_to_rotmat_np(quat_B[0])
+    theta_rel = _rotmat_to_rotvec(R_A.T @ R_B)
+    theta_u = _cubic_hermite(np.zeros(3), R_A.T @ w_A, theta_rel, R_A.T @ w_B, u, T_dur)
+    R_blend = np.stack([R_A @ _rotvec_to_rotmat(tv) for tv in theta_u], axis=0)
+    quat_blend = _rotmat_to_quat_wxyz(R_blend)
+    if np.dot(quat_blend[0], quat_A_rot[-1]) < 0.0:
+        quat_blend = -quat_blend
+
+    return (
+        np.concatenate([pos_A_aligned, blend_pos], axis=0),
+        np.concatenate([quat_A_rot, quat_blend], axis=0),
+        np.concatenate([q_A, blend_q], axis=0),
+    )
+
+
+def stitch_scurve_walk_to_omni_clip(
+    omni_pos: np.ndarray,
+    omni_quat_wxyz: np.ndarray,
+    omni_q_bfs: np.ndarray,
+    omni_bpos: np.ndarray,
+    omni_obj_pos: np.ndarray,
+    omni_obj_rot: np.ndarray,
+    omni_contact: np.ndarray,
+    box_half_extents: np.ndarray,
+    entry_segments: list[LafanWalkSegment],
+    settle_segments: list[LafanWalkSegment],
+    fk_35: FastTreeKinematics,
+    body_names: list[str],
+    ang_vel_fn,
+    target_sign: int = 1,
+    blend_frames: int = 16,
+    dt: float = 0.02,
+    dist_range_m: tuple[float, float] = (0.95, 1.50),
+    oblique_angle_deg_range: tuple[float, float] = (25.0, 45.0),
+    max_init_heading_err_deg: float = 15.0,
+    seed: int = 0,
+) -> dict:
+    """Stitch an S-curve two-segment opposite-turn LAFAN1 approach ahead of `omni[0]` (`M3.1`)."""
+    pelvis_idx = body_names.index("pelvis")
+    la_idx = body_names.index("left_ankle_roll_link")
+    ra_idx = body_names.index("right_ankle_roll_link")
+    torso_idx = body_names.index("torso_link")
+    lh_idx = body_names.index("left_rubber_hand")
+    rh_idx = body_names.index("right_rubber_hand")
+    check_idxs = [
+        body_names.index(n)
+        for n in (
+            "pelvis",
+            "torso_link",
+            "head_link",
+            "left_knee_link",
+            "right_knee_link",
+            "left_ankle_roll_link",
+            "right_ankle_roll_link",
+            "left_elbow_link",
+            "right_elbow_link",
+            "left_rubber_hand",
+            "right_rubber_hand",
+        )
+    ]
+
+    yaw_omni0 = float(_quat_yaw(omni_quat_wxyz[0]))
+    la_omni, ra_omni = _local_ankle_features(omni_pos[0], yaw_omni0, omni_bpos[0, la_idx], omni_bpos[0, ra_idx])
+    omni_span = la_omni - ra_omni
+    box_xy = omni_obj_pos[0, :2]
+
+    # Rank Seg2 (turn-to-stand settle) by ankle-phase match + desired turn sign
+    settle_ranked: list[tuple[float, int]] = []
+    for idx, seg2 in enumerate(settle_segments):
+        yaws2 = np.unwrap(_quat_yaw(seg2.quat_wxyz))
+        dyaw2 = float(yaws2[-1] - yaws2[0])
+        # If starting on +side of approach corridor (`target_sign > 0`), Seg2 must turn right (`dyaw2 < 0`) to align with omni0
+        if target_sign * dyaw2 >= -np.radians(15.0):
+            continue
+        seg_span = seg2.local_la_end - seg2.local_ra_end
+        ank_err = float(np.linalg.norm(seg2.local_la_end - la_omni) + np.linalg.norm(seg2.local_ra_end - ra_omni))
+        span_err = float(np.linalg.norm(seg_span[:2] - omni_span[:2]))
+        pz_err = abs(float(seg2.pos_w[-1, 2]) - float(omni_pos[0, 2]))
+        settle_ranked.append((0.45 * ank_err + 3.0 * span_err + 0.8 * pz_err, idx))
+    settle_ranked.sort(key=lambda x: x[0])
+
+    # Collect opposite-turn entry segments (`Seg1`: opposite yaw delta sign to `Seg2`)
+    entry_cands: list[tuple[int, float]] = []
+    for idx, seg1 in enumerate(entry_segments):
+        yaws1 = np.unwrap(_quat_yaw(seg1.quat_wxyz))
+        dyaw1 = float(yaws1[-1] - yaws1[0])
+        if target_sign * dyaw1 <= np.radians(8.0):
+            continue
+        entry_cands.append((idx, dyaw1))
+
+    if not settle_ranked or not entry_cands:
+        raise RuntimeError(f"No opposite-turn segment pairs available for target_sign={target_sign}.")
+
+    rng = np.random.default_rng(seed)
+    entry_order = [entry_cands[i][0] for i in rng.permutation(len(entry_cands))[:45]]
+
+    for _, idx2 in settle_ranked[:30]:
+        seg2 = settle_segments[idx2]
+        # Attach Seg2 ahead of omni[0]
+        try:
+            st_tail = stitch_lafan_walk_to_omni_clip(
+                omni_pos=omni_pos,
+                omni_quat_wxyz=omni_quat_wxyz,
+                omni_q_bfs=omni_q_bfs,
+                omni_bpos=omni_bpos,
+                omni_obj_pos=omni_obj_pos,
+                omni_obj_rot=omni_obj_rot,
+                omni_contact=omni_contact,
+                box_half_extents=box_half_extents,
+                segments=[seg2],
+                usage_counts={},
+                fk_35=fk_35,
+                body_names=body_names,
+                ang_vel_fn=ang_vel_fn,
+                blend_frames=blend_frames,
+                dt=dt,
+                pin_stance_foot=True,
+                approach_yaw_offset_rad=0.0,
+            )
+        except Exception:
+            continue
+
+        tail_len = len(st_tail["joint_pos"]) - len(omni_q_bfs)
+        seg2_pos = st_tail["body_pos_w"][:tail_len, 0].astype(np.float64)
+        seg2_quat = st_tail["body_quat_w"][:tail_len, 0].astype(np.float64)
+        seg2_q = st_tail["joint_pos"][:tail_len].astype(np.float64)
+        yaw_2_start = float(_quat_yaw(seg2_quat[0]))
+
+        for idx1 in entry_order:
+            seg1 = entry_segments[idx1]
+            # Try small seam heading offsets so start pose aligns cleanly toward box center
+            for seam_off_deg in (0.0, 5.0 * target_sign, -5.0 * target_sign, 10.0 * target_sign):
+                target_yaw_1_end = yaw_2_start + np.radians(seam_off_deg)
+                pre1_pos, pre1_quat, pre1_q = _blend_two_segments_hermite(
+                    seg1.pos_w,
+                    seg1.quat_wxyz,
+                    seg1.q_bfs,
+                    seg2_pos,
+                    seg2_quat,
+                    seg2_q,
+                    target_yaw_A_end=target_yaw_1_end,
+                    blend_frames=blend_frames,
+                    dt=dt,
+                    ang_vel_fn=ang_vel_fn,
+                )
+                pre_pos = np.concatenate([pre1_pos, seg2_pos], axis=0)
+                pre_quat = np.concatenate([pre1_quat, seg2_quat], axis=0)
+                pre_q = np.concatenate([pre1_q, seg2_q], axis=0)
+
+                # Geometric checks: d0 in [0.95, 1.50]m, oblique angle in [25, 45] deg, start heading <= 15 deg
+                vec_to_box = box_xy - pre_pos[0, :2]
+                d0 = float(np.linalg.norm(vec_to_box))
+                if not (dist_range_m[0] <= d0 <= dist_range_m[1]):
+                    continue
+                ray_yaw = float(np.arctan2(vec_to_box[1], vec_to_box[0]))
+                oblique_deg = abs(float(np.degrees((ray_yaw - yaw_omni0 + np.pi) % (2.0 * np.pi) - np.pi)))
+                if not (oblique_angle_deg_range[0] <= oblique_deg <= oblique_angle_deg_range[1]):
+                    continue
+                init_yaw = float(_quat_yaw(pre_quat[0]))
+                heading_err_deg = abs(float(np.degrees((init_yaw - ray_yaw + np.pi) % (2.0 * np.pi) - np.pi)))
+                if heading_err_deg > max_init_heading_err_deg:
+                    continue
+
+                full_quat = np.concatenate([pre_quat, omni_quat_wxyz], axis=0)
+                for t in range(1, len(full_quat)):
+                    if np.dot(full_quat[t], full_quat[t - 1]) < 0.0:
+                        full_quat[t] = -full_quat[t]
+
+                with torch.no_grad():
+                    fk_pre = fk_35(
+                        torch.from_numpy(pre_pos.astype(np.float32)),
+                        torch.from_numpy(full_quat[: len(pre_pos)].astype(np.float32)),
+                        torch.from_numpy(pre_q.astype(np.float32)),
+                    )
+                bpos_pre = fk_pre.tracked_pos_w.numpy().astype(np.float64)
+                bquat_pre = fk_pre.tracked_quat_w.numpy().astype(np.float64)
+
+                min_fz = np.minimum(bpos_pre[:, la_idx, 2], bpos_pre[:, ra_idx, 2])
+                if float(min_fz.min()) < 0.022 or float(min_fz.max()) > 0.060:
+                    continue
+
+                # Uncrossed arms & legs
+                R_torso_pre = _quat_to_rotmat_np(bquat_pre[:, torso_idx])
+                lh_loc_y = np.einsum("ti,ti->t", R_torso_pre[:, :, 1], bpos_pre[:, lh_idx] - bpos_pre[:, torso_idx])
+                rh_loc_y = np.einsum("ti,ti->t", R_torso_pre[:, :, 1], bpos_pre[:, rh_idx] - bpos_pre[:, torso_idx])
+                if float((lh_loc_y - rh_loc_y).min()) < 0.22:
+                    continue
+                ank_diff = bpos_pre[:, la_idx, :2] - bpos_pre[:, ra_idx, :2]
+                yaw_pre = _quat_yaw(full_quat[: len(pre_pos)])
+                fwd_pre = np.stack([np.cos(yaw_pre), np.sin(yaw_pre)], axis=-1)
+                left_pre = np.stack([-np.sin(yaw_pre), np.cos(yaw_pre)], axis=-1)
+                if np.any((np.abs(np.sum(ank_diff * fwd_pre, axis=-1)) < 0.16) & (np.sum(ank_diff * left_pre, axis=-1) < 0.035)):
+                    continue
+
+                # Box OBB clearance >= 0.05m across approach
+                dists = _box_obb_surface_distance(bpos_pre[:, check_idxs, :], omni_obj_pos[0], omni_obj_rot[0], box_half_extents)
+                if float(dists.min()) < 0.050:
+                    continue
+
+                # Recompute full unified FK & velocities
+                full_pos = np.concatenate([pre_pos, omni_pos], axis=0)
+                full_q = np.concatenate([pre_q, omni_q_bfs], axis=0)
+                full_lin_vel = np.gradient(full_pos, dt, axis=0).astype(np.float32)
+                full_ang_vel = ang_vel_fn(full_quat, dt).astype(np.float32)
+                full_q_vel = np.gradient(full_q, dt, axis=0).astype(np.float32)
+                with torch.no_grad():
+                    fk_full = fk_35(
+                        torch.from_numpy(full_pos.astype(np.float32)),
+                        torch.from_numpy(full_quat.astype(np.float32)),
+                        torch.from_numpy(full_q.astype(np.float32)),
+                        torch.from_numpy(full_lin_vel),
+                        torch.from_numpy(full_ang_vel),
+                        torch.from_numpy(full_q_vel),
+                    )
+
+                T_pre = len(pre_pos)
+                full_obj_pos = np.concatenate([np.repeat(omni_obj_pos[0:1], T_pre, axis=0), omni_obj_pos], axis=0)
+                full_obj_rot = np.concatenate([np.repeat(omni_obj_rot[0:1], T_pre, axis=0), omni_obj_rot], axis=0)
+                full_obj_lin_vel = np.gradient(full_obj_pos, dt, axis=0).astype(np.float32)
+                obj_ang_vel_pre = np.zeros((T_pre, 3), dtype=np.float32)
+                full_contact = np.concatenate([np.zeros(T_pre, dtype=bool), omni_contact.astype(bool)], axis=0)
+
+                return {
+                    "joint_pos": full_q.astype(np.float32),
+                    "joint_vel": full_q_vel,
+                    "body_pos_w": fk_full.tracked_pos_w.numpy().astype(np.float32),
+                    "body_quat_w": fk_full.tracked_quat_w.numpy().astype(np.float32),
+                    "body_lin_vel_w": fk_full.tracked_lin_vel_w.numpy().astype(np.float32),
+                    "body_ang_vel_w": fk_full.tracked_ang_vel_w.numpy().astype(np.float32),
+                    "obj_pos": full_obj_pos.astype(np.float32),
+                    "obj_rot": full_obj_rot.astype(np.float32),
+                    "obj_lin_vel": full_obj_lin_vel,
+                    "obj_ang_vel_pre": obj_ang_vel_pre,
+                    "contact": full_contact,
+                    "meta": {
+                        "scurve": True,
+                        "lafan_source": f"{seg1.source_name}+{seg2.source_name}",
+                        "lafan_frames_50hz": int(len(pre_pos)),
+                        "blend_frames_50hz": int(blend_frames),
+                        "start_dist_m": round(d0, 3),
+                        "oblique_angle_deg": round(oblique_deg, 2),
+                        "init_heading_err_deg": round(heading_err_deg, 2),
+                        "min_box_clearance_m": round(float(dists.min()), 4),
+                    },
+                }
+
+    raise RuntimeError(
+        f"No valid S-curve pair found matching d in {dist_range_m} and oblique in {oblique_angle_deg_range}."
+    )

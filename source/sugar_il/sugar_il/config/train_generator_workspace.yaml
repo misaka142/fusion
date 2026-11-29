@@ -20,6 +20,7 @@ keypoint_visible_rate: 1.0
 obs_as_cond: True
 use_last_action: True
 use_target: null
+supports_stand_start: False
 num_epochs: null
 dataset_path: null
 log_path: null

@@ -62,6 +62,13 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--sim_dt", type=float, default=0.002, help="MuJoCo physics timestep in seconds (default: 0.002 = 500Hz).")
     p.add_argument("--control_dt", type=float, default=0.02, help="Policy control timestep in seconds (default: 0.02 = 50Hz).")
     p.add_argument("--generator_interval", type=int, default=20, help="Generator replanning interval in 50Hz steps (default: 20 = 0.4s).")
+    p.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible diffusion sampling.")
+    p.add_argument("--cmd_lag_steps", type=int, default=5, help="Autoregressive `last_command` lag in 50Hz steps (default: 5 = 10Hz stride).")
+    p.add_argument("--crossfade_steps", type=int, default=4, help="Short-window cross-fade steps on block boundaries (default: 4; 0 disables).")
+    p.add_argument("--init_cmd_mode", type=str, choices=["auto", "walk_guide", "zero_stand"], default="auto", help="Autonomous nominal-stand start `last_command` init mode.")
+    p.add_argument("--no_settle_latch", action="store_true", help="Disable Phase I steady-state placement latch.")
+    p.add_argument("--no_deadlock_escape", action="store_true", help="Disable Phase I pre-pickup deadlock escape.")
+    p.add_argument("--canonicalize_box_c4", action="store_true", help="Optional static initial C4 box yaw canonicalization (default: off).")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="PyTorch inference device.")
 
     p.add_argument("--steps", type=int, default=None, help="Max 50Hz control steps to run (default: unlimited in viewer, 500 in headless/video).")
@@ -92,6 +99,13 @@ def main() -> None:
         control_dt=args.control_dt,
         generator_call_interval=args.generator_interval,
         device=args.device,
+        cmd_lag_steps=args.cmd_lag_steps,
+        init_cmd_mode=args.init_cmd_mode,
+        crossfade_steps=args.crossfade_steps,
+        enable_settle_latch=not args.no_settle_latch,
+        enable_deadlock_escape=not args.no_deadlock_escape,
+        canonicalize_box_c4=args.canonicalize_box_c4,
+        seed=args.seed,
     )
 
     custom_obj_pos = tuple(args.obj_pos) if args.obj_pos is not None else None

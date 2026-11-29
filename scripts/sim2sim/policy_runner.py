@@ -34,6 +34,7 @@ from sugar_rl.pickle_compat import load_pickle_compat  # noqa: E402
 from sugar_rl.supermimic.hoi_task import HISTORY_LEN, TRACKER_OBS_DIM, TrackerHistoryState  # noqa: E402
 from sugar_rl.supermimic.rotations import (  # noqa: E402
     quat_apply_inverse,
+    quat_mul,
     quat_normalize,
     rotmat_to_quat,
     subtract_frame_transforms,
@@ -279,6 +280,13 @@ class MuJoCoSim2SimRunner:
         generator_call_interval: int = 20,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         scene_xml_out: str | Path | None = None,
+        cmd_lag_steps: int = 5,
+        init_cmd_mode: str = "auto",
+        crossfade_steps: int = 4,
+        enable_settle_latch: bool = True,
+        enable_deadlock_escape: bool = True,
+        canonicalize_box_c4: bool = False,
+        seed: int | None = None,
     ) -> None:
         if mode not in ("replay", "autonomous"):
             raise ValueError(f"Unsupported mode '{mode}'. Expected 'replay' or 'autonomous'.")
@@ -286,6 +294,10 @@ class MuJoCoSim2SimRunner:
             raise ValueError("`--generator_ckpt` is required when running in `--mode autonomous`.")
         if mode == "replay" and motion_folder is None:
             raise ValueError("`--motion_folder` is required when running in `--mode replay`.")
+        if init_cmd_mode not in ("auto", "walk_guide", "zero_stand"):
+            raise ValueError(
+                f"Unsupported init_cmd_mode '{init_cmd_mode}'. Expected 'auto', 'walk_guide', or 'zero_stand'."
+            )
 
         self.mode = mode
         self.device = torch.device(device)
@@ -293,6 +305,14 @@ class MuJoCoSim2SimRunner:
         self.control_dt = float(control_dt)
         self.decimation = max(1, int(round(self.control_dt / self.sim_dt)))
         self.generator_call_interval = int(generator_call_interval)
+        self.cmd_lag_steps = max(1, int(cmd_lag_steps))
+        self.init_cmd_mode = str(init_cmd_mode)
+        self.crossfade_steps = max(0, int(crossfade_steps))
+        self.enable_settle_latch = bool(enable_settle_latch)
+        self.enable_deadlock_escape = bool(enable_deadlock_escape)
+        self.canonicalize_box_c4 = bool(canonicalize_box_c4)
+        self.default_seed = seed
+        self.active_seed: int | None = seed
 
         # 1. Build task-aligned MuJoCo scene XML & compile MjModel / MjData
         self.xml_path, self.spec, self.asset_report = build_mujoco_scene_xml(
@@ -319,12 +339,14 @@ class MuJoCoSim2SimRunner:
         # 4. Optional high-level Diffusion Generator (`sugar_il`)
         self.generator: Any = None
         self.downsample_rate: int = 5
+        self.supports_stand_start: bool = False
         if self.mode == "autonomous":
             from sugar_il.wrapper.sugar_il_wrapper import DOWNSAMPLE_RATE, GeneratorObs, GeneratorWrapper
 
             self._GeneratorObs = GeneratorObs
             self.downsample_rate = int(DOWNSAMPLE_RATE)
             self.generator = GeneratorWrapper.load(str(generator_ckpt), device=str(self.device))
+            self.supports_stand_start = bool(getattr(self.generator.cfg, "supports_stand_start", False))
             n_obs = int(self.generator.n_obs_steps)
             n_act = int(self.generator.n_action_steps)
             obs_buf_len = (n_obs - 1) * self.downsample_rate + 1
@@ -348,10 +370,30 @@ class MuJoCoSim2SimRunner:
         self.step_count: int = 0
         self.last_action = torch.zeros(1, 29, device=self.device)
         self.last_command = torch.zeros(1, 1, 36, device=self.device)
+        self.cmd_exec_hist = torch.zeros(1, self.cmd_lag_steps, 36, device=self.device)
         self.current_cmd_36 = torch.zeros(1, 36, device=self.device)
+        self.current_cmd_36_bfs = torch.zeros(1, 36, device=self.device)
+        self.prev_exec_cmd_36 = torch.zeros(1, 36, device=self.device)
         self.history: TrackerHistoryState | None = None
         self.target_pos_w = torch.tensor([self.spec.default_target_pos], dtype=torch.float32, device=self.device)
         self.target_quat_w = torch.tensor([self.spec.default_target_quat], dtype=torch.float32, device=self.device)
+
+        # Phase I state: steady-state placement latch, pre-latch KPI snapshot, deadlock escape, static C4
+        self.rest_obj_z = float(self.spec.default_half_extents[2])
+        self.has_lifted_box: bool = False
+        self.settle_counter: int = 0
+        self.is_latched: bool = False
+        self.latch_step: int = -1
+        self.latched_q_pol = torch.zeros(1, 29, device=self.device)
+        self.latched_q_bfs = torch.zeros(1, 29, device=self.device)
+        self.latched_start_cmd_bfs = torch.zeros(1, 36, device=self.device)
+        self.deadlock_counter: int = 0
+        self.deadlock_escapes: int = 0
+        self._snap_settle_counter: int = 0
+        self.first_settle_step: int = -1
+        self.placement_err_xy_at_settle: float = float("nan")
+        self.c4_box_quat_mul: Tensor | None = None
+        self.last_cmd_jump_rad: float = 0.0
 
     def _setup_mujoco_indices(self) -> None:
         """Build exact index permutations between MuJoCo qpos/qvel/ctrl and Policy 29-DoF joint order."""
@@ -359,6 +401,8 @@ class MuJoCoSim2SimRunner:
         self.torso_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
         self.obj_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "obj")
         self.target_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "target_vis")
+        self.left_ankle_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "left_ankle_roll_link")
+        self.right_ankle_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "right_ankle_roll_link")
         self.target_mocap_id = int(self.mj_model.body_mocapid[self.target_body_id])
 
         if min(self.pelvis_body_id, self.torso_body_id, self.obj_body_id) < 0:
@@ -393,6 +437,7 @@ class MuJoCoSim2SimRunner:
             dtype=torch.long,
             device=self.device,
         )
+        self.pol_to_bfs_idx = torch.argsort(self.bfs_to_pol_idx)
 
         # Numpy actuator gains in Policy joint order & sync to MuJoCo `<position>` implicit PD actuators
         self.kp_np = self.tracker.stiffness.detach().cpu().numpy().astype(np.float64)
@@ -455,6 +500,13 @@ class MuJoCoSim2SimRunner:
         obj_quat_w = quat_normalize(
             torch.as_tensor(self.mj_data.qpos[o_adr + 3 : o_adr + 7], dtype=torch.float32, device=self.device).view(1, 4)
         )
+        if self.c4_box_quat_mul is not None:
+            obj_quat_w = quat_normalize(quat_mul(obj_quat_w, self.c4_box_quat_mul))
+        obj_lin_vel_w = torch.as_tensor(
+            self.mj_data.qvel[self.obj_dof_adr : self.obj_dof_adr + 3], dtype=torch.float32, device=self.device
+        ).view(1, 3)
+        l_ankle_z = float(self.mj_data.xpos[self.left_ankle_body_id, 2]) if self.left_ankle_body_id >= 0 else 0.04
+        r_ankle_z = float(self.mj_data.xpos[self.right_ankle_body_id, 2]) if self.right_ankle_body_id >= 0 else 0.04
 
         grav_w = torch.tensor([[0.0, 0.0, -1.0]], dtype=torch.float32, device=self.device)
         proj_grav = quat_apply_inverse(root_quat_w, grav_w)
@@ -475,14 +527,82 @@ class MuJoCoSim2SimRunner:
             "anchor_quat_w": anchor_quat_w,
             "obj_pos_w": obj_pos_w,
             "obj_quat_w": obj_quat_w,
+            "obj_lin_vel_w": obj_lin_vel_w,
             "obj_pos_b": obj_pos_b,
             "obj_quat_b": obj_quat_b,
             "obj_ori_6d": obj_ori_6d,
+            "max_ankle_z": max(l_ankle_z, r_ankle_z),
         }
 
     # ------------------------------------------------------------------
-    # Reset & Initialization
+    # Reset & Initialization Helpers (M1.0 / M1.3)
     # ------------------------------------------------------------------
+
+    def _set_rng_seed(self, seed: int | None) -> None:
+        if seed is None:
+            return
+        self.active_seed = int(seed)
+        torch.manual_seed(self.active_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(self.active_seed)
+        np.random.seed(self.active_seed % (2**32 - 1))
+
+    def _resolve_init_cmd_mode(self) -> str:
+        if self.init_cmd_mode == "auto":
+            return "zero_stand" if self.supports_stand_start else "walk_guide"
+        return self.init_cmd_mode
+
+    def _get_clip_command_bfs(self, t_idx: int) -> Tensor:
+        assert self.clip is not None
+        t = min(max(0, int(t_idx)), self.clip.length - 1)
+        q_ref_bfs = self.clip.joint_pos_bfs[t : t + 1]
+        rq = self.clip.root_quat_w[t : t + 1]
+        v_b = quat_apply_inverse(rq, self.clip.root_lin_vel_w[t : t + 1])
+        w_b = quat_apply_inverse(rq, self.clip.root_ang_vel_w[t : t + 1])
+        c = self.clip.contact_label[t : t + 1]
+        return torch.cat([q_ref_bfs, v_b, w_b, c], dim=-1)
+
+    def _build_stand_cmd_bfs(self, st: dict[str, Tensor]) -> Tensor:
+        q_bfs = st["q"][:, self.pol_to_bfs_idx]
+        zeros7 = torch.zeros(1, 7, dtype=torch.float32, device=self.device)
+        return torch.cat([q_bfs, zeros7], dim=-1)
+
+    def _build_walk_guide_cmd_bfs(self, st: dict[str, Tensor]) -> Tensor:
+        q_bfs = st["q"][:, self.pol_to_bfs_idx]
+        d_xy = st["obj_pos_w"][0, :2] - st["root_pos_w"][0, :2]
+        dist = float(d_xy.norm().item())
+        dir_w = torch.zeros(1, 3, dtype=torch.float32, device=self.device)
+        if dist > 1e-4:
+            dir_w[0, :2] = d_xy / dist
+        else:
+            dir_w[0, 0] = 1.0
+        dir_b = quat_apply_inverse(st["root_quat_w"], dir_w)
+        dir_b_xy = dir_b[0, :2]
+        bn = float(dir_b_xy.norm().item())
+        if bn > 1e-4:
+            dir_b_xy = dir_b_xy / bn
+        else:
+            dir_b_xy = torch.tensor([1.0, 0.0], dtype=torch.float32, device=self.device)
+        vx_guide = 0.50 * float(dir_b_xy[0].item())
+        vy_guide = 0.50 * float(dir_b_xy[1].item())
+        yaw_err = float(np.arctan2(float(dir_b_xy[1].item()), float(dir_b_xy[0].item())))
+        w_yaw_guide = float(np.clip(0.8 * yaw_err, -0.6, 0.6))
+        vel_and_c = torch.tensor(
+            [[vx_guide, vy_guide, 0.0, 0.0, 0.0, w_yaw_guide, 0.0]],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        return torch.cat([q_bfs, vel_and_c], dim=-1)
+
+    def _init_cmd_exec_hist(self, cmd_bfs: Tensor) -> None:
+        self.cmd_exec_hist = cmd_bfs.unsqueeze(1).repeat(1, self.cmd_lag_steps, 1).clone()
+        self.last_command = self.cmd_exec_hist[:, 0:1, :].clone()
+
+    def _push_cmd_exec_hist(self, executed_cmd_36_bfs: Tensor) -> None:
+        if self.cmd_lag_steps > 1:
+            self.cmd_exec_hist[:, :-1, :] = self.cmd_exec_hist[:, 1:, :].clone()
+        self.cmd_exec_hist[:, -1, :] = executed_cmd_36_bfs
+        self.last_command = self.cmd_exec_hist[:, 0:1, :].clone()
 
     def reset(
         self,
@@ -490,15 +610,20 @@ class MuJoCoSim2SimRunner:
         custom_obj_quat: tuple[float, float, float, float] | None = None,
         custom_target_pos: tuple[float, float, float] | None = None,
         custom_target_quat: tuple[float, float, float, float] | None = None,
+        seed: int | None = None,
     ) -> dict[str, Tensor]:
         """Reset MuJoCo simulation, 5-step Tracker history, and (if autonomous) Generator buffers."""
+        self._set_rng_seed(seed if seed is not None else self.default_seed)
         mujoco.mj_resetData(self.mj_model, self.mj_data)
         p_adr = self.pelvis_qpos_adr
         v_adr = self.pelvis_dof_adr
         o_adr = self.obj_qpos_adr
         ov_adr = self.obj_dof_adr
 
-        if self.clip is not None:
+        # Custom object pose benchmarks must spawn the robot in nominal standing pose rather than clip[0]
+        use_clip_init = (self.clip is not None) and (self.mode == "replay" or custom_obj_pos is None)
+        if use_clip_init:
+            assert self.clip is not None
             # Initialize from frame 0 of the loaded SUGAR reference clip
             q0_pol = self.clip.joint_pos_bfs[0, self.bfs_to_pol_idx].detach().cpu().numpy()
             qd0_pol = self.clip.joint_vel_bfs[0, self.bfs_to_pol_idx].detach().cpu().numpy()
@@ -564,9 +689,38 @@ class MuJoCoSim2SimRunner:
 
         mujoco.mj_forward(self.mj_model, self.mj_data)
 
+        # Reset Phase I state & optional static C4 canonicalization (fixed for whole episode; never switched mid-run)
         self.step_count = 0
         self.last_action.zero_()
         self.last_command.zero_()
+        self.cmd_exec_hist.zero_()
+        self.has_lifted_box = False
+        self.settle_counter = 0
+        self.is_latched = False
+        self.latch_step = -1
+        self.latched_q_pol.zero_()
+        self.latched_q_bfs.zero_()
+        self.latched_start_cmd_bfs.zero_()
+        self.deadlock_counter = 0
+        self.deadlock_escapes = 0
+        self._snap_settle_counter = 0
+        self.first_settle_step = -1
+        self.placement_err_xy_at_settle = float("nan")
+        self.last_cmd_jump_rad = 0.0
+        self.c4_box_quat_mul = None
+
+        if self.canonicalize_box_c4 and self.spec.task_name == "CarryBox":
+            o_q = self.mj_data.qpos[o_adr + 3 : o_adr + 7]
+            box_yaw = float(np.arctan2(2.0 * (o_q[0] * o_q[3] + o_q[1] * o_q[2]), 1.0 - 2.0 * (o_q[2] ** 2 + o_q[3] ** 2)))
+            ray = self.mj_data.qpos[o_adr : o_adr + 2] - self.mj_data.qpos[p_adr : p_adr + 2]
+            ray_yaw = float(np.arctan2(ray[1], ray[0])) if np.linalg.norm(ray) > 1e-4 else 0.0
+            k_c4 = int(round((ray_yaw - box_yaw) / (0.5 * np.pi)))
+            d_yaw = k_c4 * 0.5 * np.pi
+            self.c4_box_quat_mul = torch.tensor(
+                [[float(np.cos(0.5 * d_yaw)), 0.0, 0.0, float(np.sin(0.5 * d_yaw))]],
+                dtype=torch.float32,
+                device=self.device,
+            )
 
         st = self._read_mujoco_tensors()
         self.history = TrackerHistoryState(
@@ -578,12 +732,21 @@ class MuJoCoSim2SimRunner:
         )
 
         if self.mode == "autonomous":
+            if use_clip_init:
+                init_cmd_bfs = self._get_clip_command_bfs(0)
+            elif self._resolve_init_cmd_mode() == "zero_stand":
+                init_cmd_bfs = self._build_stand_cmd_bfs(st)
+            else:
+                init_cmd_bfs = self._build_walk_guide_cmd_bfs(st)
+            self._init_cmd_exec_hist(init_cmd_bfs)
             self._fill_generator_obs_buffer(st)
             self._run_generator_inference()
             self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
-            self.last_command = self.gen_cmd_buffer_bfs[:, 0:1, :].clone()
+            self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
+            self.prev_exec_cmd_36 = self.current_cmd_36.clone()
         else:
             self.current_cmd_36 = self._get_replay_command(0)
+            self.prev_exec_cmd_36 = self.current_cmd_36.clone()
 
         return st
 
@@ -633,7 +796,7 @@ class MuJoCoSim2SimRunner:
                 self.gen_obs_buffer[k][:, :-1] = self.gen_obs_buffer[k][:, 1:].clone()
             self.gen_obs_buffer[k][:, -1] = val
 
-    def _run_generator_inference(self) -> None:
+    def _run_generator_inference(self, old_tail_bfs: Tensor | None = None) -> None:
         gen_obs = self._GeneratorObs(
             obj_pos_b=self.gen_obs_buffer["obj_pos_b"],
             obj_ori_b=self.gen_obs_buffer["obj_ori_b"],
@@ -644,6 +807,14 @@ class MuJoCoSim2SimRunner:
             last_command=self.gen_obs_buffer["last_command"],
         )
         pred_bfs = self.generator.predict(gen_obs)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
+        # M1.2: Short-window cross-fade on continuous dims [:35] at block boundaries (preserve contact bit [35])
+        if old_tail_bfs is not None and old_tail_bfs.shape[1] > 0:
+            k_fade = min(int(old_tail_bfs.shape[1]), int(pred_bfs.shape[1]))
+            alphas = torch.arange(1, k_fade + 1, dtype=pred_bfs.dtype, device=pred_bfs.device).view(1, k_fade, 1) / float(
+                k_fade + 1
+            )
+            pred_bfs = pred_bfs.clone()
+            pred_bfs[:, :k_fade, :35] = (1.0 - alphas) * old_tail_bfs[:, :k_fade, :35] + alphas * pred_bfs[:, :k_fade, :35]
         self.gen_cmd_buffer_bfs = pred_bfs
         # Permute first 29 joint command dims into `self.tracker.joint_names` order if needed
         q_cmd_pol = pred_bfs[..., :29][:, :, self.bfs_to_pol_idx]
@@ -659,6 +830,15 @@ class MuJoCoSim2SimRunner:
         assert self.history is not None
         self.sync_target_from_viewer_mocap()
         st = self._read_mujoco_tensors()
+
+        cmd_jump_rad = (
+            float((self.current_cmd_36[0, :29] - self.prev_exec_cmd_36[0, :29]).norm().item())
+            if self.step_count > 0
+            else 0.0
+        )
+        self.last_cmd_jump_rad = cmd_jump_rad
+        executed_cmd_36_bfs = self.current_cmd_36_bfs.clone()
+        self.prev_exec_cmd_36 = self.current_cmd_36.clone()
 
         # 1. Assemble 510-D `TrackerCfg` observation vector
         obs_510 = torch.cat(
@@ -714,23 +894,144 @@ class MuJoCoSim2SimRunner:
             project_gravity=torch.cat([self.history.project_gravity[:, 1:], st_next["project_gravity"].unsqueeze(1)], dim=1),
         )
 
+        obj_z = float(st_next["obj_pos_w"][0, 2].item())
+        obj_speed = float(st_next["obj_lin_vel_w"].norm(dim=-1).item())
+        goal_dist_xy = float((st_next["obj_pos_w"][0, :2] - self.target_pos_w[0, :2]).norm().item())
+        goal_dist = float((st_next["obj_pos_w"] - self.target_pos_w).norm(dim=-1).item())
+        qvel_norm = float(st_next["qd"].norm(dim=-1).item())
+
+        if obj_z > self.rest_obj_z + 0.06:
+            self.has_lifted_box = True
+
+        # Evaluation isolation: record pre-latch placement accuracy the first time the lifted box settles
+        if self.has_lifted_box and self.first_settle_step < 0:
+            if obj_z < self.rest_obj_z + 0.03 and obj_speed < 0.05:
+                self._snap_settle_counter += 1
+                if self._snap_settle_counter >= 5:
+                    self.first_settle_step = self.step_count
+                    self.placement_err_xy_at_settle = goal_dist_xy
+            else:
+                self._snap_settle_counter = 0
+
         if self.mode == "autonomous":
+            # M1.0: Push executed cmd into FIFO so `self.last_command` strictly reflects `t - cmd_lag_steps`
+            self._push_cmd_exec_hist(executed_cmd_36_bfs)
             self._update_generator_obs_buffer(st_next)
-            if self.step_count % self.generator_call_interval == 0:
+
+            escaped_this_step = False
+            unlocked_this_step = False
+
+            # M1.3: Check drag-away unlock when latched
+            if self.is_latched and goal_dist_xy > 0.38:
+                self.is_latched = False
+                self.settle_counter = 0
+                self.has_lifted_box = False
+                self.first_settle_step = -1
+                self._snap_settle_counter = 0
+                unlocked_this_step = True
+                guide_cmd = (
+                    self._build_stand_cmd_bfs(st_next)
+                    if self._resolve_init_cmd_mode() == "zero_stand"
+                    else self._build_walk_guide_cmd_bfs(st_next)
+                )
+                self._init_cmd_exec_hist(guide_cmd)
+                self._fill_generator_obs_buffer(st_next)
                 self._run_generator_inference()
-            cmd_idx = self.step_count % self.generator_call_interval
-            self.current_cmd_36 = self.gen_cmd_buffer[:, cmd_idx, :]
-            self.last_command = self.gen_cmd_buffer_bfs[:, cmd_idx : cmd_idx + 1, :]
+                self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
+                self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
+
+            if self.is_latched:
+                # Smoothly ramp residual velocity/contact command to zero over 10 steps while holding steady posture
+                ramp = max(0.0, 1.0 - float(self.step_count - self.latch_step) / 10.0)
+                tail_cmd = self.latched_start_cmd_bfs[:, 29:].clone() * ramp
+                tail_cmd[:, 6] = 0.0
+                self.current_cmd_36 = torch.cat([self.latched_q_pol, tail_cmd], dim=-1)
+                self.current_cmd_36_bfs = torch.cat([self.latched_q_bfs, tail_cmd], dim=-1)
+            elif not unlocked_this_step:
+                # M1.3: Four-condition physical steady-state latch (CarryBox placement completion)
+                if self.enable_settle_latch and self.spec.task_name == "CarryBox":
+                    contact_val = float(executed_cmd_36_bfs[0, 35].item())
+                    proj_grav_z = float(st_next["project_gravity"][0, 2].item())
+                    base_w_norm = float(st_next["base_ang_vel"].norm(dim=-1).item())
+                    cond_box = (
+                        self.has_lifted_box
+                        and (obj_z < self.rest_obj_z + 0.03)
+                        and (obj_speed < 0.04)
+                        and (goal_dist_xy < 0.32)
+                    )
+                    cond_rel = contact_val < 0.20
+                    cond_rob = (
+                        (proj_grav_z < -0.965)
+                        and (base_w_norm < 0.20)
+                        and (st_next["max_ankle_z"] <= 0.068)
+                    )
+                    if cond_box and cond_rel and cond_rob:
+                        self.settle_counter += 1
+                    else:
+                        self.settle_counter = 0
+
+                    if self.settle_counter >= 35:
+                        self.is_latched = True
+                        self.latch_step = self.step_count
+                        # Bumpless transfer: freeze the just-executed steady reference command q_ref (zero step jump)
+                        self.latched_q_pol = self.prev_exec_cmd_36[:, :29].clone()
+                        self.latched_q_bfs = executed_cmd_36_bfs[:, :29].clone()
+                        self.latched_start_cmd_bfs = executed_cmd_36_bfs.clone()
+
+                # M1.3: KISS deadlock escape when stuck static pre-pickup for 3 blocks (60 steps)
+                if (not self.is_latched) and self.enable_deadlock_escape and (not self.has_lifted_box) and (goal_dist_xy > 0.20):
+                    cmd_v_xy = float(executed_cmd_36_bfs[0, 29:31].norm().item())
+                    cmd_w = float(executed_cmd_36_bfs[0, 32:35].norm().item())
+                    if cmd_v_xy < 0.08 and cmd_w < 0.10 and qvel_norm < 0.35:
+                        self.deadlock_counter += 1
+                    else:
+                        self.deadlock_counter = 0
+                    if self.deadlock_counter >= 60:
+                        self.deadlock_counter = 0
+                        self.deadlock_escapes += 1
+                        new_seed = (self.active_seed or 0) + 1009 * self.deadlock_escapes + self.step_count
+                        self._set_rng_seed(new_seed)
+                        guide_cmd = self._build_walk_guide_cmd_bfs(st_next)
+                        self._init_cmd_exec_hist(guide_cmd)
+                        self._fill_generator_obs_buffer(st_next)
+                        self._run_generator_inference(old_tail_bfs=None)
+                        self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
+                        self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
+                        escaped_this_step = True
+
+                if self.is_latched:
+                    tail_cmd = self.latched_start_cmd_bfs[:, 29:].clone()
+                    tail_cmd[:, 6] = 0.0
+                    self.current_cmd_36 = torch.cat([self.latched_q_pol, tail_cmd], dim=-1)
+                    self.current_cmd_36_bfs = torch.cat([self.latched_q_bfs, tail_cmd], dim=-1)
+                elif not escaped_this_step:
+                    if self.step_count % self.generator_call_interval == 0:
+                        old_tail_bfs: Tensor | None = None
+                        if self.crossfade_steps > 0:
+                            s0 = self.generator_call_interval
+                            s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + self.crossfade_steps)
+                            if s1 > s0:
+                                old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
+                        self._run_generator_inference(old_tail_bfs=old_tail_bfs)
+                    cmd_idx = self.step_count % self.generator_call_interval
+                    self.current_cmd_36 = self.gen_cmd_buffer[:, cmd_idx, :].clone()
+                    self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, cmd_idx, :].clone()
         else:
             self.current_cmd_36 = self._get_replay_command(self.step_count)
 
-        goal_dist = float((st_next["obj_pos_w"] - self.target_pos_w).norm(dim=-1).item())
         return {
             "step": float(self.step_count),
             "sim_time_s": float(self.mj_data.time),
             "pelvis_z": float(st_next["root_pos_w"][0, 2].item()),
             "torso_z": float(st_next["anchor_pos_w"][0, 2].item()),
-            "obj_z": float(st_next["obj_pos_w"][0, 2].item()),
+            "obj_z": obj_z,
             "goal_dist_m": goal_dist,
+            "goal_dist_xy_m": goal_dist_xy,
             "contact_cmd": float(self.current_cmd_36[0, 35].item()),
+            "cmd_jump_rad": cmd_jump_rad,
+            "qvel_norm": qvel_norm,
+            "pitch_rate_rads": float(st_next["base_ang_vel"][0, 1].item()),
+            "is_latched": float(self.is_latched),
+            "has_lifted_box": float(self.has_lifted_box),
+            "settled_xy_err_m": float(self.placement_err_xy_at_settle),
         }

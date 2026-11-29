@@ -112,12 +112,15 @@ class TrainGeneratorWorkspace(BaseWorkspace):
         dataset = hydra.utils.instantiate(cfg.task.dataset)
         train_dataloader = DataLoader(dataset, **cfg.dataloader)
 
-        # compute normalizer on the main process and save to disk
+        # compute normalizer on the main process and save to disk (or reuse pre-exported union normalizer)
         normalizer_path = os.path.join(self.output_dir, 'normalizer.pkl')
-        if accelerator.is_main_process and not os.path.isfile(normalizer_path):
-            normalizer = dataset.get_normalizer()
-            with open(normalizer_path, 'wb') as f_norm:
-                pickle.dump(normalizer, f_norm)
+        if accelerator.is_main_process:
+            if os.path.isfile(normalizer_path):
+                print(f"[Generator] Reusing pre-existing normalizer -> {normalizer_path}", flush=True)
+            else:
+                normalizer = dataset.get_normalizer()
+                with open(normalizer_path, 'wb') as f_norm:
+                    pickle.dump(normalizer, f_norm)
 
         # load normalizer on all processes
         accelerator.wait_for_everyone()

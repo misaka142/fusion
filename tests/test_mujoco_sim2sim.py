@@ -707,6 +707,157 @@ def test_6_omnicarrybox_obb_alignment_and_compat(tmp_path: Path) -> None:
     print("  -> Passed OBB centering, mtime cache, clean OmniCarryBox, NumPy compat & checkpoint checks!")
 
 
+def test_7_phase0_to_phase2_fixes_verification(tmp_path: Path) -> None:
+    tmp_dir = tmp_path
+    print("[Test 7] Verifying Phase 0~II fixes (M1.0 t-5, M1.1 box_spec, M1.2 crossfade, M1.3 latch, M2 HER/union)...")
+    import scripts.sim2sim.scene_builder as sb
+    from scripts.sugar_rl.process_tracker_rollout import (
+        export_union_normalizer,
+        process_data_to_dict,
+    )
+
+    # 1) M1.1: CarryBox without --motion_folder binds OmniCarryBox box_spec.json (0.6 kg, z=0.17m) & forbids small_box fallback
+    xml_cb, spec_cb, _ = build_mujoco_scene_xml("CarryBox", output_xml_path=tmp_dir / "cb_default.xml")
+    assert abs(spec_cb.object_mass - 0.6) < 1e-4, f"Expected 0.6kg CarryBox, got {spec_cb.object_mass}"
+    assert abs(spec_cb.default_obj_pos[2] - 0.17) < 0.01, f"Expected ~0.17m rest z, got {spec_cb.default_obj_pos[2]}"
+    m_cb = mujoco.MjModel.from_xml_path(str(xml_cb))
+    obj_id = mujoco.mj_name2id(m_cb, mujoco.mjtObj.mjOBJ_BODY, "obj")
+    assert abs(float(m_cb.body_subtreemass[obj_id]) - 0.6) < 1e-4
+
+    orig_root = sb._FUSION_ROOT
+    try:
+        sb._FUSION_ROOT = tmp_dir / "missing_fusion"
+        caught_missing = False
+        try:
+            build_mujoco_scene_xml("CarryBox", output_xml_path=tmp_dir / "cb_fail.xml")
+        except FileNotFoundError:
+            caught_missing = True
+        assert caught_missing, "CarryBox must raise FileNotFoundError instead of falling back to small_box!"
+    finally:
+        sb._FUSION_ROOT = orig_root
+
+    # 2) M1.0 + M1.2 + M1.3: Runner t-5 FIFO lag, custom_obj_pos standing init, K=4 crossfade, and latch/unlock
+    trk_pt = _save_dummy_supermimic_tracker(
+        tmp_dir / "tracker_p0.pt", G1_ISAACLAB_BFS_JOINT_NAMES, closed_loop_balance=True
+    )
+    gen_ckpt = _save_dummy_generator_ckpt(tmp_dir / "gen_p0.ckpt", use_target=True)
+    ds_dir = _create_dummy_motion_dataset(tmp_dir / "motion_p0", T=30)
+
+    runner = MuJoCoSim2SimRunner(
+        task_name="CarryBox",
+        tracker_ckpt=trk_pt,
+        mode="autonomous",
+        generator_ckpt=gen_ckpt,
+        motion_folder=ds_dir,
+        generator_call_interval=20,
+        cmd_lag_steps=5,
+        crossfade_steps=4,
+        device="cpu",
+        seed=7,
+    )
+    # Custom obj_pos with motion_folder must spawn at nominal standing (0, 0, 0.76) with walk_guide v_x ~ 0.50
+    runner.reset(custom_obj_pos=(1.15, 0.0, 0.17), custom_target_pos=(1.85, 0.0, 0.17))
+    assert abs(float(runner.mj_data.qpos[0])) < 1e-4 and abs(float(runner.mj_data.qpos[2]) - 0.76) < 1e-4
+    assert abs(float(runner.cmd_exec_hist[0, 0, 29].item()) - 0.50) < 1e-3, "Expected walk_guide v_x=0.50 m/s!"
+
+    exec_cmds_bfs = []
+    for _ in range(7):
+        exec_cmds_bfs.append(runner.current_cmd_36_bfs.clone())
+        runner.step()
+    # After 7 steps, `last_command` must equal the command executed at step 2 (7 - 5 = 2)
+    diff_t5 = float((runner.last_command.squeeze(1) - exec_cmds_bfs[2]).abs().max().item())
+    assert diff_t5 < 1e-5, f"M1.0 t-5 FIFO mismatch: max_diff={diff_t5:.6e}"
+
+    # Verify M1.2 K=4 crossfade blends old tail[20:24] with new block[0:4]
+    old_tail = runner.gen_cmd_buffer_bfs[:, 20:24, :35].clone()
+    runner.generator.predict = lambda obs: torch.ones(1, 36, 36)
+    runner._run_generator_inference(old_tail_bfs=old_tail)
+    expected_frame0 = 0.8 * old_tail[:, 0, :35] + 0.2 * 1.0
+    assert float((runner.gen_cmd_buffer_bfs[:, 0, :35] - expected_frame0).abs().max().item()) < 1e-5
+
+    # Verify M1.3 latch engages after 35 steady post-lift steps and unlocks when dragged > 0.38m away
+    runner.reset(custom_obj_pos=(1.85, 0.0, 0.17), custom_target_pos=(1.85, 0.0, 0.17))
+    runner.has_lifted_box = True
+    runner.settle_counter = 34
+    runner.current_cmd_36_bfs[:, :29] = torch.as_tensor(
+        runner.q_def_np[runner.pol_to_bfs_idx.numpy()], dtype=torch.float32
+    ).unsqueeze(0)
+    runner.current_cmd_36_bfs[:, 29:] = 0.0
+    runner.current_cmd_36[:, :29] = torch.as_tensor(runner.q_def_np, dtype=torch.float32).unsqueeze(0)
+    runner.current_cmd_36[:, 29:] = 0.0
+    info_l = runner.step()
+    assert info_l["is_latched"] > 0.5, f"Expected Phase I steady-state latch to engage! settle_counter={runner.settle_counter}"
+    runner.mj_data.mocap_pos[runner.target_mocap_id] = np.array([2.50, 0.0, 0.17])
+    info_u = runner.step()
+    assert info_u["is_latched"] < 0.5, "Expected latch to unlock when target dragged > 0.38m away!"
+
+    # 3) M2.1 & M2.2: Terminal physics gate, HER relabel, zero_pad_vel, prepend_stand_start & union normalizer
+    T_50 = 25
+    t_arr = np.zeros((T_50, 3), dtype=np.float32)
+    q_id = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (T_50, 1))
+    npz_good = tmp_dir / "motion_0_env_0_t0-24_idx_0.npz"
+    npz_bad = tmp_dir / "motion_1_env_0_t0-24_idx_1.npz"
+
+    # Good terminal rollout whose final box pos is (1.0, 0.2, 0.17) while original target was (1.3, 0.0, 0.17)
+    obj_pos_w = np.tile(np.array([[1.0, 0.2, 0.17]], dtype=np.float32), (T_50, 1))
+    anchor_p = np.zeros((T_50, 3), dtype=np.float32)
+    anchor_p[:, 2] = 0.90
+    pg = np.tile(np.array([[0.0, 0.0, -1.0]], dtype=np.float32), (T_50, 1))
+    ref_lin = np.tile(np.array([[0.45, 0.0, 0.0]], dtype=np.float32), (T_50, 1))
+    common_kw = dict(
+        ref_joint_pos=np.zeros((T_50, 29), dtype=np.float32),
+        ref_root_lin_vel_b=ref_lin,
+        ref_root_ang_vel_b=np.ones((T_50, 3), dtype=np.float32) * 0.3,
+        ref_contact_label=np.ones((T_50,), dtype=np.float32),
+        joint_pos=np.zeros((T_50, 29), dtype=np.float32),
+        project_gravity=pg,
+        anchor_pos_w=anchor_p,
+        anchor_quat_w=q_id,
+        obj_pos_w=obj_pos_w,
+        obj_quat_w=q_id,
+        obj_lin_vel_w=np.zeros((T_50, 3), dtype=np.float32),
+        obj_pos_b=obj_pos_w - anchor_p,
+        obj_quat_b=q_id,
+        target_obj_pos_b=np.tile(np.array([[1.3, 0.0, -0.73]], dtype=np.float32), (T_50, 1)),
+        target_obj_quat_b=q_id,
+        hands_contact_label=np.zeros((T_50,), dtype=bool),
+        rollout_start=0,
+        rollout_end=T_50 - 1,
+        original_max_timestep=T_50,
+    )
+    np.savez(npz_good, **common_kw)
+    bad_kw = dict(common_kw)
+    bad_kw["hands_contact_label"] = np.ones((T_50,), dtype=bool)  # hands still holding -> fails gate
+    np.savez(npz_bad, **bad_kw)
+
+    e_bad, _, _, reason_bad = process_data_to_dict(str(npz_bad), hindsight_relabel=True)
+    assert e_bad is None and "hands" in reason_bad
+
+    e_good, sp, ep, _ = process_data_to_dict(
+        str(npz_good),
+        hindsight_relabel=True,
+        zero_pad_vel=True,
+        prepend_stand_start=True,
+    )
+    assert e_good is not None and sp and ep
+    # Check HER updated target_obj_pos_b to actual final obj_pos_w - anchor_pos_w = (1.0, 0.2, -0.73)
+    assert np.allclose(e_good["target_obj_pos_b"][-1], np.array([1.0, 0.2, -0.73]), atol=1e-5)
+    # Check prepend_stand_start starts with v=0 in last_action[0] and zero_pad_vel zeroes action[-7:, 29:36]
+    assert np.allclose(e_good["last_action"][0, 29:36], 0.0, atol=1e-6)
+    assert np.allclose(e_good["action"][-7:, 29:36], 0.0, atol=1e-6)
+    assert np.allclose(e_good["last_action"][-6:, 29:36], 0.0, atol=1e-6)
+
+    norm_out = tmp_dir / "union_normalizer.pkl"
+    union_n = export_union_normalizer(e_good, gen_ckpt, norm_out)
+    assert norm_out.is_file()
+    loaded_n = loads_pickle_compat(norm_out.read_bytes())
+    assert abs(float(loaded_n["target_obj_pos_b"].get_input_stats()["max"][0].item()) - 1.0) < 1e-4 or float(
+        loaded_n["target_obj_pos_b"].get_input_stats()["max"][0].item()
+    ) >= 1.0
+    _ = union_n.normalize({"obj_pos_b": torch.zeros(1, 3), "action": torch.zeros(1, 36)})
+    print("  -> Passed Phase 0~II (M1.0, M1.1, M1.2, M1.3, M2.1, M2.2) checks!")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
@@ -716,7 +867,8 @@ def main() -> None:
         test_4_pd_standing_stability_and_replay(tmp_dir)
         test_5_autonomous_generator_closed_loop_and_cli_video(tmp_dir)
         test_6_omnicarrybox_obb_alignment_and_compat(tmp_dir)
-    print("\nALL 6 MUJOCO SIM-TO-SIM END-TO-END TESTS PASSED SUCCESSFULLY!")
+        test_7_phase0_to_phase2_fixes_verification(tmp_dir)
+    print("\nALL 7 MUJOCO SIM-TO-SIM END-TO-END TESTS PASSED SUCCESSFULLY!")
 
 
 if __name__ == "__main__":
