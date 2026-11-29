@@ -39,6 +39,7 @@ from .hoi_task import (
 )
 from .networks import JointWorldModel, SuperMimicCritic, SuperMimicPolicy
 from .replay import HOIReplayBuffer
+from .rotations import quat_to_rotmat
 from .urdf_kinematics import FKResult
 
 
@@ -573,7 +574,7 @@ class SuperMimicTrainer:
                 s_prev_seq = torch.cat([batch.s_init.unsqueeze(1), batch.next_states[:, :-1]], dim=1)
                 true_deltas = self.task.compute_state_delta(s_prev_seq, batch.next_states)
                 self._raw_world_model.delta_rms.update(true_deltas)
-                fk_init = self.task.run_fk(batch.s_init, with_quat=False)
+                fk_init = self.task.run_fk(batch.s_init, with_quat=False, with_anchor_quat=False)
                 sf_init = self.task.state_features(batch.s_init, fk_res=fk_init)
                 self._raw_world_model.feat_rms.update(sf_init)
                 self._raw_world_model.xi_rms.update(batch.xi)
@@ -652,7 +653,6 @@ class SuperMimicTrainer:
         fk_tang: Tensor,
         fk_cpos: Tensor,
         fk_cvel: Tensor,
-        fk_aquat: Tensor,
         fk_rmat: Tensor,
         prev_res: Tensor,
         prev2_res: Tensor,
@@ -698,6 +698,11 @@ class SuperMimicTrainer:
         t_fut_obj_quat: Tensor | None = None,
         t_fut_obj_v: Tensor | None = None,
         t_fut_obj_w: Tensor | None = None,
+        ref_orot: Tensor | None = None,
+        fut_anc_rot: Tensor | None = None,
+        fut_obj_rot: Tensor | None = None,
+        t_fut_anc_rot: Tensor | None = None,
+        t_fut_obj_rot: Tensor | None = None,
     ) -> tuple[Any, ...]:
         """Single branchless 50Hz imagination step (policy + WM + FK + reward), ready for torch.compile."""
         anc_i = self.fk.anchor_tracked_idx
@@ -710,7 +715,7 @@ class SuperMimicTrainer:
             contact_pos_w=fk_cpos,
             contact_lin_vel_w=fk_cvel,
             anchor_pos_w=fk_tpos[:, anc_i],
-            anchor_quat_w=fk_aquat,
+            anchor_quat_w=None,
             anchor_rotmat_w=fk_tmat[:, anc_i],
             anchor_lin_vel_w=fk_tvel[:, anc_i],
             anchor_ang_vel_w=fk_tang[:, anc_i],
@@ -729,6 +734,7 @@ class SuperMimicTrainer:
             obj_ang_vel_w=ref_ow,
             contact_label=ref_contact,
             body_rotmat_w=ref_brot,
+            obj_rotmat_w=ref_orot,
             o2b_pos_ref=ref_o2b_pos,
             o2b_rotmat_ref=ref_o2b_rot,
             anc_pg_z_ref=ref_anc_pg_z,
@@ -742,7 +748,12 @@ class SuperMimicTrainer:
             obj_quat_w=fut_obj_quat,
             obj_lin_vel_w=fut_obj_v,
             obj_ang_vel_w=fut_obj_w,
+            anchor_rotmat_w=fut_anc_rot,
+            obj_rotmat_w=fut_obj_rot,
         )
+
+        # Compute current object rotation matrix once and reuse across obs + Teacher + WM features
+        R_obj_cur = quat_to_rotmat(s_cur[..., 74:78])
 
         is_tracker = self.stage == "tracker"
         if is_tracker:
@@ -755,11 +766,11 @@ class SuperMimicTrainer:
             )
             cmd_36 = ref_cur.tracker_command_36()
             obs_pol = self.task.build_tracker_obs(
-                s_cur, cmd_36, hist_cur, fk_res=fk_cur, add_noise=True
+                s_cur, cmd_36, hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_cur
             )
         else:
             obs_pol = self.task.build_privileged_obs(
-                s_cur, prev_a, ref_fut_cur, fk_res=fk_cur, xi=xi
+                s_cur, prev_a, ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur
             )
 
         a_mean, res_cur = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
@@ -776,13 +787,15 @@ class SuperMimicTrainer:
                     obj_quat_w=t_fut_obj_quat,
                     obj_lin_vel_w=t_fut_obj_v,
                     obj_ang_vel_w=t_fut_obj_w,
+                    anchor_rotmat_w=t_fut_anc_rot,
+                    obj_rotmat_w=t_fut_obj_rot,
                 )
                 if t_fut_jpos is not None
                 else ref_fut_cur
             )
             with torch.no_grad():
                 obs_teacher = self.task.build_privileged_obs(
-                    s_cur, prev_a, t_fut_win, fk_res=fk_cur, xi=xi
+                    s_cur, prev_a, t_fut_win, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur
                 )
                 a_teacher = self.teacher_policy.act_inference(obs_teacher)
             step_bc = ((a_mean - a_teacher) ** 2).mean(dim=-1)
@@ -795,9 +808,9 @@ class SuperMimicTrainer:
         next_prev_res = res_cur * (1.0 - step0_flag) + res_cur.detach() * step0_flag
 
         s_next, c_logits = self._raw_world_model.step(
-            self.task, s_cur, a_cur, xi, fk_res=fk_cur, update_rms=False
+            self.task, s_cur, a_cur, xi, fk_res=fk_cur, obj_rotmat_w=R_obj_cur, update_rms=False
         )
-        fk_next = self.task.run_fk(s_next, with_quat=False)
+        fk_next = self.task.run_fk(s_next, with_quat=False, with_anchor_quat=False)
 
         r_step, p_term, r_info = self.task.compute_reward_and_termination(
             s_prev=s_cur,
@@ -815,7 +828,9 @@ class SuperMimicTrainer:
         )
 
         if is_tracker:
-            hist_next = self.task.advance_tracker_history(hist_cur, s_next, a_cur, xi=xi)
+            hist_next = self.task.advance_tracker_history(
+                hist_cur, s_next, a_cur, xi=xi, root_rotmat_w=fk_next.root_rotmat_w
+            )
             h_ang_n: Tensor | None = hist_next.base_ang_vel
             h_q_n: Tensor | None = hist_next.joint_pos_rel
             h_qd_n: Tensor | None = hist_next.joint_vel_rel
@@ -837,7 +852,6 @@ class SuperMimicTrainer:
             fk_next_scaled.tracked_ang_vel_w,
             fk_next_scaled.contact_pos_w,
             fk_next_scaled.contact_lin_vel_w,
-            fk_next_scaled.anchor_quat_w,
             fk_next_scaled.root_rotmat_w,
             a_cur,
             next_prev_res,
@@ -907,20 +921,21 @@ class SuperMimicTrainer:
                     if is_tracker
                     else None
                 )
-                fk_cur = self.task.run_fk(s_cur, with_quat=False)
+                fk_cur = self.task.run_fk(s_cur, with_quat=False, with_anchor_quat=False)
 
                 if warmup_only:
                     # Pure 1-step Teacher BC during early WM warmup iterations
+                    R_obj_w0 = quat_to_rotmat(s_cur[..., 74:78])
                     ref0 = self.bridge.motion_ref.get_frame(m_ids, t_0)
                     obs_pol = self.task.build_tracker_obs(
-                        s_cur, ref0.tracker_command_36(), hist_cur, fk_res=fk_cur, add_noise=True
+                        s_cur, ref0.tracker_command_36(), hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_w0
                     )
                     a_mean, _ = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
                     t_ref_adapter = self.bridge.teacher_motion_ref or self.bridge.motion_ref
                     t_fut = t_ref_adapter.get_future_window(m_ids, t_0)
                     with torch.no_grad():
                         obs_teacher = self.task.build_privileged_obs(
-                            s_cur, prev_a, t_fut, fk_res=fk_cur, xi=xi
+                            s_cur, prev_a, t_fut, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_w0
                         )
                         a_teacher = self.teacher_policy.act_inference(obs_teacher)
                     bc_term = ((a_mean - a_teacher) ** 2).mean()
@@ -970,7 +985,6 @@ class SuperMimicTrainer:
                 fk_tang = fk_cur.tracked_ang_vel_w
                 fk_cpos = fk_cur.contact_pos_w
                 fk_cvel = fk_cur.contact_lin_vel_w
-                fk_aquat = fk_cur.anchor_quat_w
                 fk_rmat = fk_cur.root_rotmat_w
 
                 h_ang = hist_cur.base_ang_vel if hist_cur is not None else None
@@ -991,6 +1005,7 @@ class SuperMimicTrainer:
                         ref_bw = ref_slice.body_ang_vel_w[:, tau]
                         ref_opos = ref_slice.fut_obj_pos_w[:, tau]
                         ref_oquat = ref_slice.fut_obj_quat_w[:, tau]
+                        ref_orot = ref_slice.fut_obj_rotmat_w[:, tau] if ref_slice.fut_obj_rotmat_w is not None else None
                         ref_ov = ref_slice.fut_obj_lin_vel_w[:, tau]
                         ref_ow = ref_slice.fut_obj_ang_vel_w[:, tau]
                         ref_contact = ref_slice.contact_label[:, tau]
@@ -1001,8 +1016,18 @@ class SuperMimicTrainer:
                         fut_jvel = ref_slice.fut_joint_vel[:, tau : tau + K]
                         fut_anc_pos = ref_slice.fut_anchor_pos_w[:, tau : tau + K]
                         fut_anc_quat = ref_slice.fut_anchor_quat_w[:, tau : tau + K]
+                        fut_anc_rot = (
+                            ref_slice.fut_anchor_rotmat_w[:, tau : tau + K]
+                            if ref_slice.fut_anchor_rotmat_w is not None
+                            else None
+                        )
                         fut_obj_pos = ref_slice.fut_obj_pos_w[:, tau : tau + K]
                         fut_obj_quat = ref_slice.fut_obj_quat_w[:, tau : tau + K]
+                        fut_obj_rot = (
+                            ref_slice.fut_obj_rotmat_w[:, tau : tau + K]
+                            if ref_slice.fut_obj_rotmat_w is not None
+                            else None
+                        )
                         fut_obj_v = ref_slice.fut_obj_lin_vel_w[:, tau : tau + K]
                         fut_obj_w = ref_slice.fut_obj_ang_vel_w[:, tau : tau + K]
                     else:
@@ -1012,11 +1037,12 @@ class SuperMimicTrainer:
                         ref_bpos, ref_bquat, ref_brot = rc.body_pos_w, rc.body_quat_w, rc.body_rotmat_w
                         ref_bv, ref_bw = rc.body_lin_vel_w, rc.body_ang_vel_w
                         ref_opos, ref_oquat, ref_ov, ref_ow = rc.obj_pos_w, rc.obj_quat_w, rc.obj_lin_vel_w, rc.obj_ang_vel_w
+                        ref_orot = rc.obj_rotmat_w
                         ref_contact = rc.contact_label
                         ref_o2b_pos, ref_o2b_rot, ref_anc_pg_z = rc.o2b_pos_ref, rc.o2b_rotmat_ref, rc.anc_pg_z_ref
                         fut_jpos, fut_jvel = rf.joint_pos, rf.joint_vel
-                        fut_anc_pos, fut_anc_quat = rf.anchor_pos_w, rf.anchor_quat_w
-                        fut_obj_pos, fut_obj_quat = rf.obj_pos_w, rf.obj_quat_w
+                        fut_anc_pos, fut_anc_quat, fut_anc_rot = rf.anchor_pos_w, rf.anchor_quat_w, rf.anchor_rotmat_w
+                        fut_obj_pos, fut_obj_quat, fut_obj_rot = rf.obj_pos_w, rf.obj_quat_w, rf.obj_rotmat_w
                         fut_obj_v, fut_obj_w = rf.obj_lin_vel_w, rf.obj_ang_vel_w
 
                     if t_slice is not None:
@@ -1024,13 +1050,23 @@ class SuperMimicTrainer:
                         t_fut_jvel = t_slice.fut_joint_vel[:, tau : tau + K]
                         t_fut_anc_pos = t_slice.fut_anchor_pos_w[:, tau : tau + K]
                         t_fut_anc_quat = t_slice.fut_anchor_quat_w[:, tau : tau + K]
+                        t_fut_anc_rot = (
+                            t_slice.fut_anchor_rotmat_w[:, tau : tau + K]
+                            if t_slice.fut_anchor_rotmat_w is not None
+                            else None
+                        )
                         t_fut_obj_pos = t_slice.fut_obj_pos_w[:, tau : tau + K]
                         t_fut_obj_quat = t_slice.fut_obj_quat_w[:, tau : tau + K]
+                        t_fut_obj_rot = (
+                            t_slice.fut_obj_rotmat_w[:, tau : tau + K]
+                            if t_slice.fut_obj_rotmat_w is not None
+                            else None
+                        )
                         t_fut_obj_v = t_slice.fut_obj_lin_vel_w[:, tau : tau + K]
                         t_fut_obj_w = t_slice.fut_obj_ang_vel_w[:, tau : tau + K]
                     else:
-                        t_fut_jpos = t_fut_jvel = t_fut_anc_pos = t_fut_anc_quat = None
-                        t_fut_obj_pos = t_fut_obj_quat = t_fut_obj_v = t_fut_obj_w = None
+                        t_fut_jpos = t_fut_jvel = t_fut_anc_pos = t_fut_anc_quat = t_fut_anc_rot = None
+                        t_fut_obj_pos = t_fut_obj_quat = t_fut_obj_rot = t_fut_obj_v = t_fut_obj_w = None
 
                     step0_flag = self._one_scalar if tau == 0 else self._zero_scalar
                     step_ge2_flag = self._one_scalar if tau >= 2 else self._zero_scalar
@@ -1043,7 +1079,6 @@ class SuperMimicTrainer:
                         fk_tang,
                         fk_cpos,
                         fk_cvel,
-                        fk_aquat,
                         fk_rmat,
                         prev_a,
                         prev_res,
@@ -1070,7 +1105,6 @@ class SuperMimicTrainer:
                         fk_tang,
                         fk_cpos,
                         fk_cvel,
-                        fk_aquat,
                         fk_rmat,
                         prev_res,
                         prev2_res,
@@ -1116,6 +1150,11 @@ class SuperMimicTrainer:
                         t_fut_obj_quat,
                         t_fut_obj_v,
                         t_fut_obj_w,
+                        ref_orot,
+                        fut_anc_rot,
+                        fut_obj_rot,
+                        t_fut_anc_rot,
+                        t_fut_obj_rot,
                     )
 
                     if self.teacher_policy is not None:
@@ -1137,8 +1176,18 @@ class SuperMimicTrainer:
                                 obj_quat_w=ref_slice.fut_obj_quat_w[:, tau + 1 : tau + 1 + K],
                                 obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, tau + 1 : tau + 1 + K],
                                 obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, tau + 1 : tau + 1 + K],
+                                anchor_rotmat_w=(
+                                    ref_slice.fut_anchor_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                    if ref_slice.fut_anchor_rotmat_w is not None
+                                    else None
+                                ),
+                                obj_rotmat_w=(
+                                    ref_slice.fut_obj_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                    if ref_slice.fut_obj_rotmat_w is not None
+                                    else None
+                                ),
                             )
-                            fk_done = self.task.run_fk(s_next_raw, with_quat=False)
+                            fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
                             obs_crit_done = self.task.build_privileged_obs(
                                 s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
                             )
@@ -1160,7 +1209,7 @@ class SuperMimicTrainer:
                         traj_done = self.bridge.motion_ref.is_done(m_ids, t_next)
                         if traj_done.any():
                             ref_fut_done = self.bridge.motion_ref.get_future_window(m_ids, t_next)
-                            fk_done = self.task.run_fk(s_next_raw, with_quat=False)
+                            fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
                             obs_crit_done = self.task.build_privileged_obs(
                                 s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
                             )
@@ -1187,7 +1236,7 @@ class SuperMimicTrainer:
                     contact_pos_w=fk_cpos,
                     contact_lin_vel_w=fk_cvel,
                     anchor_pos_w=fk_tpos[:, anc_i],
-                    anchor_quat_w=fk_aquat,
+                    anchor_quat_w=None,
                     anchor_rotmat_w=fk_tmat[:, anc_i],
                     anchor_lin_vel_w=fk_tvel[:, anc_i],
                     anchor_ang_vel_w=fk_tang[:, anc_i],
@@ -1203,6 +1252,16 @@ class SuperMimicTrainer:
                         obj_quat_w=ref_slice.fut_obj_quat_w[:, H : H + K],
                         obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, H : H + K],
                         obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, H : H + K],
+                        anchor_rotmat_w=(
+                            ref_slice.fut_anchor_rotmat_w[:, H : H + K]
+                            if ref_slice.fut_anchor_rotmat_w is not None
+                            else None
+                        ),
+                        obj_rotmat_w=(
+                            ref_slice.fut_obj_rotmat_w[:, H : H + K]
+                            if ref_slice.fut_obj_rotmat_w is not None
+                            else None
+                        ),
                     )
                 else:
                     ref_fut_tail = self.bridge.motion_ref.get_future_window(m_ids, t_0 + H)

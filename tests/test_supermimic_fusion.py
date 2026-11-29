@@ -1825,11 +1825,11 @@ def test_15_v2_speed_opt_parity_and_graph_break_free() -> None:
 
         st = t_eager.replay.sample_imagination_starts(8, need_history=False)
         sl = b_eager.motion_ref.get_imagination_slice(st.motion_ids, st.time_steps, 4, need_ref_cur=True)
-        fk0 = t_eager.task.run_fk(st.states, with_quat=False)
+        fk0 = t_eager.task.run_fk(st.states, with_quat=False, with_anchor_quat=False)
         exp_step = torch._dynamo.explain(t_eager._img_step_core)(
             st.states, st.prev_actions,
             fk0.tracked_pos_w, fk0.tracked_rotmat_w, fk0.tracked_lin_vel_w, fk0.tracked_ang_vel_w,
-            fk0.contact_pos_w, fk0.contact_lin_vel_w, fk0.anchor_quat_w, fk0.root_rotmat_w,
+            fk0.contact_pos_w, fk0.contact_lin_vel_w, fk0.root_rotmat_w,
             torch.zeros_like(st.prev_actions), torch.zeros_like(st.prev_actions),
             t_eager._one_scalar, t_eager._zero_scalar, st.feet_air_time,
             torch.zeros_like(st.feet_air_time), st.time_steps, st.xi,
@@ -1839,10 +1839,147 @@ def test_15_v2_speed_opt_parity_and_graph_break_free() -> None:
             sl.contact_label[:, 0], sl.o2b_pos_ref[:, 0], sl.o2b_rotmat_ref[:, 0], sl.anc_pg_z_ref[:, 0],
             sl.fut_joint_pos[:, :8], sl.fut_joint_vel[:, :8], sl.fut_anchor_pos_w[:, :8], sl.fut_anchor_quat_w[:, :8],
             sl.fut_obj_pos_w[:, :8], sl.fut_obj_quat_w[:, :8], sl.fut_obj_lin_vel_w[:, :8], sl.fut_obj_ang_vel_w[:, :8],
+            None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+            sl.fut_obj_rotmat_w[:, 0], sl.fut_anchor_rotmat_w[:, :8], sl.fut_obj_rotmat_w[:, :8], None, None,
         )
         assert exp_step.graph_break_count == 0, f"img_step Dynamo breaks: {exp_step.break_reasons}"
 
     print(f"[PASS] Test 15: v2-speed-opt parity & compile (ret_diff={ret_diff:.2e}, step_cos={step_cos:.6f}, 0 graph breaks)")
+
+
+def test_16_code_review_bugs_and_matrix_identities() -> None:
+    """Verify all 4 bug fixes and 4 lossless speedups from the v2-speed-opt code review."""
+    import numpy as np
+    import yaml
+
+    if str(REPO_ROOT / "source" / "sugar_il") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "source" / "sugar_il"))
+    from sugar_il.model.diffusion.transformer_for_action_diffusion import TransformerForActionDiffusion
+    from sugar_rl.supermimic.rotations import (
+        mat_mul_t,
+        quat_conj,
+        quat_mul,
+        quat_normalize,
+        quat_to_rotmat,
+        sugar_anchor_vel_rotmat,
+        sugar_anchor_vel_rotmat_from_mat,
+        yaw_quat,
+        yaw_rotmat_from_mat,
+    )
+    from scripts.sugar_rl.process_tracker_rollout import process_data_to_dict
+
+    torch.manual_seed(2026)
+    # 1. Verify Bug 1 fix: CrossAttention mask slice [1:2] == False, shared across all 12 layers,
+    #    and immune to legacy all-True checkpoint buffer overwrite during warm-start fine-tuning!
+    dit = TransformerForActionDiffusion(
+        input_dim=36,
+        output_dim=36,
+        action_horizon=8,
+        n_layer=4,
+        n_head=4,
+        n_emb=64,
+        max_cond_tokens=4,
+        p_drop_attn=0.0,
+        obs_part_length=[1, 1, 1],
+        use_attn_mask=True,
+    ).to(DEVICE)
+    for blk in dit.blocks:
+        assert blk.cross_attn.masks[0, :, 0].all()
+        assert (~blk.cross_attn.masks[0, :, 1]).all(), "last_action token (idx=1) must be False in masks[0]!"
+        assert blk.cross_attn.masks[0, :, 2:].all()
+
+    # Simulate loading a legacy checkpoint whose `masks` buffer was all-True
+    legacy_sd = copy.deepcopy(dit.state_dict())
+    for k in legacy_sd:
+        if k.endswith(".cross_attn.masks"):
+            legacy_sd[k].fill_(True)
+    dit.load_state_dict(legacy_sd, strict=True)
+    for blk in dit.blocks:
+        assert (~blk.cross_attn.masks[0, :, 1]).all(), "_load_from_state_dict failed to repair legacy all-True masks!"
+
+    # Verify per-sample all-layer shared dropout genuinely makes output invariant to `last_action` when dropped
+    dit.eval()
+    dit.last_action_drop_prob = 1.0  # Force 100% drop in training=True forward
+    x_in = torch.randn(6, 8, 36, device=DEVICE)
+    t_in = torch.tensor([10] * 6, dtype=torch.long, device=DEVICE)
+    c_a = torch.randn(6, 3, 64, device=DEVICE)
+    c_b = c_a.clone()
+    c_b[:, 1, :] = torch.randn_like(c_b[:, 1, :]) * 50.0  # Perturb robot/last_action token wildly
+    out_a, _ = dit(x_in, t_in, cond=c_a, training=True)
+    out_b, _ = dit(x_in, t_in, cond=c_b, training=True)
+    assert (out_a - out_b).abs().max().item() < 1e-6, "Dropped last_action leaked through RDT blocks!"
+
+    # 2. Verify Bug 2 fix: `--prepend_stand_start` alphas=[0.25, 0.50, 0.75] produces strictly distinct last_actions
+    with tempfile.TemporaryDirectory() as tmpdir:
+        npz_file = pathlib.Path(tmpdir) / "ep0.npz"
+        T_raw = 25
+        np.savez(
+            npz_file,
+            rollout_start=0,
+            rollout_end=24,
+            original_max_timestep=50,
+            ref_joint_pos=np.ones((T_raw, 29), dtype=np.float32) * 0.4,
+            ref_root_lin_vel_b=np.ones((T_raw, 3), dtype=np.float32) * 0.6,
+            ref_root_ang_vel_b=np.zeros((T_raw, 3), dtype=np.float32),
+            ref_contact_label=np.zeros((T_raw,), dtype=np.float32),
+            target_obj_pos_b=np.ones((T_raw, 3), dtype=np.float32),
+            target_obj_quat_b=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (T_raw, 1)),
+            obj_pos_b=np.ones((T_raw, 3), dtype=np.float32) * 0.5,
+            obj_quat_b=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (T_raw, 1)),
+            joint_pos=np.zeros((T_raw, 29), dtype=np.float32),
+            project_gravity=np.tile(np.array([0.0, 0.0, -1.0], dtype=np.float32), (T_raw, 1)),
+        )
+        ep_dict, s_pad, _, _ = process_data_to_dict(
+            str(npz_file), prepend_stand_start=True, q_stand_bfs=np.zeros(29, dtype=np.float32)
+        )
+        assert ep_dict is not None and s_pad
+        la = ep_dict["last_action"][:4]
+        for i in range(3):
+            assert np.linalg.norm(la[i + 1] - la[i]) > 0.1, f"Duplicate last_action between idx {i} and {i+1}!"
+        assert np.linalg.norm(ep_dict["action"][0, 29:32]) > 0.1, "First prepended target action must have non-zero start velocity!"
+
+    # 3. Verify Bug 4 & Speedup 4 configs
+    ws_yaml = REPO_ROOT / "source" / "sugar_il" / "sugar_il" / "config" / "train_generator_workspace.yaml"
+    cfg_y = yaml.safe_load(ws_yaml.read_text(encoding="utf-8"))
+    assert cfg_y["training"]["val_every"] == 10 and cfg_y["training"]["gen_attn_map"] is False
+    inf_src = (
+        REPO_ROOT / "source" / "sugar_rl" / "sugar_rl" / "tasks" / "locomanip" / "robots" / "g129dof" / "inference" / "base_inference_env_cfg.py"
+    ).read_text(encoding="utf-8")
+    assert "self.enable_corruption = False" in inf_src
+
+    # 4. Verify Exact Rotation Matrix Identities (Speedup 2) & >250k Cache Budget (Speedup 1)
+    q_rand = quat_normalize(torch.randn(512, 4, device=DEVICE, dtype=torch.float64))
+    q_ref = quat_normalize(torch.randn(512, 4, device=DEVICE, dtype=torch.float64))
+    R_rand = quat_to_rotmat(q_rand)
+    R_ref = quat_to_rotmat(q_ref)
+
+    id1_err = (sugar_anchor_vel_rotmat(q_rand) - sugar_anchor_vel_rotmat_from_mat(R_rand)).abs().max().item()
+    assert id1_err < 1e-13, f"Identity 1 error too high: {id1_err}"
+
+    R_yaw_quat = quat_to_rotmat(yaw_quat(quat_mul(q_rand, quat_conj(q_ref))))
+    R_yaw_mat = yaw_rotmat_from_mat(mat_mul_t(R_rand, R_ref))
+    id2_err = (R_yaw_quat - R_yaw_mat).abs().max().item()
+    assert id2_err < 1e-13, f"Identity 2 error too high: {id2_err}"
+
+    assert MotionReferenceAdapter.MAX_PRECOMPUTE_FRAMES >= 1_500_000
+    fk = FastTreeKinematics(device=DEVICE)
+    task = SugarHOITask(fk, "CarryBox")
+    s_rand = SugarHOITask.pack_state(
+        torch.randn(4, 3, device=DEVICE),
+        quat_normalize(torch.randn(4, 4, device=DEVICE)),
+        torch.randn(4, 29, device=DEVICE) * 0.2,
+        torch.randn(4, 3, device=DEVICE),
+        torch.randn(4, 3, device=DEVICE),
+        torch.randn(4, 29, device=DEVICE),
+        torch.randn(4, 3, device=DEVICE),
+        quat_normalize(torch.randn(4, 4, device=DEVICE)),
+        torch.randn(4, 3, device=DEVICE),
+        torch.randn(4, 3, device=DEVICE),
+    )
+    fk_no_quat = task.run_fk(s_rand, with_quat=False, with_anchor_quat=False)
+    assert fk_no_quat.tracked_quat_w is None and fk_no_quat.anchor_quat_w is None
+    print(f"[PASS] Test 16: All 4 bug fixes & 4 matrix/cache speedups verified (id1={id1_err:.2e}, id2={id2_err:.2e})")
 
 
 if __name__ == "__main__":
@@ -1862,4 +1999,5 @@ if __name__ == "__main__":
     test_13_lafan_walk_stitcher_continuity_and_clearance()
     test_14_v2_antichatter_delta_rms_leg_mask_and_smooth_lift()
     test_15_v2_speed_opt_parity_and_graph_break_free()
-    print("\nALL 15 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_16_code_review_bugs_and_matrix_identities()
+    print("\nALL 16 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

@@ -225,7 +225,7 @@ def process_data_to_dict(
                 a_stand = np.zeros((1, 36), dtype=np.float32)
                 a_stand[0, :29] = q_stand_bfs.astype(np.float32)
                 a0 = episode_data["action"][0:1]
-                alphas = np.array([0.0, 1.0 / 3.0, 2.0 / 3.0], dtype=np.float32)[:, None]
+                alphas = np.array([0.25, 0.50, 0.75], dtype=np.float32)[:, None]
                 pre_actions = (1.0 - alphas) * a_stand + alphas * a0  # (3, 36)
                 pre_last_actions = np.concatenate([a_stand, pre_actions[:-1]], axis=0)
 

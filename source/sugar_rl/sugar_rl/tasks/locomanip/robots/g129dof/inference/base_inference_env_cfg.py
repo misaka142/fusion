@@ -232,7 +232,7 @@ class BaseObservationsCfg:
         obj_pos_b = ObsTerm(func=mdp.obj_pos_b, params={"command_name": "motion"},noise=Unoise(n_min=-0.02, n_max=0.02)) 
         obj_ori_b = ObsTerm(func=mdp.obj_ori_b, params={"command_name": "motion"},noise=Unoise(n_min=-0.1, n_max=0.1)) 
         def __post_init__(self):
-            self.enable_corruption = True
+            self.enable_corruption = False
             self.concatenate_terms = True
 
 

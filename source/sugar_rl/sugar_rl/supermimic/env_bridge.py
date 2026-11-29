@@ -155,6 +155,8 @@ class MotionImaginationSlice:
     fut_obj_quat_w: Tensor        # (B, H+K, 4)
     fut_obj_lin_vel_w: Tensor     # (B, H+K, 3)
     fut_obj_ang_vel_w: Tensor     # (B, H+K, 3)
+    fut_anchor_rotmat_w: Tensor | None = None  # (B, H+K, 3, 3)
+    fut_obj_rotmat_w: Tensor | None = None     # (B, H+K, 3, 3)
 
     body_pos_w: Tensor | None = None        # (B, H, 14, 3)
     body_quat_w: Tensor | None = None       # (B, H, 14, 4)
@@ -171,17 +173,22 @@ class MotionImaginationSlice:
 class MotionReferenceAdapter:
     """Fast batched slicer over SUGAR's `MotionLoader` tensors with one-time GPU tensor caching."""
 
+    MAX_PRECOMPUTE_FRAMES: int = 1_500_000
+    PRECOMPUTE_MOTION_CHUNK: int = 64
+
     def __init__(
         self,
         motion_loader: Any,
         anchor_body_idx: int = 7,
         future_frames: int = FUTURE_FRAMES,
         anchor_only: bool = False,
+        max_precompute_frames: int | None = None,
     ) -> None:
         self.motion = motion_loader
         self.anchor_body_idx = anchor_body_idx
         self.future_frames = future_frames
         self.anchor_only = anchor_only
+        frame_limit = self.MAX_PRECOMPUTE_FRAMES if max_precompute_frames is None else int(max_precompute_frames)
 
         self.lengths: Tensor = motion_loader.time_step_total_permotion.long()
         self.num_motions: int = int(motion_loader.num_motion)
@@ -198,6 +205,8 @@ class MotionReferenceAdapter:
         self.contact_label: Tensor = motion_loader.contact_label
 
         self.body_rotmat_w: Tensor | None = None
+        self.anchor_rotmat_w: Tensor | None = None
+        self.obj_rotmat: Tensor | None = None
         self.o2b_pos_ref: Tensor | None = None
         self.o2b_rotmat_ref: Tensor | None = None
         self.anc_pg_z_ref: Tensor | None = None
@@ -210,6 +219,20 @@ class MotionReferenceAdapter:
             self.body_ang_vel_w: Tensor | None = None
             self.anchor_pos_w: Tensor = motion_loader._body_pos_w[:, :, raw_anc_idx].contiguous()
             self.anchor_quat_w: Tensor = motion_loader._body_quat_w[:, :, raw_anc_idx].contiguous()
+
+            total_frames = int(self.anchor_pos_w.shape[0] * self.anchor_pos_w.shape[1])
+            if total_frames <= frame_limit:
+                M, T = self.anchor_pos_w.shape[:2]
+                chunk = max(1, self.PRECOMPUTE_MOTION_CHUNK)
+                with torch.no_grad():
+                    anc_rot_buf = torch.empty((M, T, 3, 3), dtype=torch.float32, device=self.device)
+                    obj_rot_buf = torch.empty((M, T, 3, 3), dtype=torch.float32, device=self.device)
+                    for s in range(0, M, chunk):
+                        e = min(M, s + chunk)
+                        anc_rot_buf[s:e] = quat_to_rotmat(self.anchor_quat_w[s:e])
+                        obj_rot_buf[s:e] = quat_to_rotmat(self.obj_quat[s:e])
+                    self.anchor_rotmat_w = anc_rot_buf
+                    self.obj_rotmat = obj_rot_buf
         else:
             self.body_pos_w = motion_loader.body_pos_w.contiguous()
             self.body_quat_w = motion_loader.body_quat_w.contiguous()
@@ -218,18 +241,33 @@ class MotionReferenceAdapter:
             self.anchor_pos_w = self.body_pos_w[:, :, anchor_body_idx]
             self.anchor_quat_w = self.body_quat_w[:, :, anchor_body_idx]
 
-            # Precompute static object-to-body transforms & anchor gravity Z once for reward speedups
-            total_frames = int(self.body_pos_w.shape[0] * self.body_pos_w.shape[1])
-            if total_frames <= 250_000:
+            # Precompute static object-to-body transforms & rotation matrices in chunks so Stage 3 Tracker
+            # (~350k+ refined frames) stays on the cached fast path without transient multi-GB allocations.
+            M, T, nb = self.body_pos_w.shape[:3]
+            total_frames = int(M * T)
+            if total_frames <= frame_limit:
+                chunk = max(1, self.PRECOMPUTE_MOTION_CHUNK)
                 with torch.no_grad():
-                    self.body_rotmat_w = quat_to_rotmat(self.body_quat_w)
-                    R_obj_all = quat_to_rotmat(self.obj_quat)
-                    self.o2b_pos_ref = mat_t_vec(
-                        self.body_rotmat_w, self.obj_pos.unsqueeze(2) - self.body_pos_w
-                    )
-                    self.o2b_rotmat_ref = mat_t_mul(self.body_rotmat_w, R_obj_all.unsqueeze(2))
-                    q_anc_n = quat_normalize(self.anchor_quat_w)
-                    self.anc_pg_z_ref = 2.0 * (q_anc_n[..., 1] ** 2 + q_anc_n[..., 2] ** 2) - 1.0
+                    body_rot_buf = torch.empty((M, T, nb, 3, 3), dtype=torch.float32, device=self.device)
+                    obj_rot_buf = torch.empty((M, T, 3, 3), dtype=torch.float32, device=self.device)
+                    o2b_p_buf = torch.empty((M, T, nb, 3), dtype=torch.float32, device=self.device)
+                    o2b_r_buf = torch.empty((M, T, nb, 3, 3), dtype=torch.float32, device=self.device)
+                    for s in range(0, M, chunk):
+                        e = min(M, s + chunk)
+                        b_rot_c = quat_to_rotmat(self.body_quat_w[s:e])
+                        o_rot_c = quat_to_rotmat(self.obj_quat[s:e])
+                        body_rot_buf[s:e] = b_rot_c
+                        obj_rot_buf[s:e] = o_rot_c
+                        o2b_p_buf[s:e] = mat_t_vec(
+                            b_rot_c, self.obj_pos[s:e].unsqueeze(2) - self.body_pos_w[s:e]
+                        )
+                        o2b_r_buf[s:e] = mat_t_mul(b_rot_c, o_rot_c.unsqueeze(2))
+                    self.body_rotmat_w = body_rot_buf
+                    self.anchor_rotmat_w = body_rot_buf[:, :, anchor_body_idx]
+                    self.obj_rotmat = obj_rot_buf
+                    self.o2b_pos_ref = o2b_p_buf
+                    self.o2b_rotmat_ref = o2b_r_buf
+                    self.anc_pg_z_ref = -self.anchor_rotmat_w[..., 2, 2].contiguous()
 
     def clamp_timesteps(self, motion_ids: Tensor, time_steps: Tensor) -> Tensor:
         max_t = (self.lengths[motion_ids] - 1).clamp_min(0)
@@ -255,6 +293,7 @@ class MotionReferenceAdapter:
             obj_ang_vel_w=self.obj_ang_vel[motion_ids, t],
             contact_label=self.contact_label[motion_ids, t].float(),
             body_rotmat_w=self.body_rotmat_w[motion_ids, t] if self.body_rotmat_w is not None else None,
+            obj_rotmat_w=self.obj_rotmat[motion_ids, t] if self.obj_rotmat is not None else None,
             o2b_pos_ref=self.o2b_pos_ref[motion_ids, t] if self.o2b_pos_ref is not None else None,
             o2b_rotmat_ref=self.o2b_rotmat_ref[motion_ids, t] if self.o2b_rotmat_ref is not None else None,
             anc_pg_z_ref=self.anc_pg_z_ref[motion_ids, t] if self.anc_pg_z_ref is not None else None,
@@ -276,6 +315,8 @@ class MotionReferenceAdapter:
             obj_quat_w=self.obj_quat[m_ids, fut_t],
             obj_lin_vel_w=self.obj_lin_vel[m_ids, fut_t],
             obj_ang_vel_w=self.obj_ang_vel[m_ids, fut_t],
+            anchor_rotmat_w=self.anchor_rotmat_w[m_ids, fut_t] if self.anchor_rotmat_w is not None else None,
+            obj_rotmat_w=self.obj_rotmat[m_ids, fut_t] if self.obj_rotmat is not None else None,
         )
 
     @torch.no_grad()
@@ -300,6 +341,8 @@ class MotionReferenceAdapter:
             fut_obj_quat_w=self.obj_quat[m_fut, fut_t],
             fut_obj_lin_vel_w=self.obj_lin_vel[m_fut, fut_t],
             fut_obj_ang_vel_w=self.obj_ang_vel[m_fut, fut_t],
+            fut_anchor_rotmat_w=self.anchor_rotmat_w[m_fut, fut_t] if self.anchor_rotmat_w is not None else None,
+            fut_obj_rotmat_w=self.obj_rotmat[m_fut, fut_t] if self.obj_rotmat is not None else None,
         )
         if need_ref_cur:
             if self.body_pos_w is None:
@@ -348,12 +391,20 @@ class SugarEnvBridge:
             device=self.device,
         )
         live_scale = None
-        try:
-            jpos_term = self.env.action_manager.get_term("joint_pos")
-            if isinstance(getattr(jpos_term, "_scale", None), Tensor):
-                live_scale = jpos_term._scale[0] if jpos_term._scale.ndim == 2 else jpos_term._scale
-        except Exception:
-            live_scale = None
+        for term_name in ("JointPositionAction", "joint_pos"):
+            try:
+                jpos_term = self.env.action_manager.get_term(term_name)
+                scale_attr = getattr(jpos_term, "_scale", None)
+                if isinstance(scale_attr, Tensor):
+                    live_scale = scale_attr[0] if scale_attr.ndim == 2 else scale_attr
+                    break
+                if isinstance(scale_attr, (int, float)):
+                    live_scale = torch.full(
+                        (len(self.robot.joint_names),), float(scale_attr), dtype=torch.float32, device=self.device
+                    )
+                    break
+            except Exception:
+                continue
         self.fk.sync_from_isaaclab_robot(self.robot, action_scale=live_scale)
         self.task = SugarHOITask(self.fk, task_name_or_id=task_name_or_id, step_dt=self.step_dt)
         self.profile = self.task.profile

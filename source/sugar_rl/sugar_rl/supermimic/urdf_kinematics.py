@@ -389,7 +389,7 @@ class FKResult:
     contact_lin_vel_w: Tensor         # (B, 7, 3)
 
     anchor_pos_w: Tensor              # (B, 3)     torso_link world pos
-    anchor_quat_w: Tensor             # (B, 4)     torso_link world quat
+    anchor_quat_w: Tensor | None      # (B, 4)     torso_link world quat (or None when `with_anchor_quat=False`)
     anchor_rotmat_w: Tensor           # (B, 3, 3)  torso_link world rotmat
     anchor_lin_vel_w: Tensor          # (B, 3)
     anchor_ang_vel_w: Tensor          # (B, 3)
@@ -411,11 +411,12 @@ class FKResult:
         t_w = self.tracked_ang_vel_w * alpha + self.tracked_ang_vel_w.detach() * b
         c_pos = self.contact_pos_w * alpha + self.contact_pos_w.detach() * b
         c_v = self.contact_lin_vel_w * alpha + self.contact_lin_vel_w.detach() * b
-        a_quat = (
-            t_quat[:, anchor_idx]
-            if t_quat is not None
-            else self.anchor_quat_w * alpha + self.anchor_quat_w.detach() * b
-        )
+        if t_quat is not None:
+            a_quat: Tensor | None = t_quat[:, anchor_idx]
+        elif self.anchor_quat_w is not None:
+            a_quat = self.anchor_quat_w * alpha + self.anchor_quat_w.detach() * b
+        else:
+            a_quat = None
         r_mat = (
             self.root_rotmat_w * alpha + self.root_rotmat_w.detach() * b
             if self.root_rotmat_w is not None
@@ -687,6 +688,7 @@ class FastTreeKinematics(nn.Module):
         qd_env: Tensor | None = None,
         ang_vel_in_world: bool = True,
         with_quat: bool = True,
+        with_anchor_quat: bool = True,
     ) -> FKResult:
         """Compute differentiable world-frame poses and velocities for all tracked & contact bodies.
 
@@ -784,10 +786,13 @@ class FastTreeKinematics(nn.Module):
         a_idx = self.anchor_tracked_idx
         if with_quat:
             tracked_quat: Tensor | None = rotmat_to_quat(tracked_mat)
-            anchor_quat = tracked_quat[:, a_idx]
-        else:
+            anchor_quat: Tensor | None = tracked_quat[:, a_idx]
+        elif with_anchor_quat:
             tracked_quat = None
             anchor_quat = rotmat_to_quat(tracked_mat[:, a_idx])
+        else:
+            tracked_quat = None
+            anchor_quat = None
 
         return FKResult(
             tracked_pos_w=tracked_pos,

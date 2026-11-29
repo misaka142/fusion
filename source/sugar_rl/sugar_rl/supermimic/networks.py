@@ -176,10 +176,11 @@ class JointWorldModel(nn.Module):
         raw_action: Tensor,
         xi: Tensor,
         fk_res: FKResult | None = None,
+        obj_rotmat_w: Tensor | None = None,
         update_rms: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Predict one 50Hz control step `(s_t, a_t, xi) -> (s_{t+1}, contact_logits)`."""
-        state_feat = task.state_features(s_flat, fk_res=fk_res)
+        state_feat = task.state_features(s_flat, fk_res=fk_res, obj_rotmat_w=obj_rotmat_w)
         q_cur = s_flat[..., 7:36]
         q_sp = task.raw_action_to_setpoint(raw_action, xi=xi)
         pd_err = q_sp - q_cur

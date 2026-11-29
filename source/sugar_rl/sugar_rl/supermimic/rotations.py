@@ -193,6 +193,15 @@ def sugar_anchor_vel_rotmat(anchor_quat_w: Tensor) -> Tensor:
     return quat_to_rotmat(q_quirk)
 
 
+def sugar_anchor_vel_rotmat_from_mat(anchor_rotmat_w: Tensor) -> Tensor:
+    """Exact quaternion-free algebraic identity for `sugar_anchor_vel_rotmat`: `D @ R_anchor^T @ D`, `D = diag(1, 1, -1)`."""
+    Rt = anchor_rotmat_w.transpose(-1, -2)
+    r0 = torch.cat([Rt[..., 0, :2], -Rt[..., 0, 2:3]], dim=-1)
+    r1 = torch.cat([Rt[..., 1, :2], -Rt[..., 1, 2:3]], dim=-1)
+    r2 = torch.cat([-Rt[..., 2, :2], Rt[..., 2, 2:3]], dim=-1)
+    return torch.stack([r0, r1, r2], dim=-2)
+
+
 def axis_angle_to_quat(aa: Tensor) -> Tensor:
     """Exponential map from 3D axis-angle vector (..., 3) to wxyz unit quaternion (..., 4).
 
@@ -286,6 +295,14 @@ def yaw_quat(q: Tensor) -> Tensor:
     half_yaw = 0.5 * yaw_from_quat(q)
     zeros = torch.zeros_like(half_yaw)
     return quat_normalize(torch.stack([torch.cos(half_yaw), zeros, zeros, torch.sin(half_yaw)], dim=-1))
+
+
+def yaw_rotmat_from_mat(R: Tensor) -> Tensor:
+    """Pure-yaw rotation matrix `R_z(yaw)` directly from 3x3 rotation matrix `R` (matches `quat_to_rotmat(yaw_quat(q))`)."""
+    yaw = torch.atan2(R[..., 1, 0], R[..., 0, 0])
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    z, o = torch.zeros_like(yaw), torch.ones_like(yaw)
+    return torch.stack([c, -s, z, s, c, z, z, z, o], dim=-1).unflatten(-1, (3, 3))
 
 
 def heading_rotmat(q: Tensor) -> Tensor:

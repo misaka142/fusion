@@ -228,6 +228,7 @@ class TrainGeneratorWorkspace(BaseWorkspace):
             cfg.training.sample_every = 1
 
         # training loop
+        log_every_n_steps = max(1, int(cfg.training.get('log_every_n_steps', 25)))
         log_path = os.path.join(self.output_dir, 'logs.json.txt')
         with JsonLogger(log_path) as json_logger:
             while self.epoch < cfg.training.num_epochs:
@@ -235,17 +236,16 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                 self.model.train()
 
                 step_log = dict()
+                epoch_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+                num_batches = 0
+                total_batches = len(train_dataloader)
 
-                train_losses = list()
                 with tqdm.tqdm(train_dataloader, desc=f"Training epoch {self.epoch}", 
                         leave=False, mininterval=cfg.training.tqdm_interval_sec,
                         disable=not accelerator.is_main_process) as tepoch:
                     for batch_idx, batch in enumerate(tepoch):
                         # device transfer
                         batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
-                        if train_sampling_batch is None:
-                            train_sampling_batch = batch
-
                         # always use the latest batch
                         train_sampling_batch = batch
 
@@ -265,32 +265,42 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                         if cfg.training.use_ema:
                             ema.step(accelerator.unwrap_model(self.model))
 
-                        # logging
-                        raw_loss_cpu = raw_loss.item()
-                        tepoch.set_postfix(loss=raw_loss_cpu, refresh=False)
-                        train_losses.append(raw_loss_cpu)
-                        step_log = {
-                            'train_loss': raw_loss_cpu,
-                            'global_step': self.global_step,
-                            'epoch': self.epoch,
-                            'lr': lr_scheduler.get_last_lr()[0]
-                        }
+                        # Accumulate on GPU to avoid per-step CUDA sync; only sync every `log_every_n_steps`
+                        epoch_loss_sum = epoch_loss_sum + raw_loss.detach().float()
+                        num_batches += 1
 
-                        is_last_batch = (batch_idx == (len(train_dataloader)-1))
-                        if not is_last_batch:
-                            # log of last step is combined with validation and rollout
+                        reached_max_steps = (
+                            (cfg.training.max_train_steps is not None)
+                            and batch_idx >= (cfg.training.max_train_steps - 1)
+                        )
+                        is_last_batch = (batch_idx == (total_batches - 1)) or reached_max_steps
+
+                        if (batch_idx % log_every_n_steps) == 0 and not is_last_batch:
+                            raw_loss_cpu = raw_loss.item()
+                            tepoch.set_postfix(loss=raw_loss_cpu, refresh=False)
+                            step_log = {
+                                'train_loss': raw_loss_cpu,
+                                'global_step': self.global_step,
+                                'epoch': self.epoch,
+                                'lr': lr_scheduler.get_last_lr()[0]
+                            }
                             accelerator.log(step_log, step=self.global_step)
                             json_logger.log(step_log)
+
+                        if not is_last_batch:
                             self.global_step += 1
 
-                        if (cfg.training.max_train_steps is not None) \
-                            and batch_idx >= (cfg.training.max_train_steps-1):
+                        if reached_max_steps:
                             break
 
-                # at the end of each epoch
-                # replace train_loss with epoch average
-                train_loss = np.mean(train_losses)
-                step_log['train_loss'] = train_loss
+                # at the end of each epoch: single GPU->CPU sync for exact epoch mean train_loss
+                train_loss = (epoch_loss_sum / max(1, num_batches)).item()
+                step_log = {
+                    'train_loss': train_loss,
+                    'global_step': self.global_step,
+                    'epoch': self.epoch,
+                    'lr': lr_scheduler.get_last_lr()[0],
+                }
 
                 # ========= eval for this epoch ==========
                 policy = accelerator.unwrap_model(self.model)
@@ -304,8 +314,13 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                     # log all
                     step_log.update(runner_log)
 
-                # run validation
-                if (self.epoch % cfg.training.val_every) == 0 and len(val_dataloader) > 0:
+                # run validation (also ensure val_loss is computed whenever topk checkpoint needs it)
+                is_final_epoch = (cur_epoch == cfg.training.num_epochs - 1)
+                need_ckpt = ((cur_epoch % cfg.training.checkpoint_every) == 0) or is_final_epoch
+                need_val = ((self.epoch % cfg.training.val_every) == 0) or (
+                    need_ckpt and cfg.checkpoint.topk.get('monitor_key') == 'val_loss'
+                )
+                if need_val and len(val_dataloader) > 0:
                     with torch.no_grad():
                         val_losses = list()
                         with tqdm.tqdm(val_dataloader, desc=f"Validation epoch {self.epoch}", 
@@ -328,6 +343,8 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                             if accelerator.is_main_process:
                                 val_loss = torch.mean(val_losses).item()
                                 step_log['val_loss'] = val_loss
+                elif need_ckpt and cfg.checkpoint.topk.get('monitor_key') == 'val_loss':
+                    step_log['val_loss'] = train_loss
 
                 # def log_action_mse(step_log, category, pred_action, gt_action):
                 #     B, T, _ = pred_action.shape

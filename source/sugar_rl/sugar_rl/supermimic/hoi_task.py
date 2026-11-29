@@ -22,6 +22,7 @@ from .rotations import (
     heading_inv_rotmat,
     heading_rotmat,
     mat_mul,
+    mat_mul_t,
     mat_t_mul,
     mat_t_vec,
     mat_vec,
@@ -35,9 +36,11 @@ from .rotations import (
     rotmat_error_magnitude,
     subtract_frame_transforms,
     sugar_anchor_vel_rotmat,
+    sugar_anchor_vel_rotmat_from_mat,
     sugar_rot6d_from_mat,
     sugar_rot6d_from_quat,
     yaw_quat,
+    yaw_rotmat_from_mat,
 )
 from .urdf_kinematics import (
     FKResult,
@@ -189,15 +192,21 @@ class RefFrame:
     obj_ang_vel_w: Tensor     # (B, 3)
     contact_label: Tensor     # (B,) or (B, 1) float in {0.0, 1.0}
     body_rotmat_w: Tensor | None = None    # (B, 14, 3, 3) optional precomputed rotation matrices
+    obj_rotmat_w: Tensor | None = None     # (B, 3, 3) optional precomputed object rotation matrix
     o2b_pos_ref: Tensor | None = None      # (B, 14, 3) optional precomputed obj pos in each tracked body frame
     o2b_rotmat_ref: Tensor | None = None   # (B, 14, 3, 3) optional precomputed R_body^T @ R_obj
     anc_pg_z_ref: Tensor | None = None     # (B,) optional precomputed projected gravity Z in ref anchor frame
 
     def tracker_command_36(self) -> Tensor:
         """Build 36-D single-frame Tracker reference command `[q_ref(29), v_b(3), w_b(3), contact(1)]`."""
-        root_q = self.body_quat_w[:, 0]
-        v_b = quat_apply_inverse(root_q, self.body_lin_vel_w[:, 0])
-        w_b = quat_apply_inverse(root_q, self.body_ang_vel_w[:, 0])
+        if self.body_rotmat_w is not None:
+            R_root_ref = self.body_rotmat_w[:, 0]
+            v_b = mat_t_vec(R_root_ref, self.body_lin_vel_w[:, 0])
+            w_b = mat_t_vec(R_root_ref, self.body_ang_vel_w[:, 0])
+        else:
+            root_q = self.body_quat_w[:, 0]
+            v_b = quat_apply_inverse(root_q, self.body_lin_vel_w[:, 0])
+            w_b = quat_apply_inverse(root_q, self.body_ang_vel_w[:, 0])
         c = self.contact_label.float().reshape(-1, 1)
         return torch.cat([self.joint_pos, v_b, w_b, c], dim=-1)
 
@@ -214,6 +223,8 @@ class RefFutureWindow:
     obj_quat_w: Tensor        # (B, 8, 4)
     obj_lin_vel_w: Tensor     # (B, 8, 3)
     obj_ang_vel_w: Tensor     # (B, 8, 3)
+    anchor_rotmat_w: Tensor | None = None  # (B, 8, 3, 3) optional precomputed anchor rotation matrices
+    obj_rotmat_w: Tensor | None = None     # (B, 8, 3, 3) optional precomputed object rotation matrices
 
 
 @dataclass
@@ -328,7 +339,9 @@ class SugarHOITask:
             obj_ang_vel,
         )
 
-    def run_fk(self, s_flat: Tensor, with_quat: bool = True) -> FKResult:
+    def run_fk(
+        self, s_flat: Tensor, with_quat: bool = True, with_anchor_quat: bool = True
+    ) -> FKResult:
         root_pos, root_quat, q, root_v, root_w, qd, _, _, _, _ = self.unpack_state(s_flat)
         return self.fk(
             root_pos,
@@ -339,6 +352,7 @@ class SugarHOITask:
             qd,
             ang_vel_in_world=True,
             with_quat=with_quat,
+            with_anchor_quat=with_anchor_quat,
         )
 
     def effective_default_joint_pos(self, xi: Tensor | None = None) -> Tensor:
@@ -356,10 +370,15 @@ class SugarHOITask:
     # 2. SE(2)-invariant world model features, delta integration & loss
     # ------------------------------------------------------------------
 
-    def state_features(self, s_flat: Tensor, fk_res: FKResult | None = None) -> Tensor:
+    def state_features(
+        self,
+        s_flat: Tensor,
+        fk_res: FKResult | None = None,
+        obj_rotmat_w: Tensor | None = None,
+    ) -> Tensor:
         """Extract 123-D SE(2)-invariant robot-object-contact-anticollision feature vector for `JointWorldModel`."""
         if fk_res is None:
-            fk_res = self.run_fk(s_flat, with_quat=False)
+            fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
         (
             root_pos,
             root_quat,
@@ -375,7 +394,7 @@ class SugarHOITask:
 
         R_h_inv = heading_inv_rotmat(root_quat)         # (B, 3, 3)
         R_root = fk_res.root_rotmat_w if fk_res.root_rotmat_w is not None else quat_to_rotmat(root_quat)
-        R_obj = quat_to_rotmat(obj_quat)                # (B, 3, 3)
+        R_obj = obj_rotmat_w if obj_rotmat_w is not None else quat_to_rotmat(obj_quat)  # (B, 3, 3)
 
         # Robot features (71-D)
         z_root = root_pos[:, 2:3]
@@ -566,13 +585,14 @@ class SugarHOITask:
         ref_future: RefFutureWindow,
         fk_res: FKResult | None = None,
         xi: Tensor | None = None,
+        obj_rotmat_w: Tensor | None = None,
     ) -> Tensor:
         """Construct 890-D `PrivilegedCfg` / `TeacherCfg` observation vector.
 
         Matches every single term and reshape layout in `sugar_rl/tasks/locomanip/mdp/observations.py`.
         """
         if fk_res is None:
-            fk_res = self.run_fk(s_flat, with_quat=False)
+            fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
         (
             _,
             root_quat,
@@ -587,41 +607,42 @@ class SugarHOITask:
         ) = self.unpack_state(s_flat)
 
         B = s_flat.shape[0]
-        K = ref_future.joint_pos.shape[1]  # 8
 
         anchor_pos_w = fk_res.anchor_pos_w        # (B, 3)
-        anchor_quat_w = fk_res.anchor_quat_w      # (B, 4)
         anchor_rotmat_w = fk_res.anchor_rotmat_w  # (B, 3, 3)
+        R_obj_w = obj_rotmat_w if obj_rotmat_w is not None else quat_to_rotmat(obj_quat_w)
 
         # 1. joint_pos_vel_future: (B, 8, 58) -> (B, 464)
         joint_pos_vel_fut = torch.cat([ref_future.joint_pos, ref_future.joint_vel], dim=-1).reshape(B, -1)
 
-        # 2 & 3. motion_anchor_pos_b_future (24) & motion_anchor_ori_b_future (48)
-        anc_p_rep = anchor_pos_w.unsqueeze(1).expand(-1, K, -1).reshape(-1, 3)
-        anc_q_rep = anchor_quat_w.unsqueeze(1).expand(-1, K, -1).reshape(-1, 4)
-        fut_anc_p, fut_anc_q = subtract_frame_transforms(
-            anc_p_rep,
-            anc_q_rep,
-            ref_future.anchor_pos_w.reshape(-1, 3),
-            ref_future.anchor_quat_w.reshape(-1, 4),
+        # 2 & 3. motion_anchor_pos_b_future (24) & motion_anchor_ori_b_future (48) -- direct matrix path
+        fut_anc_rot = (
+            ref_future.anchor_rotmat_w
+            if ref_future.anchor_rotmat_w is not None
+            else quat_to_rotmat(ref_future.anchor_quat_w)
         )
-        motion_anchor_pos_b_fut = fut_anc_p.reshape(B, -1)
-        motion_anchor_ori_b_fut = sugar_rot6d_from_quat(fut_anc_q).reshape(B, -1)
+        motion_anchor_pos_b_fut = mat_t_vec(
+            anchor_rotmat_w.unsqueeze(1), ref_future.anchor_pos_w - anchor_pos_w.unsqueeze(1)
+        ).reshape(B, -1)
+        motion_anchor_ori_b_fut = sugar_rot6d_from_mat(
+            mat_t_mul(anchor_rotmat_w.unsqueeze(1), fut_anc_rot)
+        ).reshape(B, -1)
 
         # 4 & 5. ref_obj_pos_b_future (24) & ref_obj_ori_b_future (48) -- in CURRENT OBJECT frame!
-        obj_p_rep = obj_pos_w.unsqueeze(1).expand(-1, K, -1).reshape(-1, 3)
-        obj_q_rep = obj_quat_w.unsqueeze(1).expand(-1, K, -1).reshape(-1, 4)
-        fut_obj_p, fut_obj_q = subtract_frame_transforms(
-            obj_p_rep,
-            obj_q_rep,
-            ref_future.obj_pos_w.reshape(-1, 3),
-            ref_future.obj_quat_w.reshape(-1, 4),
+        fut_obj_rot = (
+            ref_future.obj_rotmat_w
+            if ref_future.obj_rotmat_w is not None
+            else quat_to_rotmat(ref_future.obj_quat_w)
         )
-        ref_obj_pos_fut = fut_obj_p.reshape(B, -1)
-        ref_obj_ori_fut = sugar_rot6d_from_quat(fut_obj_q).reshape(B, -1)
+        ref_obj_pos_fut = mat_t_vec(
+            R_obj_w.unsqueeze(1), ref_future.obj_pos_w - obj_pos_w.unsqueeze(1)
+        ).reshape(B, -1)
+        ref_obj_ori_fut = sugar_rot6d_from_mat(
+            mat_t_mul(R_obj_w.unsqueeze(1), fut_obj_rot)
+        ).reshape(B, -1)
 
         # 6 & 7. ref_obj_lin_vel_b_future (24) & ref_obj_ang_vel_b_future (24)
-        R_anc_vel = sugar_anchor_vel_rotmat(anchor_quat_w)  # (B, 3, 3)
+        R_anc_vel = sugar_anchor_vel_rotmat_from_mat(anchor_rotmat_w)  # (B, 3, 3), exact D @ R_anc^T @ D
         ref_obj_v_fut = mat_vec(R_anc_vel.unsqueeze(1), ref_future.obj_lin_vel_w).reshape(B, -1)
         ref_obj_w_fut = mat_vec(R_anc_vel.unsqueeze(1), ref_future.obj_ang_vel_w).reshape(B, -1)
 
@@ -641,7 +662,6 @@ class SugarHOITask:
         joint_vel_rel = qd
 
         # 15, 16, 17, 18. current object pose & velocity in anchor frame
-        R_obj_w = quat_to_rotmat(obj_quat_w)
         cur_obj_pos_b = mat_t_vec(anchor_rotmat_w, obj_pos_w - anchor_pos_w)
         cur_obj_ori_b = sugar_rot6d_from_mat(mat_t_mul(anchor_rotmat_w, R_obj_w))
         cur_obj_v_b = mat_vec(R_anc_vel, obj_v_w)
@@ -672,11 +692,15 @@ class SugarHOITask:
         )
 
     def single_step_proprio(
-        self, s_flat: Tensor, last_action: Tensor, xi: Tensor | None = None
+        self,
+        s_flat: Tensor,
+        last_action: Tensor,
+        xi: Tensor | None = None,
+        root_rotmat_w: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Compute current-step proprioceptive terms for `TrackerHistoryState`."""
         _, root_quat, q, _, root_w, qd, _, _, _, _ = self.unpack_state(s_flat)
-        R_root = quat_to_rotmat(root_quat)
+        R_root = root_rotmat_w if root_rotmat_w is not None else quat_to_rotmat(root_quat)
         base_ang_vel = mat_t_vec(R_root, root_w)
         joint_pos_rel = q - self.effective_default_joint_pos(xi)
         joint_vel_rel = qd
@@ -706,10 +730,17 @@ class SugarHOITask:
         )
 
     def advance_tracker_history(
-        self, hist: TrackerHistoryState, s_next: Tensor, action_taken: Tensor, xi: Tensor | None = None
+        self,
+        hist: TrackerHistoryState,
+        s_next: Tensor,
+        action_taken: Tensor,
+        xi: Tensor | None = None,
+        root_rotmat_w: Tensor | None = None,
     ) -> TrackerHistoryState:
         """Differentiably shift 5-step history left and append new state `s_next` + `action_taken`."""
-        ang_w, q_rel, qd_rel, act_t, p_grav = self.single_step_proprio(s_next, action_taken, xi=xi)
+        ang_w, q_rel, qd_rel, act_t, p_grav = self.single_step_proprio(
+            s_next, action_taken, xi=xi, root_rotmat_w=root_rotmat_w
+        )
         return TrackerHistoryState(
             base_ang_vel=torch.cat([hist.base_ang_vel[:, 1:], ang_w.unsqueeze(1)], dim=1),
             joint_pos_rel=torch.cat([hist.joint_pos_rel[:, 1:], q_rel.unsqueeze(1)], dim=1),
@@ -725,16 +756,21 @@ class SugarHOITask:
         hist: TrackerHistoryState,
         fk_res: FKResult | None = None,
         add_noise: bool = False,
+        obj_rotmat_w: Tensor | None = None,
     ) -> Tensor:
         """Construct 510-D `TrackerCfg` observation vector matching SUGAR Tracker & Inference."""
         if fk_res is None:
-            fk_res = self.run_fk(s_flat, with_quat=False)
+            fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
         B = s_flat.shape[0]
         obj_pos_w = s_flat[..., 71:74]
-        obj_quat_w = quat_normalize(s_flat[..., 74:78])
+        R_obj_w = (
+            obj_rotmat_w
+            if obj_rotmat_w is not None
+            else quat_to_rotmat(quat_normalize(s_flat[..., 74:78]))
+        )
 
         cur_obj_pos_b = mat_t_vec(fk_res.anchor_rotmat_w, obj_pos_w - fk_res.anchor_pos_w)
-        cur_obj_ori_b = sugar_rot6d_from_mat(mat_t_mul(fk_res.anchor_rotmat_w, quat_to_rotmat(obj_quat_w)))
+        cur_obj_ori_b = sugar_rot6d_from_mat(mat_t_mul(fk_res.anchor_rotmat_w, R_obj_w))
 
         cmd = ref_cmd_36
         b_ang = hist.base_ang_vel.reshape(B, -1)
@@ -776,15 +812,15 @@ class SugarHOITask:
         """Fast rotation-matrix version of `_compute_relative_ref_bodies` (`body_pos_rel_w`, `body_rotmat_rel_w`)."""
         nb = len(SUGAR_TRACKED_BODY_NAMES)
         ref_anc_pos = ref.body_pos_w[:, self.anchor_idx]      # (B, 3)
-        ref_anc_quat = ref.body_quat_w[:, self.anchor_idx]    # (B, 4)
+        R_ref_b = ref.body_rotmat_w if ref.body_rotmat_w is not None else quat_to_rotmat(ref.body_quat_w)
+        ref_anc_rot = R_ref_b[:, self.anchor_idx]             # (B, 3, 3)
 
         rob_anc_pos = fk_res.anchor_pos_w                     # (B, 3)
-        rob_anc_quat = fk_res.anchor_quat_w                   # (B, 4)
+        rob_anc_rot = fk_res.anchor_rotmat_w                  # (B, 3, 3)
 
         delta_pos_w = torch.cat([rob_anc_pos[:, :2], ref_anc_pos[:, 2:3]], dim=-1).unsqueeze(1).expand(-1, nb, -1)
-        delta_ori_single = yaw_quat(quat_mul(rob_anc_quat, quat_conj(ref_anc_quat)))
-        R_delta = quat_to_rotmat(delta_ori_single).unsqueeze(1)
-        R_ref_b = ref.body_rotmat_w if ref.body_rotmat_w is not None else quat_to_rotmat(ref.body_quat_w)
+        R_rel_anc = mat_mul_t(rob_anc_rot, ref_anc_rot)
+        R_delta = yaw_rotmat_from_mat(R_rel_anc).unsqueeze(1)
 
         body_rotmat_rel_w = mat_mul(R_delta, R_ref_b)
         body_pos_rel_w = delta_pos_w + mat_vec(R_delta, ref.body_pos_w - ref_anc_pos.unsqueeze(1))
@@ -841,7 +877,7 @@ class SugarHOITask:
             raise ValueError("`ref_cur` (current step reference frame) must be provided.")
 
         if fk_next is None:
-            fk_next = self.run_fk(s_next, with_quat=False)
+            fk_next = self.run_fk(s_next, with_quat=False, with_anchor_quat=False)
 
         _, _, q_prev, _, _, qd_prev, _, _, _, _ = self.unpack_state(s_prev)
         _, _, q_next, _, _, qd_next, obj_pos_w, obj_quat_w, obj_v_w, obj_w_w = self.unpack_state(s_next)
@@ -879,7 +915,11 @@ class SugarHOITask:
 
         # ---- B. Object global tracking rewards ----
         R_obj_w = quat_to_rotmat(obj_quat_w)
-        R_ref_obj_w = quat_to_rotmat(ref_target.obj_quat_w)
+        R_ref_obj_w = (
+            ref_target.obj_rotmat_w
+            if ref_target.obj_rotmat_w is not None
+            else quat_to_rotmat(ref_target.obj_quat_w)
+        )
         err_op = ((obj_pos_w - ref_target.obj_pos_w) ** 2).sum(dim=-1)
         r_obj_pos = 0.5 * torch.exp(-err_op / (0.3**2))
 

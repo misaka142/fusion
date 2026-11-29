@@ -90,28 +90,40 @@ class CrossAttention(nn.Module):
             obs_part_length = attn_mask_kwargs['obs_part_length']
             max_cond_tokens = attn_mask_kwargs['max_cond_tokens']
             action_horizon = attn_mask_kwargs['action_horizon'] # 实际上是预测长度，而非执行长度
-    
-            # Create a unified mask tensor: (4, action_horizon, max_cond_tokens)
-            masks = torch.ones((2, action_horizon, max_cond_tokens), dtype=torch.bool)
-            
-            # 只会mask robot state，也就是last action
-            masks[0, :, obs_part_length[0]:obs_part_length[1]] = False
 
-            # # mask 1: only mask first part
-            # masks[0, :, :obs_part_length[0]] = False
-            
-            # # mask 2: only mask second part
-            # masks[1, :, obs_part_length[0]:obs_part_length[0]+obs_part_length[1]] = False
-            
-            # # mask 3: only mask third part
-            # masks[2, :, obs_part_length[0]+obs_part_length[1]:obs_part_length[0]+obs_part_length[1]+obs_part_length[2]] = False
-            
-            # mask 4: no masking
-            
+            r_start = obs_part_length[0]
+            r_end = r_start + obs_part_length[1]
+            self._robot_token_slice = (r_start, r_end)
+
+            # Create a unified mask tensor: (2, action_horizon, max_cond_tokens)
+            masks = torch.ones((2, action_horizon, max_cond_tokens), dtype=torch.bool)
+
+            # 只会mask robot state，也就是last action
+            masks[0, :, r_start:r_end] = False
+
             self.register_buffer('masks', masks)
             self.register_buffer('probs', torch.tensor([0.1, 0.9]))
 
-    def forward(self, x: torch.Tensor, c: torch.Tensor, training=True, gen_attn_map=False) -> torch.Tensor:
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Prevent legacy checkpoints (which saved all-True `masks` due to the 1:1 slice bug) from overwriting fix
+        if self.use_attn_mask and hasattr(self, '_robot_token_slice'):
+            r_start, r_end = self._robot_token_slice
+            self.masks.fill_(True)
+            self.masks[0, :, r_start:r_end] = False
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        c: torch.Tensor,
+        training: bool = True,
+        gen_attn_map: bool = False,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         # x: main sequence, action sequence, (B,T,n_emb)
         # c: conditional information, observation features and time embedding, (B,N+1,n_emb)
         B, N, C = x.shape
@@ -121,10 +133,9 @@ class CrossAttention(nn.Module):
         k, v = kv.unbind(0)
         q, k = self.q_norm(q), self.k_norm(k)
 
-        attn_mask = None
-        if self.use_attn_mask and training:
-            idx = torch.multinomial(self.probs, num_samples=1)
-            attn_mask = self.masks[idx.squeeze()]
+        if attn_mask is None and self.use_attn_mask and training:
+            idx = torch.multinomial(self.probs, num_samples=B, replacement=True)
+            attn_mask = self.masks[idx, :, :L].unsqueeze(1)
         
         attn_weights = None
         if self.fused_attn:
@@ -190,7 +201,7 @@ class RDTBlock(nn.Module):
             hidden_features=hidden_size, act_layer=approx_gelu, drop=0)
         self.norm3 = RmsNorm(hidden_size, eps=1e-6)
 
-    def forward(self, x, c, training=True, gen_attn_map=False):
+    def forward(self, x, c, training=True, gen_attn_map=False, attn_mask=None):
         origin_x = x
         x = self.norm1(x)
         x = self.attn(x)
@@ -198,7 +209,9 @@ class RDTBlock(nn.Module):
         
         origin_x = x
         x = self.norm2(x)
-        x, attn_weights = self.cross_attn(x, c, training=training, gen_attn_map=gen_attn_map)
+        x, attn_weights = self.cross_attn(
+            x, c, training=training, gen_attn_map=gen_attn_map, attn_mask=attn_mask
+        )
         x = x + origin_x
                 
         origin_x = x
@@ -260,6 +273,9 @@ class TransformerForActionDiffusion(ModuleAttrMixin):
         self.head = nn.Linear(n_emb, output_dim)
 
         self.action_horizon = action_horizon
+        self.use_attn_mask = use_attn_mask
+        self.obs_part_length = list(obs_part_length) if obs_part_length is not None else None
+        self.last_action_drop_prob = 0.1
         
         # init
         self.apply(self._init_weights)
@@ -348,7 +364,8 @@ class TransformerForActionDiffusion(ModuleAttrMixin):
         timestep: Union[torch.Tensor, float, int], 
         cond: Optional[torch.Tensor]=None,
         training=True,
-        gen_attn_map=False, 
+        gen_attn_map=False,
+        attn_mask: Optional[torch.Tensor]=None,
         **kwargs):
         """
         sample: (B,T,input_dim)
@@ -388,9 +405,21 @@ class TransformerForActionDiffusion(ModuleAttrMixin):
         pos_emb = self.pos_emb[:, :t, :]  # each position maps to a (learnable) vector # (1,T,n_emb)
         x = input_emb + pos_emb # (B,T,n_emb)
 
+        # Sample per-example condition dropout mask ONCE and share across all RDT blocks so masked
+        # samples genuinely blind all 12 CrossAttention layers to `last_action` simultaneously.
+        if attn_mask is None and self.use_attn_mask and training and self.obs_part_length is not None:
+            B = sample.shape[0]
+            r_start = self.obs_part_length[0]
+            r_end = r_start + self.obs_part_length[1]
+            drop = torch.rand((B, 1, 1, 1), device=sample.device) < self.last_action_drop_prob
+            attn_mask = torch.ones((B, 1, 1, tc), dtype=torch.bool, device=sample.device)
+            attn_mask[:, :, :, r_start:r_end] = ~drop
+
         attention_weights = [] if gen_attn_map else None
         for block in self.blocks:
-            x, attn_weights = block(x, cond_emb, training=training, gen_attn_map=gen_attn_map)
+            x, attn_weights = block(
+                x, cond_emb, training=training, gen_attn_map=gen_attn_map, attn_mask=attn_mask
+            )
             if gen_attn_map:
                 attention_weights.append(attn_weights)
         

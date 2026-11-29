@@ -75,16 +75,26 @@ class Generator(ModuleAttrMixin):
             dtype=self.dtype,
             device=self.device)
     
-        # set step values
+        # set step values (keep scheduler.timesteps on CPU for safe alphas_cumprod[t] indexing;
+        # transfer once to GPU so model forward avoids 16 per-step CPU->GPU scalar copies)
         scheduler.set_timesteps(self.num_inference_steps)
+        timesteps_cpu = scheduler.timesteps
+        timesteps_gpu = timesteps_cpu.to(device=self.device, dtype=torch.long)
         
         # Store attention maps for all timesteps
         all_timestep_attention_maps = {}
 
-        for t in scheduler.timesteps:
+        for step_idx, t in enumerate(timesteps_cpu):
             # 1. predict model output
-            model_output, attention_maps = model(trajectory, t, cond, training=False, gen_attn_map=gen_attn_map)
-            all_timestep_attention_maps[t.cpu().item()] = attention_maps
+            model_output, attention_maps = model(
+                trajectory,
+                timesteps_gpu[step_idx : step_idx + 1],
+                cond,
+                training=False,
+                gen_attn_map=gen_attn_map,
+            )
+            if gen_attn_map:
+                all_timestep_attention_maps[int(t)] = attention_maps
 
             # 2. compute previous image: x_t -> x_t-1
             trajectory = scheduler.step(
