@@ -251,12 +251,16 @@ class SugarHOITask:
         pos_term_temp: float = 0.03,
         ori_term_temp: float = 0.08,
         stage: str | None = None,
+        torso_sway_weight: float = 0.0,
+        cmd_noise_scale: float = 1.0,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
         self.step_dt = step_dt
         self.pos_term_temp = pos_term_temp
         self.ori_term_temp = ori_term_temp
+        self.torso_sway_weight = float(torso_sway_weight)
+        self.cmd_noise_scale = float(cmd_noise_scale)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
         # Left / right inner rubber-palm contact centers relative to wrist_yaw_link (tracked indices [10, 13])
@@ -743,11 +747,12 @@ class SugarHOITask:
             def _u(x: Tensor, lim: float) -> Tensor:
                 return x + (torch.rand_like(x) * 2.0 - 1.0) * lim
 
+            c_scale = self.cmd_noise_scale
             cmd = torch.cat(
                 [
-                    _u(cmd[:, 0:29], 0.01),
-                    _u(cmd[:, 29:32], 0.05),
-                    _u(cmd[:, 32:35], 0.10),
+                    _u(cmd[:, 0:29], 0.01 * c_scale),
+                    _u(cmd[:, 29:32], 0.05 * c_scale),
+                    _u(cmd[:, 32:35], 0.10 * c_scale),
                     cmd[:, 35:36],
                 ],
                 dim=-1,
@@ -1016,6 +1021,12 @@ class SugarHOITask:
             # Fine-grained ankle clearance Z tracking (indices [3, 6] = left/right ankle_roll_link)
             err_fz = ((body_pos_rel_w[:, [3, 6], 2] - fk_next.tracked_pos_w[:, [3, 6], 2]) ** 2).sum(dim=-1)
             unscaled_reward = unscaled_reward + 0.25 * torch.exp(-err_fz / (0.06**2))
+            if self.torso_sway_weight > 0.0:
+                # Penalize excess torso local roll/pitch sway relative to reference (preserves deliberate bending & yaw)
+                w_anc_loc = mat_t_vec(fk_next.anchor_rotmat_w, fk_next.anchor_ang_vel_w)
+                w_ref_loc = mat_t_vec(ref_anc_rotmat, ref_target.body_ang_vel_w[:, self.anchor_idx])
+                err_sway_xy = ((w_anc_loc[:, :2] - w_ref_loc[:, :2]) ** 2).sum(dim=-1)
+                unscaled_reward = unscaled_reward - self.torso_sway_weight * err_sway_xy
             if self.profile.hoi_mode == "hands":
                 # Focused inner rubber-palm position & orientation alignment in object frame
                 R_ref_wrists = (

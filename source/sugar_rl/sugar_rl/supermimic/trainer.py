@@ -76,6 +76,8 @@ class SuperMimicTrainCfg:
     frontier_sample_frac: float = 0.40               # 40% imagination starts prioritize highest reached trajectory steps
     residual_rate_weight: float = 0.22               # Smoothness penalty on 1st-order residual rate (dampens oscillation)
     residual_jerk_weight: float = 0.25               # 2nd-order residual jerk penalty (suppresses high-freq chatter)
+    torso_sway_weight: float = 0.0                   # Extra local roll/pitch sway penalty in BPTT imagination
+    cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier (e.g. 2.5 for Generator robustness)
     policy_lr: float = 3e-4
     lr_min_scale: float = 0.15                       # Cosine LR decay floor multiplier
     bptt_grad_decay: float = 0.98                    # Mild state Jacobian damping across 32 steps for stability
@@ -197,6 +199,8 @@ class SuperMimicTrainer:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg or SuperMimicTrainCfg()
+        self.task.torso_sway_weight = float(self.cfg.torso_sway_weight)
+        self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
         obs_policy_sample = bridge.current_obs_dict["policy"]

@@ -137,6 +137,24 @@ parser.add_argument(
     help="Override 2nd-order residual jerk smoothness weight (defaults to SuperMimicTrainCfg).",
 )
 parser.add_argument(
+    "--torso_sway_weight",
+    type=float,
+    default=0.0,
+    help="Extra local torso roll/pitch sway penalty weight during BPTT imagination (e.g. 0.08 for Tracker fine-tuning).",
+)
+parser.add_argument(
+    "--cmd_noise_scale",
+    type=float,
+    default=1.0,
+    help="Multiplier on Tracker 36-D command observation noise during imagination (e.g. 2.5 for Generator robustness).",
+)
+parser.add_argument(
+    "--wm_warmup_iters",
+    type=int,
+    default=8,
+    help="Initial iterations before enabling BPTT policy updates (use 2~3 for warm-start fine-tuning).",
+)
+parser.add_argument(
     "--explore_std_scale",
     type=float,
     default=1.0,
@@ -285,6 +303,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         wm_updates_per_iter=args_cli.wm_updates,
         wm_batch_size=wm_bs,
         wm_lr=args_cli.wm_lr,
+        wm_warmup_iters=args_cli.wm_warmup_iters,
         policy_hidden_dims=_dims(args_cli.policy_hidden),
         explore_std_scale=args_cli.explore_std_scale,
         imagination_horizon=args_cli.horizon,
@@ -300,6 +319,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             if args_cli.residual_jerk_weight is not None
             else default_sm_cfg.residual_jerk_weight
         ),
+        torso_sway_weight=args_cli.torso_sway_weight,
+        cmd_noise_scale=args_cli.cmd_noise_scale,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,
         use_ref_residual=not args_cli.no_ref_residual,

@@ -354,6 +354,30 @@ class BaseEventCfg:
         },
     )
 
+    robot_mass = EventTerm(
+        func=mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
+            "operation": "scale",
+            "mass_distribution_params": (0.92, 1.08),
+            "distribution": "uniform",
+            "recompute_inertia": True,
+        },
+    )
+
+    robot_pd_gains = EventTerm(
+        func=mdp.randomize_actuator_gains,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=[".*"]),
+            "stiffness_distribution_params": (0.88, 1.12),
+            "damping_distribution_params": (0.88, 1.12),
+            "operation": "scale",
+            "distribution": "uniform",
+        },
+    )
+
 
 
 @configclass
