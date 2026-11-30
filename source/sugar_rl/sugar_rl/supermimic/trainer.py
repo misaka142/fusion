@@ -763,6 +763,7 @@ class SuperMimicTrainer:
                 joint_vel_rel=hist_qd,
                 actions=hist_act,
                 project_gravity=hist_grav,
+                is_noisy=True,
             )
             cmd_36 = ref_cur.tracker_command_36()
             obs_pol = self.task.build_tracker_obs(
@@ -829,7 +830,7 @@ class SuperMimicTrainer:
 
         if is_tracker:
             hist_next = self.task.advance_tracker_history(
-                hist_cur, s_next, a_cur, xi=xi, root_rotmat_w=fk_next.root_rotmat_w
+                hist_cur, s_next, a_cur, xi=xi, root_rotmat_w=fk_next.root_rotmat_w, add_noise=True
             )
             h_ang_n: Tensor | None = hist_next.base_ang_vel
             h_q_n: Tensor | None = hist_next.joint_pos_rel
@@ -916,7 +917,7 @@ class SuperMimicTrainer:
 
                 hist_cur = (
                     self.task.init_tracker_history_from_states(
-                        starts.hist_states, starts.hist_last_actions, xi=xi
+                        starts.hist_states, starts.hist_last_actions, xi=xi, add_noise=True
                     )
                     if is_tracker
                     else None
@@ -1335,6 +1336,28 @@ class SuperMimicTrainer:
             "critic_opt_state_dict": self.critic_opt.state_dict(),
             "wm_opt_state_dict": self.wm_opt.state_dict(),
         }
+        mc = getattr(self.bridge, "motion_cmd", None)
+        if (
+            mc is not None
+            and hasattr(mc, "init_pool")
+            and hasattr(mc, "count")
+            and isinstance(mc.init_pool, dict)
+            and "flag" in mc.init_pool
+        ):
+            flag_mask = mc.init_pool["flag"].detach().clone().bool()
+            if flag_mask.ndim == 2 and flag_mask.shape[1] > 0:
+                flag_mask[:, 0] = False
+            valid_idx = flag_mask.nonzero(as_tuple=False)
+            payload["motion_cmd_state"] = {
+                "count": int(mc.count),
+                "pool_shape": tuple(mc.init_pool["flag"].shape),
+                "valid_indices": valid_idx.cpu(),
+                "entries": {
+                    k: v[valid_idx[:, 0], valid_idx[:, 1]].detach().cpu()
+                    for k, v in mc.init_pool.items()
+                    if k != "flag"
+                },
+            }
         os.makedirs(os.path.dirname(str(path)), exist_ok=True)
         tmp_path = f"{path}.tmp"
         torch.save(payload, tmp_path)
@@ -1359,6 +1382,30 @@ class SuperMimicTrainer:
                 self.critic_opt.load_state_dict(payload["critic_opt_state_dict"])
             if "wm_opt_state_dict" in payload:
                 self.wm_opt.load_state_dict(payload["wm_opt_state_dict"])
+
+        if not reset_iter and "motion_cmd_state" in payload:
+            mc_state = payload["motion_cmd_state"]
+            mc = getattr(self.bridge, "motion_cmd", None)
+            if (
+                mc is not None
+                and hasattr(mc, "init_pool")
+                and hasattr(mc, "count")
+                and isinstance(mc.init_pool, dict)
+                and "flag" in mc.init_pool
+            ):
+                if tuple(mc.init_pool["flag"].shape) == tuple(mc_state.get("pool_shape", ())):
+                    mc.count = int(mc_state["count"])
+                    mc.init_pool["flag"].zero_()
+                    if mc.init_pool["flag"].ndim == 2 and mc.init_pool["flag"].shape[1] > 0:
+                        mc.init_pool["flag"][:, 0] = True
+                    v_idx = mc_state["valid_indices"].to(device=mc.init_pool["flag"].device, dtype=torch.long)
+                    if v_idx.numel() > 0:
+                        for k, vals in mc_state.get("entries", {}).items():
+                            if k in mc.init_pool and k != "flag":
+                                mc.init_pool[k][v_idx[:, 0], v_idx[:, 1]] = vals.to(
+                                    device=mc.init_pool[k].device, dtype=mc.init_pool[k].dtype
+                                )
+                        mc.init_pool["flag"][v_idx[:, 0], v_idx[:, 1]] = True
 
         if reset_iter:
             self.current_iter = 0

@@ -120,6 +120,7 @@ class GeneratorWrapper:
                 set_alpha_to_one=sched_cfg.get("set_alpha_to_one", True),
                 steps_offset=sched_cfg.get("steps_offset", 0),
                 prediction_type=sched_cfg.prediction_type,
+                timestep_spacing=sched_cfg.get("timestep_spacing", "leading"),
             )
         
         # Create policy

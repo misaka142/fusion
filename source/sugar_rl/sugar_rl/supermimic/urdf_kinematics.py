@@ -156,6 +156,43 @@ _BUILTIN_G1_29DOF_TREE: list[tuple] = [
     ("right_wrist_yaw_link", "right_rubber_hand", None, (0.0415, -0.003, 0.0), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, 0.0),
 ]
 
+# Built-in exact G1 29-DoF rev_1_0 link COM offsets in local link frame (from official URDF `<inertial><origin xyz>`)
+_BUILTIN_G1_29DOF_LINK_COMS: dict[str, tuple[float, float, float]] = {
+    "pelvis": (0.0, 0.0, -0.07605),
+    "left_hip_pitch_link": (0.002741, 0.047791, -0.02606),
+    "left_hip_roll_link": (0.029812, -0.001045, -0.087934),
+    "left_hip_yaw_link": (-0.057709, -0.010981, -0.15078),
+    "left_knee_link": (0.005457, 0.003964, -0.12074),
+    "left_ankle_pitch_link": (-0.007269, 0.0, 0.011137),
+    "left_ankle_roll_link": (0.026505, 0.0, -0.016425),
+    "right_hip_pitch_link": (0.002741, -0.047791, -0.02606),
+    "right_hip_roll_link": (0.029812, 0.001045, -0.087934),
+    "right_hip_yaw_link": (-0.057709, 0.010981, -0.15078),
+    "right_knee_link": (0.005457, -0.003964, -0.12074),
+    "right_ankle_pitch_link": (-0.007269, 0.0, 0.011137),
+    "right_ankle_roll_link": (0.026505, 0.0, -0.016425),
+    "waist_yaw_link": (0.003494, 0.000233, 0.018034),
+    "waist_roll_link": (0.0, 2.3e-05, 0.0),
+    "torso_link": (0.000931, 0.000346, 0.15082),
+    "head_link": (0.005267, 0.000299, 0.449869),
+    "left_shoulder_pitch_link": (0.0, 0.035892, -0.011628),
+    "left_shoulder_roll_link": (-0.000227, 0.00727, -0.063243),
+    "left_shoulder_yaw_link": (0.010773, -0.002949, -0.072009),
+    "left_elbow_link": (0.064956, 0.004454, -0.010062),
+    "left_wrist_roll_link": (0.01713944778, 0.00053759094, 4.8864e-07),
+    "left_wrist_pitch_link": (0.02299989837, -0.00111685314, -0.00111658096),
+    "left_wrist_yaw_link": (0.02200381568, 0.00049485096, 0.00053861123),
+    "left_rubber_hand": (0.05361310808, -0.0029590524, 0.00215413091),
+    "right_shoulder_pitch_link": (0.0, -0.035892, -0.011628),
+    "right_shoulder_roll_link": (-0.000227, -0.00727, -0.063243),
+    "right_shoulder_yaw_link": (0.010773, 0.002949, -0.072009),
+    "right_elbow_link": (0.064956, -0.004454, -0.010062),
+    "right_wrist_roll_link": (0.01713944778, -0.00053759094, 4.8864e-07),
+    "right_wrist_pitch_link": (0.02299989837, 0.00111685314, -0.00111658096),
+    "right_wrist_yaw_link": (0.02200381568, -0.00049485096, 0.00053861123),
+    "right_rubber_hand": (0.05361310808, 0.0029590524, 0.00215413091),
+}
+
 
 # -----------------------------------------------------------------------------
 # Actuator & joint parameter helper matching `sugar_rl/assets/robots/unitree.py`
@@ -371,6 +408,42 @@ def parse_mjcf_tree(xml_path: str | Path) -> list[tuple]:
     return ordered
 
 
+def parse_urdf_link_coms(urdf_path: str | Path) -> dict[str, tuple[float, float, float]]:
+    """Parse per-link local COM offsets (`<inertial><origin xyz=...>`) from URDF XML."""
+    root_el = ET.parse(str(urdf_path)).getroot()
+    coms: dict[str, tuple[float, float, float]] = {}
+    for link_el in root_el.findall("link"):
+        name = link_el.attrib.get("name")
+        ine_el = link_el.find("inertial")
+        orig_el = ine_el.find("origin") if ine_el is not None else None
+        if name and orig_el is not None and orig_el.attrib.get("xyz"):
+            xyz = _parse_floats(orig_el.attrib.get("xyz"), (0.0, 0.0, 0.0))
+            coms[name] = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+    return coms
+
+
+def parse_mjcf_link_coms(xml_path: str | Path) -> dict[str, tuple[float, float, float]]:
+    """Parse per-body local COM offsets (`<inertial pos=...>`) from MuJoCo MJCF XML."""
+    root_el = ET.parse(str(xml_path)).getroot()
+    worldbody = root_el.find("worldbody")
+    if worldbody is None:
+        return {}
+    coms: dict[str, tuple[float, float, float]] = {}
+
+    def _visit(body_el: ET.Element) -> None:
+        name = body_el.attrib.get("name")
+        ine_el = body_el.find("inertial")
+        if name and ine_el is not None and ine_el.attrib.get("pos"):
+            xyz = _parse_floats(ine_el.attrib.get("pos"), (0.0, 0.0, 0.0))
+            coms[name] = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+        for child_el in body_el.findall("body"):
+            _visit(child_el)
+
+    for body_el in worldbody.findall("body"):
+        _visit(body_el)
+    return coms
+
+
 # -----------------------------------------------------------------------------
 # Differentiable Forward Kinematics Engine
 # -----------------------------------------------------------------------------
@@ -454,7 +527,7 @@ class FastTreeKinematics(nn.Module):
         device: torch.device | str = "cpu",
     ) -> None:
         super().__init__()
-        tree = self._load_tree(urdf_or_xml_path)
+        tree, link_coms = self._load_tree_and_coms(urdf_or_xml_path)
         self.num_links = len(tree)
         self.link_names: list[str] = [row[1] for row in tree]
         self.link_to_idx: dict[str, int] = {name: i for i, name in enumerate(self.link_names)}
@@ -531,11 +604,11 @@ class FastTreeKinematics(nn.Module):
             persistent=False,
         )
         self.anchor_link_idx: int = self.link_to_idx[anchor_body_name]
-        self.register_buffer(
-            "link_com_pos_b",
-            torch.zeros((self.num_links, 3), dtype=torch.float32),
-            persistent=False,
-        )
+        com_init = torch.zeros((self.num_links, 3), dtype=torch.float32)
+        for lk_name, xyz in link_coms.items():
+            if lk_name in self.link_to_idx:
+                com_init[self.link_to_idx[lk_name]] = torch.tensor(xyz, dtype=torch.float32)
+        self.register_buffer("link_com_pos_b", com_init, persistent=False)
 
         # Precompute topological depth layers so `forward()` runs in ~11 batched depth steps instead of 33 serial links.
         # In any rooted tree, depth(u) = depth(parent(u)) + 1, so every link at depth `d` has its parent in `d - 1`.
@@ -601,7 +674,9 @@ class FastTreeKinematics(nn.Module):
         self.to(device)
 
     @classmethod
-    def _load_tree(cls, urdf_or_xml_path: str | Path | None) -> list[tuple]:
+    def _load_tree_and_coms(
+        cls, urdf_or_xml_path: str | Path | None
+    ) -> tuple[list[tuple], dict[str, tuple[float, float, float]]]:
         candidates: list[Path] = []
         if urdf_or_xml_path is not None:
             candidates.append(Path(urdf_or_xml_path))
@@ -612,16 +687,23 @@ class FastTreeKinematics(nn.Module):
             if path.is_file():
                 suffix = path.suffix.lower()
                 if suffix == ".urdf":
-                    return parse_urdf_tree(path)
+                    return parse_urdf_tree(path), parse_urdf_link_coms(path)
                 if suffix == ".xml":
-                    return parse_mjcf_tree(path)
+                    return parse_mjcf_tree(path), parse_mjcf_link_coms(path)
                 # Auto-detect by root tag
                 tag = ET.parse(str(path)).getroot().tag.lower()
-                return parse_urdf_tree(path) if tag == "robot" else parse_mjcf_tree(path)
+                if tag == "robot":
+                    return parse_urdf_tree(path), parse_urdf_link_coms(path)
+                return parse_mjcf_tree(path), parse_mjcf_link_coms(path)
 
         if urdf_or_xml_path is not None:
             raise FileNotFoundError(f"Specified robot description file not found: {urdf_or_xml_path}")
-        return list(_BUILTIN_G1_29DOF_TREE)
+        return list(_BUILTIN_G1_29DOF_TREE), dict(_BUILTIN_G1_29DOF_LINK_COMS)
+
+    @classmethod
+    def _load_tree(cls, urdf_or_xml_path: str | Path | None) -> list[tuple]:
+        tree, _ = cls._load_tree_and_coms(urdf_or_xml_path)
+        return tree
 
     def sync_from_isaaclab_robot(self, robot, action_scale: Tensor | None = None) -> None:
         """Synchronize joint ordering, PD gains, default positions, COMs, and soft limits from IsaacLab."""
@@ -689,6 +771,7 @@ class FastTreeKinematics(nn.Module):
         ang_vel_in_world: bool = True,
         with_quat: bool = True,
         with_anchor_quat: bool = True,
+        root_vel_is_com: bool = True,
     ) -> FKResult:
         """Compute differentiable world-frame poses and velocities for all tracked & contact bodies.
 
@@ -703,6 +786,9 @@ class FastTreeKinematics(nn.Module):
             ang_vel_in_world: True for IsaacLab states (`root_ang_vel_w`), False if local body frame.
             with_quat: Compute full 14-body `tracked_quat_w`; set False inside compiled BPTT
                 to skip 13 unnecessary `rotmat_to_quat` branches (only `anchor_quat_w` is computed).
+            with_anchor_quat: Compute `anchor_quat_w` even when `with_quat=False`.
+            root_vel_is_com: True when `root_lin_vel_w` is pelvis COM velocity (IsaacLab 2.x / WM state);
+                False when `root_lin_vel_w` is pelvis link-origin velocity (offline trajectory differentiation).
         """
         B = root_pos_w.shape[0]
         if root_lin_vel_w is None:
@@ -722,9 +808,12 @@ class FastTreeKinematics(nn.Module):
         R_slots = torch.cat([R_joints, self._eye3_slot.expand(B, 1, 3, 3)], dim=1)     # (B, 30, 3, 3)
         qd_slots = F.pad(qd_active, (0, 1))                                            # (B, 30), last slot = 0
 
-        # Depth 0: pelvis root, converting COM velocity (`root_lin_vel_w` in IsaacLab 2.x) to link-origin velocity
-        root_com_w = mat_vec(R_root, self.link_com_pos_b[0].unsqueeze(0))
-        v0 = root_lin_vel_w - torch.cross(w_root, root_com_w, dim=-1)
+        # Depth 0: pelvis link-origin velocity (`root_lin_vel_w` minus `w x r_com` when input is COM vel)
+        if root_vel_is_com:
+            root_com_w = mat_vec(R_root, self.link_com_pos_b[0].unsqueeze(0))
+            v0 = root_lin_vel_w - torch.cross(w_root, root_com_w, dim=-1)
+        else:
+            v0 = root_lin_vel_w
 
         pos_prev = root_pos_w.unsqueeze(1)   # (B, 1, 3)
         R_prev = R_root.unsqueeze(1)         # (B, 1, 3, 3)

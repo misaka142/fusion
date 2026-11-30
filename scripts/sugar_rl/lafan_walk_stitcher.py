@@ -739,6 +739,7 @@ def stitch_lafan_walk_to_omni_clip(
                     torch.from_numpy(full_lin_vel),
                     torch.from_numpy(full_ang_vel),
                     torch.from_numpy(full_q_vel),
+                    root_vel_is_com=False,
                 )
 
             T_pre = len(pre_pos)
@@ -1212,6 +1213,7 @@ def stitch_scurve_walk_to_omni_clip(
                         torch.from_numpy(full_lin_vel),
                         torch.from_numpy(full_ang_vel),
                         torch.from_numpy(full_q_vel),
+                        root_vel_is_com=False,
                     )
 
                 T_pre = len(pre_pos)

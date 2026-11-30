@@ -133,14 +133,31 @@ def collect_npz_files(input_dir: str) -> list[str]:
 
 def check_terminal_physics_gate(data: Any) -> tuple[bool, str]:
     """Physics-only completion gate for terminal rollout windows (`rollout_end >= max_t - 1`)."""
-    obj_q_last = np.asarray(data["obj_quat_w"][-1], dtype=np.float64)
-    obj_up_z = float(matrix_from_quat_np(obj_q_last)[2, 2])
-    if obj_up_z < 0.94:
-        return False, f"box_tilted(up_z={obj_up_z:.3f})"
+    has_anchor_goal = all(k in data for k in ("anchor_pos_w", "anchor_quat_w", "target_obj_pos_b"))
+    if has_anchor_goal:
+        anc_p_last = np.asarray(data["anchor_pos_w"][-1], dtype=np.float64)
+        anc_q_last = np.asarray(data["anchor_quat_w"][-1], dtype=np.float64)
+        goal_p_w = anc_p_last + quat_apply_np(
+            anc_q_last, np.asarray(data["target_obj_pos_b"][-1], dtype=np.float64)
+        )
+        z_max_landed = float(goal_p_w[2]) + 0.025
+    else:
+        z_max_landed = 0.195
+
+    R_obj_last = matrix_from_quat_np(np.asarray(data["obj_quat_w"][-1], dtype=np.float64))
+    if "anchor_quat_w" in data and "target_obj_quat_b" in data:
+        anc_q_last = np.asarray(data["anchor_quat_w"][-1], dtype=np.float64)
+        goal_q_w = quat_mul_np(anc_q_last, np.asarray(data["target_obj_quat_b"][-1], dtype=np.float64))
+        R_goal_last = matrix_from_quat_np(goal_q_w)
+        obj_up_align = float(np.dot(R_obj_last[:, 2], R_goal_last[:, 2]))
+    else:
+        obj_up_align = float(R_obj_last[2, 2])
+    if obj_up_align < 0.94:
+        return False, f"box_tilted(up_align={obj_up_align:.3f})"
 
     obj_z_last = float(data["obj_pos_w"][-1, 2])
-    if obj_z_last > 0.195:
-        return False, f"box_not_landed(z={obj_z_last:.3f})"
+    if obj_z_last > z_max_landed:
+        return False, f"box_not_landed(z={obj_z_last:.3f}, max={z_max_landed:.3f})"
 
     obj_v_last = float(np.linalg.norm(data["obj_lin_vel_w"][-1]))
     if obj_v_last > 0.08:
@@ -333,6 +350,9 @@ def export_union_normalizer(
             },
         )
 
+    first_arr = next(iter(combined_by_key.values()))
+    union_norm._dataset_meta = {"kind": "union", "total_frames": int(first_arr.shape[0])}
+
     out_p = Path(out_normalizer_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     with open(out_p, "wb") as f_out:
@@ -397,6 +417,7 @@ def main() -> None:
 
     all_episode_data: list[dict[str, np.ndarray]] = []
     episode_ends: list[int] = []
+    episode_motion_ids: list[int] = []
     current_end = 0
     start_padding_count = 0
     end_padding_count = 0
@@ -414,7 +435,10 @@ def main() -> None:
         if e_data is None:
             rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
             continue
+        with np.load(npz_path, allow_pickle=True) as d_meta:
+            m_id = int(d_meta["motion_id"]) if "motion_id" in d_meta else -1
         all_episode_data.append(e_data)
+        episode_motion_ids.append(m_id)
         if start_padded:
             start_padding_count += 1
         if end_padded:
@@ -459,6 +483,11 @@ def main() -> None:
     meta_group.create_dataset(
         name="episode_ends",
         data=np.array(episode_ends, dtype=np.int64),
+        overwrite=True,
+    )
+    meta_group.create_dataset(
+        name="motion_ids",
+        data=np.array(episode_motion_ids, dtype=np.int64),
         overwrite=True,
     )
 

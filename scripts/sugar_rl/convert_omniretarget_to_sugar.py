@@ -626,6 +626,7 @@ def main() -> None:
                 torch.from_numpy(rob_lin_vel),
                 torch.from_numpy(rob_ang_vel),
                 torch.from_numpy(q_vel_bfs),
+                root_vel_is_com=False,
             )
 
         b_pos = fk_res.tracked_pos_w.numpy().astype(np.float32)

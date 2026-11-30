@@ -236,6 +236,7 @@ class TrackerHistoryState:
     joint_vel_rel: Tensor     # (B, 5, 29)
     actions: Tensor           # (B, 5, 29)
     project_gravity: Tensor   # (B, 5, 3)
+    is_noisy: bool = False    # True when noise was already sampled per entry upon queue push
 
     def detach(self) -> "TrackerHistoryState":
         return TrackerHistoryState(
@@ -244,6 +245,7 @@ class TrackerHistoryState:
             joint_vel_rel=self.joint_vel_rel.detach(),
             actions=self.actions.detach(),
             project_gravity=self.project_gravity.detach(),
+            is_noisy=self.is_noisy,
         )
 
 
@@ -691,6 +693,22 @@ class SugarHOITask:
             dim=-1,
         )
 
+    @staticmethod
+    def _uniform_noise(x: Tensor, lim: float) -> Tensor:
+        return x + (torch.rand_like(x) * 2.0 - 1.0) * lim
+
+    @classmethod
+    def _corrupt_proprio(
+        cls, ang_w: Tensor, q_rel: Tensor, qd_rel: Tensor, p_grav: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Apply IsaacLab `TrackerCfg` proprioception sensor noise once upon history push."""
+        return (
+            cls._uniform_noise(ang_w, 0.20),
+            cls._uniform_noise(q_rel, 0.01),
+            cls._uniform_noise(qd_rel, 0.50),
+            cls._uniform_noise(p_grav, 0.20),
+        )
+
     def single_step_proprio(
         self,
         s_flat: Tensor,
@@ -708,7 +726,11 @@ class SugarHOITask:
         return base_ang_vel, joint_pos_rel, joint_vel_rel, last_action, proj_grav
 
     def init_tracker_history_from_states(
-        self, s_seq: Tensor, last_action_seq: Tensor, xi: Tensor | None = None
+        self,
+        s_seq: Tensor,
+        last_action_seq: Tensor,
+        xi: Tensor | None = None,
+        add_noise: bool = False,
     ) -> TrackerHistoryState:
         """Build 5-frame `TrackerHistoryState` from state history `(B, 5, 84)` and actions `(B, 5, 29)`."""
         B, L, _ = s_seq.shape
@@ -721,12 +743,15 @@ class SugarHOITask:
         ang_w, q_rel, qd_rel, act_h, p_grav = self.single_step_proprio(
             s_seq.reshape(B * L, SDIM), last_action_seq.reshape(B * L, 29), xi=xi_flat
         )
+        if add_noise:
+            ang_w, q_rel, qd_rel, p_grav = self._corrupt_proprio(ang_w, q_rel, qd_rel, p_grav)
         return TrackerHistoryState(
             base_ang_vel=ang_w.reshape(B, L, 3),
             joint_pos_rel=q_rel.reshape(B, L, 29),
             joint_vel_rel=qd_rel.reshape(B, L, 29),
             actions=act_h.reshape(B, L, 29),
             project_gravity=p_grav.reshape(B, L, 3),
+            is_noisy=bool(add_noise),
         )
 
     def advance_tracker_history(
@@ -736,17 +761,21 @@ class SugarHOITask:
         action_taken: Tensor,
         xi: Tensor | None = None,
         root_rotmat_w: Tensor | None = None,
+        add_noise: bool = False,
     ) -> TrackerHistoryState:
         """Differentiably shift 5-step history left and append new state `s_next` + `action_taken`."""
         ang_w, q_rel, qd_rel, act_t, p_grav = self.single_step_proprio(
             s_next, action_taken, xi=xi, root_rotmat_w=root_rotmat_w
         )
+        if add_noise:
+            ang_w, q_rel, qd_rel, p_grav = self._corrupt_proprio(ang_w, q_rel, qd_rel, p_grav)
         return TrackerHistoryState(
             base_ang_vel=torch.cat([hist.base_ang_vel[:, 1:], ang_w.unsqueeze(1)], dim=1),
             joint_pos_rel=torch.cat([hist.joint_pos_rel[:, 1:], q_rel.unsqueeze(1)], dim=1),
             joint_vel_rel=torch.cat([hist.joint_vel_rel[:, 1:], qd_rel.unsqueeze(1)], dim=1),
             actions=torch.cat([hist.actions[:, 1:], act_t.unsqueeze(1)], dim=1),
             project_gravity=torch.cat([hist.project_gravity[:, 1:], p_grav.unsqueeze(1)], dim=1),
+            is_noisy=bool(add_noise or hist.is_noisy),
         )
 
     def build_tracker_obs(
@@ -780,9 +809,7 @@ class SugarHOITask:
         p_grav = hist.project_gravity.reshape(B, -1)
 
         if add_noise:
-            def _u(x: Tensor, lim: float) -> Tensor:
-                return x + (torch.rand_like(x) * 2.0 - 1.0) * lim
-
+            _u = self._uniform_noise
             c_scale = self.cmd_noise_scale
             cmd = torch.cat(
                 [
@@ -793,10 +820,11 @@ class SugarHOITask:
                 ],
                 dim=-1,
             )
-            b_ang = _u(b_ang, 0.20)
-            j_pos = _u(j_pos, 0.01)
-            j_vel = _u(j_vel, 0.50)
-            p_grav = _u(p_grav, 0.20)
+            if not hist.is_noisy:
+                b_ang = _u(b_ang, 0.20)
+                j_pos = _u(j_pos, 0.01)
+                j_vel = _u(j_vel, 0.50)
+                p_grav = _u(p_grav, 0.20)
             cur_obj_pos_b = _u(cur_obj_pos_b, 0.05)
             cur_obj_ori_b = _u(cur_obj_ori_b, 0.10)
 

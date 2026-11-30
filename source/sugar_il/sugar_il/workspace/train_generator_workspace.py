@@ -115,10 +115,40 @@ class TrainGeneratorWorkspace(BaseWorkspace):
         # compute normalizer on the main process and save to disk (or reuse pre-exported union normalizer)
         normalizer_path = os.path.join(self.output_dir, 'normalizer.pkl')
         if accelerator.is_main_process:
+            rbs = getattr(dataset, 'replay_buffers', None)
+            cur_total_frames = int(sum(len(rb) for rb in rbs)) if rbs is not None else int(len(dataset))
+            has_resume_ckpt = False
+            if cfg.training.resume:
+                ep_dir = pathlib.Path(self.output_dir) / 'epoch_checkpoints'
+                has_resume_ckpt = self.get_checkpoint_path('latest').is_file() or (
+                    ep_dir.is_dir() and any(ep_dir.glob('epoch=*.ckpt'))
+                )
+
+            need_fit_normalizer = True
             if os.path.isfile(normalizer_path):
-                print(f"[Generator] Reusing pre-existing normalizer -> {normalizer_path}", flush=True)
-            else:
+                try:
+                    with open(normalizer_path, 'rb') as f_norm:
+                        existing_norm = pickle.load(f_norm)
+                    meta = getattr(existing_norm, '_dataset_meta', None)
+                    if (
+                        has_resume_ckpt
+                        or not isinstance(meta, dict)
+                        or meta.get('total_frames') in (None, cur_total_frames)
+                    ):
+                        need_fit_normalizer = False
+                        print(f"[Generator] Reusing pre-existing normalizer -> {normalizer_path}", flush=True)
+                    else:
+                        print(
+                            f"[Generator] WARNING: Existing normalizer total_frames={meta.get('total_frames')} "
+                            f"!= dataset total_frames={cur_total_frames} on fresh run; re-fitting normalizer.",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    print(f"[Generator] WARNING: Failed to inspect {normalizer_path} ({exc}); re-fitting.", flush=True)
+
+            if need_fit_normalizer:
                 normalizer = dataset.get_normalizer()
+                normalizer._dataset_meta = {"kind": "fit", "total_frames": cur_total_frames}
                 with open(normalizer_path, 'wb') as f_norm:
                     pickle.dump(normalizer, f_norm)
 
@@ -253,10 +283,20 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                         raw_loss = self.model(batch, training=True)
                         loss = raw_loss / cfg.training.gradient_accumulate_every
                         accelerator.backward(loss)
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=0.5)
 
-                        # step optimizer
-                        if self.global_step % cfg.training.gradient_accumulate_every == 0:
+                        reached_max_steps = (
+                            (cfg.training.max_train_steps is not None)
+                            and batch_idx >= (cfg.training.max_train_steps - 1)
+                        )
+                        is_last_batch = (batch_idx == (total_batches - 1)) or reached_max_steps
+
+                        # step optimizer (use `accelerator.clip_grad_norm_` so fp16 GradScaler unscales first)
+                        should_step = ((batch_idx + 1) % cfg.training.gradient_accumulate_every == 0) or is_last_batch
+                        if should_step:
+                            if hasattr(accelerator, 'clip_grad_norm_'):
+                                accelerator.clip_grad_norm_(self.model.parameters(), 0.5)
+                            else:
+                                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=0.5)
                             self.optimizer.step()
                             self.optimizer.zero_grad()
                             lr_scheduler.step()
@@ -268,12 +308,6 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                         # Accumulate on GPU to avoid per-step CUDA sync; only sync every `log_every_n_steps`
                         epoch_loss_sum = epoch_loss_sum + raw_loss.detach().float()
                         num_batches += 1
-
-                        reached_max_steps = (
-                            (cfg.training.max_train_steps is not None)
-                            and batch_idx >= (cfg.training.max_train_steps - 1)
-                        )
-                        is_last_batch = (batch_idx == (total_batches - 1)) or reached_max_steps
 
                         if (batch_idx % log_every_n_steps) == 0 and not is_last_batch:
                             raw_loss_cpu = raw_loss.item()

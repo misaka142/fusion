@@ -1098,6 +1098,7 @@ class _MuJoCoHygieneAuditor:
                 torch.from_numpy(full_lin_vel),
                 torch.from_numpy(full_ang_vel),
                 torch.from_numpy(full_q_vel),
+                root_vel_is_com=False,
             )
 
         n_ext = len(p_tail)

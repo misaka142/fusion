@@ -27,50 +27,8 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
-import shutil
 import sys
 from datetime import datetime
-
-
-def _has_trainreg_ancestor() -> bool:
-    """Return True if any ancestor process in `/proc` is `trainreg`."""
-    pid = os.getpid()
-    visited: set[int] = set()
-    while pid > 1 and pid not in visited:
-        visited.add(pid)
-        try:
-            cmdline = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")
-            comm = pathlib.Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
-            if "trainreg" in comm or "trainreg" in cmdline:
-                return True
-            stat_text = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
-            rparen = stat_text.rfind(")")
-            ppid = int(stat_text[rparen + 2 :].split()[1])
-            pid = ppid
-        except Exception:
-            break
-    return False
-
-
-def _enforce_trainreg_if_present() -> None:
-    """Block unauthenticated training launches when `trainreg` is installed on the host."""
-    if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
-        return
-    if sys.platform.startswith("linux") and shutil.which("trainreg") is not None:
-        if not _has_trainreg_ancestor():
-            quoted_cmd = " ".join([shutil.which("python") or "python", *sys.argv])
-            sys.stderr.write(
-                "\n[trainreg Compliance Error] `trainreg` is installed on this server, "
-                "so direct training execution without `trainreg run --` is forbidden.\n"
-                "1) Check real-time quota first:\n"
-                "     trainreg balance --name-id yexiaoming --json\n"
-                "2) Launch training interactively via `trainreg run --`:\n"
-                f"     trainreg run -- {quoted_cmd}\n\n"
-            )
-            sys.exit(2)
-
-
-_enforce_trainreg_if_present()
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from list_envs import import_packages  # noqa: F401

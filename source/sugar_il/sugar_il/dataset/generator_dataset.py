@@ -120,11 +120,13 @@ class GeneratorDataset(BaseLowdimDataset):
                     ])
             self.replay_buffers.append(replay_buffer)
             
-            # Create train mask
+            # Create train mask (group by parent motion_id when available to avoid sliding-window leakage)
             val_mask = get_val_mask(
                 n_episodes=replay_buffer.n_episodes,
                 val_ratio=val_ratio,
-                seed=seed)
+                seed=seed,
+                group_ids=replay_buffer.meta.get('motion_ids', None),
+            )
             train_mask = ~val_mask
             train_mask = downsample_mask(
                 mask=train_mask,

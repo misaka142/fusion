@@ -998,6 +998,7 @@ def test_10_colab_interrupt_auto_resume_and_generator_ckpt() -> None:
                     self.device = DEVICE
                     self.is_main_process = True
                     self.mixed_precision = "no"
+                    self.sync_gradients = True
 
                 def init_trackers(self, *args, **kwargs):
                     pass
@@ -1010,6 +1011,9 @@ def test_10_colab_interrupt_auto_resume_and_generator_ckpt() -> None:
 
                 def backward(self, loss):
                     loss.backward()
+
+                def clip_grad_norm_(self, parameters, max_norm):
+                    return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
 
                 def unwrap_model(self, m):
                     return m
@@ -1982,6 +1986,196 @@ def test_16_code_review_bugs_and_matrix_identities() -> None:
     print(f"[PASS] Test 16: All 4 bug fixes & 4 matrix/cache speedups verified (id1={id1_err:.2e}, id2={id2_err:.2e})")
 
 
+def test_17_audit_fixes_verification() -> None:
+    """Verify P1/P2/P3 fixes from fusion_code_audit.md."""
+    import numpy as np
+
+    if str(REPO_ROOT / "source" / "sugar_il") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "source" / "sugar_il"))
+
+    from sugar_il.common.sampler import get_val_mask
+    from scripts.sugar_rl.process_tracker_rollout import check_terminal_physics_gate
+
+    torch.manual_seed(2027)
+
+    # 1. P1-1: Sparse init_pool + count persistence on resume (and non-overwrite on finetune reset_iter=True)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        class _MockMotionCmd:
+            def __init__(self, M: int, T: int, dev: torch.device):
+                self.count = 9600
+                self.start_init_env_count = 4
+                self.init_pool = {
+                    "joint_pos": torch.zeros((M, T, 29), device=dev),
+                    "last_action": torch.zeros((M, T, 29), device=dev),
+                    "flag": torch.zeros((M, T), dtype=torch.bool, device=dev),
+                }
+                self.init_pool["flag"][:, 0] = True
+                self.init_pool["flag"][1, 12] = True
+                self.init_pool["joint_pos"][1, 12] = 0.37
+                self.init_pool["last_action"][1, 12] = -0.25
+
+        b1 = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        b1.motion_cmd = _MockMotionCmd(4, 40, DEVICE)
+        t1 = SuperMimicTrainer(b1, tmp / "p1", SuperMimicTrainCfg(enable_tensorboard=False))
+        ckpt_p = tmp / "p1" / "model_100.pt"
+        t1.save_checkpoint(ckpt_p, iteration=100)
+
+        b2 = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        b2.motion_cmd = _MockMotionCmd(4, 40, DEVICE)
+        b2.motion_cmd.count = 0
+        b2.motion_cmd.init_pool["flag"].zero_()
+        b2.motion_cmd.init_pool["flag"][:, 0] = True
+        b2.motion_cmd.init_pool["joint_pos"].zero_()
+        t2 = SuperMimicTrainer(b2, tmp / "p2", SuperMimicTrainCfg(enable_tensorboard=False))
+        t2.load_checkpoint(ckpt_p, reset_iter=False)
+        assert b2.motion_cmd.count == 9600
+        assert bool(b2.motion_cmd.init_pool["flag"][1, 12].item())
+        assert abs(float(b2.motion_cmd.init_pool["joint_pos"][1, 12, 0].item()) - 0.37) < 1e-6
+        assert abs(float(b2.motion_cmd.init_pool["last_action"][1, 12, 0].item()) + 0.25) < 1e-6
+
+        # Reset-iter fine-tune must NOT overwrite the new pool
+        b3 = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        b3.motion_cmd = _MockMotionCmd(4, 40, DEVICE)
+        b3.motion_cmd.count = 42
+        b3.motion_cmd.init_pool["flag"].zero_()
+        b3.motion_cmd.init_pool["flag"][:, 0] = True
+        t3 = SuperMimicTrainer(b3, tmp / "p3", SuperMimicTrainCfg(enable_tensorboard=False))
+        t3.load_checkpoint(ckpt_p, reset_iter=True, load_optimizers=False)
+        assert b3.motion_cmd.count == 42 and not bool(b3.motion_cmd.init_pool["flag"][1, 12].item())
+
+    # 2. P1-2: URDF COM auto-loading & `root_vel_is_com=False` rigid-body lever arm
+    urdf_path = REPO_ROOT / "descriptions" / "robots" / "g1" / "g1_29dof_rev_1_0_with_rubber_hand.urdf"
+    fk_urdf = FastTreeKinematics(urdf_or_xml_path=urdf_path if urdf_path.is_file() else None, device=DEVICE)
+    torso_lk_idx = fk_urdf.link_to_idx["torso_link"]
+    assert float(fk_urdf.link_com_pos_b[torso_lk_idx, 2].item()) > 0.14
+    rp = torch.zeros(4, 3, device=DEVICE)
+    rq = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=DEVICE).expand(4, 4)
+    q_z = torch.zeros(4, 29, device=DEVICE)
+    qd_z = torch.zeros(4, 29, device=DEVICE)
+    w_spin = torch.tensor([[0.0, 2.0, 0.0]], device=DEVICE).expand(4, 3)
+    v_origin = torch.tensor([[0.5, 0.0, 0.0]], device=DEVICE).expand(4, 3)
+    res_orig = fk_urdf(rp, rq, q_z, v_origin, w_spin, qd_z, root_vel_is_com=False)
+    for k, lk_idx in enumerate(fk_urdf.tracked_link_indices.tolist()):
+        com_w = torch.einsum("bij,bj->bi", res_orig.tracked_rotmat_w[:, k], fk_urdf.link_com_pos_b[lk_idx].unsqueeze(0))
+        v_expected = v_origin + torch.cross(w_spin, res_orig.tracked_pos_w[:, k] + com_w, dim=-1)
+        assert (res_orig.tracked_lin_vel_w[:, k] - v_expected).abs().max().item() < 1e-5
+
+    # 3. P2-4: Per-entry noise invariance in TrackerHistoryState & 0 Dynamo breaks in Tracker `_img_step_core`
+    task = SugarHOITask(fk_urdf, "CarryBox")
+    mock_m = _MockMotionData(fk_urdf, device=DEVICE)
+    ref0 = MotionReferenceAdapter(mock_m).get_frame(
+        torch.zeros(4, dtype=torch.long, device=DEVICE),
+        torch.zeros(4, dtype=torch.long, device=DEVICE),
+    )
+    s0 = SugarHOITask.pack_state(
+        ref0.body_pos_w[:, 0], ref0.body_quat_w[:, 0], ref0.joint_pos,
+        ref0.body_lin_vel_w[:, 0], ref0.body_ang_vel_w[:, 0], ref0.joint_vel,
+        ref0.obj_pos_w, ref0.obj_quat_w, ref0.obj_lin_vel_w, ref0.obj_ang_vel_w,
+    )
+    act0 = torch.zeros(4, 29, device=DEVICE)
+    hist_a = task.init_tracker_history_from_states(
+        s0.unsqueeze(1).expand(4, 5, SDIM), act0.unsqueeze(1).expand(4, 5, 29), add_noise=True
+    )
+    assert hist_a.is_noisy
+    hist_b = task.advance_tracker_history(hist_a, s0, act0, add_noise=True)
+    assert (hist_b.base_ang_vel[:, :4] - hist_a.base_ang_vel[:, 1:]).abs().max().item() == 0.0
+    assert (hist_b.joint_pos_rel[:, :4] - hist_a.joint_pos_rel[:, 1:]).abs().max().item() == 0.0
+    assert (hist_b.joint_vel_rel[:, :4] - hist_a.joint_vel_rel[:, 1:]).abs().max().item() == 0.0
+    assert (hist_b.project_gravity[:, :4] - hist_a.project_gravity[:, 1:]).abs().max().item() == 0.0
+
+    # `build_tracker_obs(..., add_noise=True)` must not re-corrupt already-noisy history entries
+    cmd_zero = torch.zeros(4, 36, device=DEVICE)
+    torch.manual_seed(77)
+    obs_1 = task.build_tracker_obs(s0, cmd_zero, hist_b, add_noise=True)
+    torch.manual_seed(99)
+    obs_2 = task.build_tracker_obs(s0, cmd_zero, hist_b, add_noise=True)
+    # Slices [36:492] = base_ang_vel(15) + jpos(145) + jvel(145) + acts(145) + pgrav(15) = 465 dims -> [36:501]
+    # Wait: cmd is [0:36], history is [36:501] (465 dims), obj is [501:510]
+    assert (obs_1[:, 36:501] - obs_2[:, 36:501]).abs().max().item() == 0.0
+
+    # Verify Tracker `_img_step_core` still compiles with 0 Dynamo graph breaks
+    with tempfile.TemporaryDirectory() as tmp_trk:
+        b_trk = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
+        cfg_trk = SuperMimicTrainCfg(
+            steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=4,
+            policy_updates_per_iter=1, policy_batch_size=8, frontier_sample_frac=0.0,
+            enable_tensorboard=False, compile_models=False,
+        )
+        t_trk = SuperMimicTrainer(b_trk, pathlib.Path(tmp_trk) / "trk", cfg_trk)
+        t_trk.collect_rollout()
+        st = t_trk.replay.sample_imagination_starts(8, need_history=True)
+        sl = b_trk.motion_ref.get_imagination_slice(st.motion_ids, st.time_steps, 4, need_ref_cur=True)
+        fk0 = t_trk.task.run_fk(st.states, with_quat=False, with_anchor_quat=False)
+        h0 = t_trk.task.init_tracker_history_from_states(st.hist_states, st.hist_last_actions, st.xi, add_noise=True)
+        exp_trk = torch._dynamo.explain(t_trk._img_step_core)(
+            st.states, st.prev_actions,
+            fk0.tracked_pos_w, fk0.tracked_rotmat_w, fk0.tracked_lin_vel_w, fk0.tracked_ang_vel_w,
+            fk0.contact_pos_w, fk0.contact_lin_vel_w, fk0.root_rotmat_w,
+            torch.zeros_like(st.prev_actions), torch.zeros_like(st.prev_actions),
+            t_trk._one_scalar, t_trk._zero_scalar, st.feet_air_time,
+            torch.zeros_like(st.feet_air_time), st.time_steps, st.xi,
+            sl.fut_joint_pos[:, 0], sl.fut_joint_vel[:, 0], sl.body_pos_w[:, 0], sl.body_quat_w[:, 0],
+            sl.body_rotmat_w[:, 0], sl.body_lin_vel_w[:, 0], sl.body_ang_vel_w[:, 0],
+            sl.fut_obj_pos_w[:, 0], sl.fut_obj_quat_w[:, 0], sl.fut_obj_lin_vel_w[:, 0], sl.fut_obj_ang_vel_w[:, 0],
+            sl.contact_label[:, 0], sl.o2b_pos_ref[:, 0], sl.o2b_rotmat_ref[:, 0], sl.anc_pg_z_ref[:, 0],
+            sl.fut_joint_pos[:, :8], sl.fut_joint_vel[:, :8], sl.fut_anchor_pos_w[:, :8], sl.fut_anchor_quat_w[:, :8],
+            sl.fut_obj_pos_w[:, :8], sl.fut_obj_quat_w[:, :8], sl.fut_obj_lin_vel_w[:, :8], sl.fut_obj_ang_vel_w[:, :8],
+            h0.base_ang_vel, h0.joint_pos_rel, h0.joint_vel_rel, h0.actions, h0.project_gravity,
+            None, None, None, None, None, None, None, None,
+            sl.fut_obj_rotmat_w[:, 0], sl.fut_anchor_rotmat_w[:, :8], sl.fut_obj_rotmat_w[:, :8], None, None,
+        )
+        assert exp_trk.graph_break_count == 0, f"Tracker img_step Dynamo breaks: {exp_trk.break_reasons}"
+
+    # 4. P3-4, P3-5, P3-6: trainreg removal, goal-adaptive physics gate, and grouped train/val split
+    for train_p in (
+        REPO_ROOT / "scripts" / "supermimic" / "train.py",
+        REPO_ROOT / "scripts" / "sugar_il" / "train.py",
+    ):
+        txt = train_p.read_text(encoding="utf-8")
+        assert "trainreg" not in txt and "yexiaoming" not in txt, f"Found stale server hook in {train_p}"
+
+    # Group split prevents sliding windows of the same motion_id leaking between train and val
+    g_ids = np.repeat(np.arange(20), 4)  # 80 episodes across 20 parent motions
+    v_mask = get_val_mask(len(g_ids), val_ratio=0.1, seed=42, group_ids=g_ids)
+    assert np.intersect1d(g_ids[v_mask], g_ids[~v_mask]).size == 0
+
+    # Physics gate must catch mid-air unlanded box even when sliding window starts mid-air (0.85m),
+    # while accepting a bottle placed onto a 0.78m table target
+    q_id = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32).repeat(2, axis=0)
+    midair_carry_fail = {
+        "anchor_pos_w": np.array([[0.0, 0.0, 0.85], [0.5, 0.0, 0.75]], dtype=np.float32),
+        "anchor_quat_w": q_id,
+        "target_obj_pos_b": np.array([[0.4, 0.0, -0.58], [0.4, 0.0, -0.58]], dtype=np.float32),  # goal_z = 0.17m
+        "target_obj_quat_b": q_id,
+        "obj_pos_w": np.array([[0.3, 0.0, 0.85], [0.8, 0.0, 0.40]], dtype=np.float32),  # ended at 0.40m!
+        "obj_quat_w": q_id,
+        "obj_lin_vel_w": np.zeros((2, 3), dtype=np.float32),
+        "hands_contact_label": np.array([True, False]),
+        "project_gravity": np.array([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], dtype=np.float32),
+    }
+    ok_fail, _ = check_terminal_physics_gate(midair_carry_fail)
+    assert not ok_fail, "Failed to reject unlanded 0.40m box on mid-air sliding window!"
+
+    table_place_pass = {
+        "anchor_pos_w": np.array([[0.0, 0.0, 0.90], [0.5, 0.0, 0.90]], dtype=np.float32),
+        "anchor_quat_w": q_id,
+        "target_obj_pos_b": np.array([[0.4, 0.0, -0.12], [0.4, 0.0, -0.12]], dtype=np.float32),  # goal_z = 0.78m
+        "target_obj_quat_b": q_id,
+        "obj_pos_w": np.array([[0.3, 0.0, 0.78], [0.9, 0.0, 0.785]], dtype=np.float32),
+        "obj_quat_w": q_id,
+        "obj_lin_vel_w": np.zeros((2, 3), dtype=np.float32),
+        "hands_contact_label": np.array([True, False]),
+        "project_gravity": np.array([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], dtype=np.float32),
+    }
+    ok_table, reason_t = check_terminal_physics_gate(table_place_pass)
+    assert ok_table, f"Table goal placement unexpectedly rejected: {reason_t}"
+
+    print("[PASS] Test 17: P1/P2/P3 audit fixes (sparse init_pool, URDF COM, per-entry history noise, group split, physics gate) verified")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -2000,4 +2194,5 @@ if __name__ == "__main__":
     test_14_v2_antichatter_delta_rms_leg_mask_and_smooth_lift()
     test_15_v2_speed_opt_parity_and_graph_break_free()
     test_16_code_review_bugs_and_matrix_identities()
-    print("\nALL 16 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_17_audit_fixes_verification()
+    print("\nALL 17 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

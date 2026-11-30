@@ -1,7 +1,8 @@
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 import numpy as np
 import numba
-from sugar_il.common.replay_buffer import ReplayBuffer
+if TYPE_CHECKING:
+    from sugar_il.common.replay_buffer import ReplayBuffer
 
 
 @numba.jit(nopython=True)
@@ -47,10 +48,20 @@ def create_indices(
     return indices
 
 
-def get_val_mask(n_episodes, val_ratio, seed=0):
+def get_val_mask(n_episodes, val_ratio, seed=0, group_ids=None):
     val_mask = np.zeros(n_episodes, dtype=bool)
     if val_ratio <= 0:
         return val_mask
+
+    if group_ids is not None:
+        g_arr = np.asarray(group_ids)
+        if len(g_arr) == n_episodes and np.all(g_arr >= 0):
+            unique_groups = np.unique(g_arr)
+            if len(unique_groups) >= 2:
+                n_val_groups = min(max(1, round(len(unique_groups) * val_ratio)), len(unique_groups) - 1)
+                rng = np.random.default_rng(seed=seed)
+                val_groups = rng.choice(unique_groups, size=n_val_groups, replace=False)
+                return np.isin(g_arr, val_groups)
 
     # have at least 1 episode for validation, and at least 1 episode for train
     n_val = min(max(1, round(n_episodes * val_ratio)), n_episodes-1)
@@ -76,7 +87,7 @@ def downsample_mask(mask, max_n, seed=0):
 
 class SequenceSampler:
     def __init__(self, 
-        replay_buffer: ReplayBuffer, 
+        replay_buffer: "ReplayBuffer", 
         sequence_length:int,
         pad_before:int=0,
         pad_after:int=0,
