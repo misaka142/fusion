@@ -875,12 +875,15 @@ def test_9_timeout_bootstrap_resume_and_compile() -> None:
 class _SyntheticGeneratorDataset(torch.utils.data.Dataset):
     """In-memory low-dim dataset matching `GeneratorDataset` schema without requiring `zarr`."""
 
-    def __init__(self, length: int = 12, horizon: int = 8, n_obs_steps: int = 1, use_target: bool = True) -> None:
+    def __init__(
+        self, length: int = 12, horizon: int = 8, n_obs_steps: int = 1, use_target: bool = True, use_proprio: bool = False
+    ) -> None:
         super().__init__()
         self.length = length
         self.horizon = horizon
         self.n_obs_steps = n_obs_steps
         self.use_target = use_target
+        self.use_proprio = bool(use_proprio)
         rng = torch.Generator().manual_seed(123)
         self._raw = {
             "action": torch.randn(length * horizon, 36, generator=rng).numpy(),
@@ -908,10 +911,15 @@ class _SyntheticGeneratorDataset(torch.utils.data.Dataset):
         if self.use_target:
             obs["target_obj_pos_b"] = torch.from_numpy(self._raw["target_obj_pos_b"][s:t_obs])
             obs["target_obj_ori_b"] = torch.from_numpy(self._raw["target_obj_ori_b"][s:t_obs])
+        if self.use_proprio:
+            obs["joint_pos"] = torch.from_numpy(self._raw["joint_pos"][s:t_obs])
+            obs["project_gravity"] = torch.from_numpy(self._raw["project_gravity"][s:t_obs])
         return {"obs": obs, "action": torch.from_numpy(self._raw["action"][s:e])}
 
     def get_validation_dataset(self) -> "_SyntheticGeneratorDataset":
-        return _SyntheticGeneratorDataset(length=4, horizon=self.horizon, n_obs_steps=self.n_obs_steps, use_target=self.use_target)
+        return _SyntheticGeneratorDataset(
+            length=4, horizon=self.horizon, n_obs_steps=self.n_obs_steps, use_target=self.use_target, use_proprio=self.use_proprio
+        )
 
     def get_normalizer(self, mode: str = "limits", **kwargs):
         from sugar_il.model.common.normalizer import LinearNormalizer
@@ -2176,6 +2184,295 @@ def test_17_audit_fixes_verification() -> None:
     print("[PASS] Test 17: P1/P2/P3 audit fixes (sparse init_pool, URDF COM, per-entry history noise, group split, physics gate) verified")
 
 
+def test_18_step4_proprio_generator_and_full_audit_fixes() -> None:
+    """Verify Step 4 86D proprio-aware Generator (54D->86D surgical warm-start + EMA) & Sim2Sim/Data audit fixes."""
+    import importlib.machinery
+    import types
+    import numpy as np
+    from omegaconf import OmegaConf
+
+    sugar_il_src = str(REPO_ROOT / "source" / "sugar_il")
+    if sugar_il_src not in sys.path:
+        sys.path.insert(0, sugar_il_src)
+
+    injected_acc = False
+    try:
+        import accelerate  # noqa: F401
+    except ImportError:
+        import diffusers  # noqa: F401
+
+        injected_acc = True
+        acc_mod = types.ModuleType("accelerate")
+        acc_mod.__spec__ = importlib.machinery.ModuleSpec("accelerate", loader=None)
+        acc_utils = types.ModuleType("accelerate.utils")
+        acc_utils.__spec__ = importlib.machinery.ModuleSpec("accelerate.utils", loader=None)
+
+        class _ProjectCfg:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class _MiniAcc:
+            def __init__(self, **kwargs):
+                self.device = DEVICE
+                self.is_main_process = True
+                self.mixed_precision = "no"
+                self.sync_gradients = True
+
+            def init_trackers(self, *args, **kwargs):
+                pass
+
+            def wait_for_everyone(self):
+                pass
+
+            def prepare(self, *objs):
+                return tuple(o.to(self.device) if isinstance(o, nn.Module) else o for o in objs)
+
+            def backward(self, loss):
+                loss.backward()
+
+            def clip_grad_norm_(self, parameters, max_norm):
+                return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
+
+            def unwrap_model(self, m):
+                return m
+
+            def gather(self, x):
+                return x
+
+            def log(self, *args, **kwargs):
+                pass
+
+            def end_training(self):
+                pass
+
+        acc_mod.Accelerator = _MiniAcc
+        acc_utils.ProjectConfiguration = _ProjectCfg
+        acc_mod.utils = acc_utils
+        sys.modules["accelerate"] = acc_mod
+        sys.modules["accelerate.utils"] = acc_utils
+
+    try:
+        from sugar_il.workspace.train_generator_workspace import TrainGeneratorWorkspace
+        from sugar_il.wrapper.sugar_il_wrapper import GeneratorObs, GeneratorWrapper
+        from scripts.sugar_rl.process_tracker_rollout import process_data_to_dict
+        from scripts.sim2sim.scene_builder import _G1_CAD_INERTIALS, build_mujoco_scene_xml
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            dir_54 = tmp / "gen_54d"
+            dir_86 = tmp / "gen_86d_ema"
+            dir_54.mkdir(parents=True, exist_ok=True)
+            dir_86.mkdir(parents=True, exist_ok=True)
+
+            def _cfg_gen(use_proprio: bool, use_ema: bool, start_ckpt=None, num_epochs: int = 2) -> OmegaConf:
+                return OmegaConf.create(
+                    {
+                        "name": "train_generator",
+                        "task_name": "CarryBox",
+                        "n_action_steps": 8,
+                        "n_obs_steps": 1,
+                        "use_last_action": True,
+                        "use_proprio": use_proprio,
+                        "use_target": True,
+                        "supports_stand_start": True,
+                        "num_epochs": num_epochs,
+                        "shape_meta": {"obs": {"n_obs_steps": 1}, "action": {"shape": [36], "horizon": 8}},
+                        "policy": {
+                            "_target_": "sugar_il.policy.generator.Generator",
+                            "shape_meta": {"obs": {"n_obs_steps": 1}, "action": {"shape": [36], "horizon": 8}},
+                            "noise_scheduler": {
+                                "_target_": "diffusers.DDIMScheduler",
+                                "num_train_timesteps": 10,
+                                "beta_start": 0.0001,
+                                "beta_end": 0.02,
+                                "beta_schedule": "squaredcos_cap_v2",
+                                "clip_sample": True,
+                                "set_alpha_to_one": True,
+                                "steps_offset": 0,
+                                "prediction_type": "epsilon",
+                            },
+                            "obs_encoder": {
+                                "_target_": "sugar_il.model.encoder.generator_state_encoder.GeneratorStateObsEncoder",
+                                "shape_meta": {"obs": {"n_obs_steps": 1}, "action": {"shape": [36], "horizon": 8}},
+                                "feature_dim": 64,
+                                "use_last_action": True,
+                                "use_target": True,
+                                "use_proprio": use_proprio,
+                            },
+                            "num_inference_steps": 4,
+                            "n_layer": 2,
+                            "n_head": 4,
+                            "p_drop_attn": 0.0,
+                            "use_attn_mask": True,
+                            "use_proprio": use_proprio,
+                            "last_action_drop_prob": None,
+                            "start_ckpt_path": str(start_ckpt) if start_ckpt is not None else None,
+                        },
+                        "ema": {
+                            "_target_": "sugar_il.model.diffusion.ema_model.EMAModel",
+                            "update_after_step": 0,
+                            "inv_gamma": 1.0,
+                            "power": 0.75,
+                            "min_value": 0.0,
+                            "max_value": 0.9999,
+                        },
+                        "task": {
+                            "name": "CarryBox",
+                            "dataset": {
+                                "_target_": f"{__name__}._SyntheticGeneratorDataset",
+                                "length": 8,
+                                "horizon": 8,
+                                "n_obs_steps": 1,
+                                "use_target": True,
+                                "use_proprio": use_proprio,
+                            },
+                            "env_runner": {"_target_": "sugar_il.env_runner.generator_runner.GeneratorRunner"},
+                        },
+                        "dataloader": {"batch_size": 4, "num_workers": 0, "shuffle": False},
+                        "val_dataloader": {"batch_size": 4, "num_workers": 0, "shuffle": False},
+                        "optimizer": {"lr": 1e-3, "weight_decay": 1e-4, "betas": [0.95, 0.999]},
+                        "training": {
+                            "device": str(DEVICE),
+                            "seed": 42,
+                            "debug": False,
+                            "resume": False,
+                            "lr_scheduler": "cosine",
+                            "lr_warmup_steps": 1,
+                            "num_epochs": num_epochs,
+                            "gradient_accumulate_every": 1,
+                            "use_ema": use_ema,
+                            "rollout_every": 100,
+                            "checkpoint_every": 1,
+                            "val_every": 1,
+                            "sample_every": 100,
+                            "gen_attn_map": False,
+                            "log_every_n_steps": 10,
+                            "max_train_steps": None,
+                            "max_val_steps": None,
+                            "tqdm_interval_sec": 10.0,
+                        },
+                        "logging": {"project": "test_gen_86d", "name": "unit_test"},
+                        "checkpoint": {
+                            "topk": {"monitor_key": "val_loss", "mode": "min", "k": 1, "format_str": "epoch={epoch:04d}.ckpt"},
+                            "save_last_ckpt": True,
+                            "save_last_snapshot": False,
+                        },
+                    }
+                )
+
+            setattr(sys.modules[__name__], "_SyntheticGeneratorDataset", _SyntheticGeneratorDataset)
+            # 1) Train 1-epoch 54D baseline checkpoint (`use_proprio=False`)
+            ws54 = TrainGeneratorWorkspace(_cfg_gen(use_proprio=False, use_ema=False, num_epochs=1), output_dir=str(dir_54))
+            ws54.run()
+            ckpt_54 = dir_54 / "checkpoints" / "latest.ckpt"
+            assert ckpt_54.is_file()
+
+            # 2) Surgically warm-start 86D (`use_proprio=True, use_ema=True`) from `ckpt_54`!
+            ws86 = TrainGeneratorWorkspace(
+                _cfg_gen(use_proprio=True, use_ema=True, start_ckpt=ckpt_54, num_epochs=2), output_dir=str(dir_86)
+            )
+            assert ws86.model.obs_encoder.output_shape() == ((1, 4, 64), [1, 1, 1, 1])
+            assert tuple(ws86.model.model.cond_pos_emb.shape) == (1, 5, 64)
+            assert abs(ws86.model.model.last_action_drop_prob - 0.25) < 1e-6
+            # Mask 0 must mask ONLY `last_action` (idx 1) while keeping `obj` (0), `target` (2), `proprio` (3), `time` (4) True!
+            m0 = ws86.model.model.blocks[0].cross_attn.masks[0, 0]
+            assert m0.tolist() == [True, False, True, True, True]
+            ws86.run()
+            ckpt_86 = dir_86 / "checkpoints" / "latest.ckpt"
+            assert ckpt_86.is_file()
+
+            # 3) Verify `GeneratorWrapper.load` seamlessly loads both legacy 54D and upgraded 86D+EMA checkpoints
+            gw54 = GeneratorWrapper.load(str(ckpt_54), device=str(DEVICE))
+            gw86 = GeneratorWrapper.load(str(ckpt_86), device=str(DEVICE))
+            assert not gw54.use_proprio and gw86.use_proprio
+
+            q_id = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]], device=DEVICE)
+            obs_a = GeneratorObs(
+                obj_pos_b=torch.zeros(1, 1, 3, device=DEVICE),
+                obj_ori_b=q_id,
+                joint_pos=torch.zeros(1, 1, 29, device=DEVICE),
+                project_gravity=torch.tensor([[[0.0, 0.0, -1.0]]], device=DEVICE),
+                target_obj_pos_b=torch.ones(1, 1, 3, device=DEVICE) * 0.5,
+                target_obj_ori_b=q_id,
+                last_command=torch.zeros(1, 1, 36, device=DEVICE),
+            )
+            obs_b = GeneratorObs(
+                obj_pos_b=obs_a.obj_pos_b,
+                obj_ori_b=obs_a.obj_ori_b,
+                joint_pos=torch.ones(1, 1, 29, device=DEVICE) * 0.8,
+                project_gravity=torch.tensor([[[0.3, 0.0, -0.9539]]], device=DEVICE),
+                target_obj_pos_b=obs_a.target_obj_pos_b,
+                target_obj_ori_b=obs_a.target_obj_ori_b,
+                last_command=obs_a.last_command,
+            )
+            torch.manual_seed(1234)
+            out_a = gw86.predict(obs_a)
+            torch.manual_seed(1234)
+            out_b = gw86.predict(obs_b)
+            assert out_a.shape == (1, 36, 36)
+            assert float((out_a - out_b).abs().max().item()) > 1e-5, "86D proprio token had zero effect on Generator output!"
+
+            # 4) Verify `process_tracker_rollout` causal `joint_pos[0] == q_stand`, terminal `T-1` preservation & 10-frame `end_padding`
+            T_odd = 23  # (23 - 1) = 22, 22 % 5 == 2 != 0
+            q_id_np = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (T_odd, 1))
+            rp_np = np.linspace([0.0, 0.0, 0.76], [0.8, 0.0, 0.76], T_odd).astype(np.float32)
+            anc_np = rp_np + np.array([[0.0, 0.0, 0.14]], dtype=np.float32)
+            obj_w_np = np.linspace([0.9, 0.0, 0.17], [1.4, 0.15, 0.17], T_odd).astype(np.float32)
+            act_ref_j = np.ones((T_odd, 29), dtype=np.float32) * 0.2
+            act_ref_j[-1] = -0.33  # Distinct final frame 22 to verify T-1 preservation!
+            npz_t = tmp / "motion_0_env_0_t0-22_idx_0.npz"
+            np.savez(
+                npz_t,
+                ref_joint_pos=act_ref_j,
+                ref_root_lin_vel_b=np.tile(np.array([[0.4, 0.0, 0.0]], dtype=np.float32), (T_odd, 1)),
+                ref_root_ang_vel_b=np.zeros((T_odd, 3), dtype=np.float32),
+                ref_contact_label=np.zeros((T_odd,), dtype=np.float32),
+                joint_pos=np.ones((T_odd, 29), dtype=np.float32) * 0.15,
+                project_gravity=np.tile(np.array([[0.08, 0.0, -0.9968]], dtype=np.float32), (T_odd, 1)),
+                root_pos_w=rp_np,
+                root_quat_w=q_id_np,
+                anchor_pos_w=anc_np,
+                anchor_quat_w=q_id_np,
+                obj_pos_w=obj_w_np,
+                obj_quat_w=q_id_np,
+                obj_lin_vel_w=np.zeros((T_odd, 3), dtype=np.float32),
+                obj_pos_b=obj_w_np - anc_np,
+                obj_quat_b=q_id_np,
+                target_obj_pos_b=np.tile(np.array([[1.5, 0.0, -0.73]], dtype=np.float32), (T_odd, 1)),
+                target_obj_quat_b=q_id_np,
+                hands_contact_label=np.zeros((T_odd,), dtype=bool),
+                rollout_start=0,
+                rollout_end=T_odd - 1,
+                original_max_timestep=T_odd,
+            )
+            q_stand = np.linspace(-0.2, 0.2, 29, dtype=np.float32)
+            ep_d, sp_f, ep_f, _ = process_data_to_dict(
+                str(npz_t), hindsight_relabel=True, zero_pad_vel=True, prepend_stand_start=True, q_stand_bfs=q_stand
+            )
+            assert ep_d is not None and sp_f and ep_f
+            # Causal stand start: frame 0 `joint_pos` == `q_stand` and `project_gravity` == `[0, 0, -1]`
+            assert np.allclose(ep_d["joint_pos"][0], q_stand, atol=1e-6)
+            assert np.allclose(ep_d["project_gravity"][0], np.array([0.0, 0.0, -1.0]), atol=1e-6)
+            # Terminal T-1 preservation (`-0.33`) & 10-frame end_padding so `max_start = L - 8` reaches zero-vel `last_action`!
+            assert np.allclose(ep_d["action"][-1, :29], -0.33, atol=1e-6)
+            L_ep = ep_d["action"].shape[0]
+            max_obs_idx = L_ep - 8  # SequenceSampler with horizon=8, pad_after=0
+            assert np.allclose(ep_d["last_action"][max_obs_idx, 29:36], 0.0, atol=1e-6)
+
+            # 5) Verify Sim2Sim URDF mass alignment (33.339 kg, no +1.386 kg double-counted head/hands) & floor friction `<pair>`
+            total_cad_mass = sum(v[0] for v in _G1_CAD_INERTIALS.values())
+            assert abs(total_cad_mass - 33.339142) < 0.01, f"Unexpected G1 mass: {total_cad_mass}"
+            xml_push, _, _ = build_mujoco_scene_xml("PushBox", output_xml_path=tmp / "push_test.xml")
+            xml_txt = xml_push.read_text(encoding="utf-8")
+            assert '<pair geom1="floor" geom2="obj_col_' in xml_txt and 'friction="0.55 0.55' in xml_txt
+    finally:
+        if injected_acc:
+            sys.modules.pop("accelerate", None)
+            sys.modules.pop("accelerate.utils", None)
+
+    print("[PASS] Test 18: Step 4 86D proprio Generator (54D->86D surgical warm-start + EMA) & Sim2Sim/Data audit fixes verified")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -2195,4 +2492,5 @@ if __name__ == "__main__":
     test_15_v2_speed_opt_parity_and_graph_break_free()
     test_16_code_review_bugs_and_matrix_identities()
     test_17_audit_fixes_verification()
-    print("\nALL 17 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_18_step4_proprio_generator_and_full_audit_fixes()
+    print("\nALL 18 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

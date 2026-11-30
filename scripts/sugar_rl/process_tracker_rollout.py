@@ -39,7 +39,7 @@ for _p in (_FUSION_ROOT, _SUGAR_RL_SRC, _SUGAR_IL_SRC):
         sys.path.insert(0, str(_p))
 
 from scripts.sim2sim.scene_builder import G1_ISAACLAB_BFS_JOINT_NAMES  # noqa: E402
-from sugar_rl.supermimic.urdf_kinematics import build_g1_actuator_params  # noqa: E402
+from sugar_rl.supermimic.urdf_kinematics import FastTreeKinematics, build_g1_actuator_params  # noqa: E402
 
 
 def matrix_from_quat_np(quaternions: np.ndarray) -> np.ndarray:
@@ -180,6 +180,7 @@ def process_data_to_dict(
     zero_pad_vel: bool = False,
     prepend_stand_start: bool = False,
     q_stand_bfs: np.ndarray | None = None,
+    fk_stand: FastTreeKinematics | None = None,
 ) -> tuple[dict[str, np.ndarray] | None, bool, bool, str]:
     """Convert one 50 Hz rollout `.npz` to 10 Hz `sugar_il` episode dict."""
     with np.load(npz_path, allow_pickle=True) as data:
@@ -205,27 +206,44 @@ def process_data_to_dict(
             axis=-1,
         ).astype(np.float32)
 
-        action_10 = action_full[::stride]
+        t_total = int(action_full.shape[0])
+        idx_10 = np.arange(0, t_total, stride, dtype=np.int64)
+        if is_terminal and len(idx_10) > 0 and idx_10[-1] != (t_total - 1):
+            if (t_total - 1) - int(idx_10[-1]) >= 3:
+                idx_10 = np.append(idx_10, t_total - 1)
+            else:
+                idx_10[-1] = t_total - 1
+
+        action_10 = action_full[idx_10]
         last_action_10 = np.concatenate([action_10[0:1], action_10[:-1]], axis=0)
 
-        target_pos_b = data["target_obj_pos_b"][::stride].astype(np.float32)
-        target_ori_b = matrix_from_quat_np(data["target_obj_quat_b"])[::stride, :, :2].reshape(-1, 6).astype(np.float32)
+        target_pos_b = data["target_obj_pos_b"][idx_10].astype(np.float32)
+        target_ori_b = matrix_from_quat_np(data["target_obj_quat_b"])[idx_10, :, :2].reshape(-1, 6).astype(np.float32)
 
+        goal_p_w_single: np.ndarray | None = None
+        goal_q_w_single: np.ndarray | None = None
         # M2.1 HER: Strictly terminal windows only, recomputed in anchor frame using final settled box pose
         if hindsight_relabel and is_terminal:
-            anchor_p = data["anchor_pos_w"][::stride].astype(np.float64)
-            anchor_q = data["anchor_quat_w"][::stride].astype(np.float64)
-            goal_p_w = np.broadcast_to(data["obj_pos_w"][-1:].astype(np.float64), anchor_p.shape)
-            goal_q_w = np.broadcast_to(data["obj_quat_w"][-1:].astype(np.float64), anchor_q.shape)
+            anchor_p = data["anchor_pos_w"][idx_10].astype(np.float64)
+            anchor_q = data["anchor_quat_w"][idx_10].astype(np.float64)
+            goal_p_w_single = data["obj_pos_w"][-1:].astype(np.float64)
+            goal_q_w_single = data["obj_quat_w"][-1:].astype(np.float64)
+            goal_p_w = np.broadcast_to(goal_p_w_single, anchor_p.shape)
+            goal_q_w = np.broadcast_to(goal_q_w_single, anchor_q.shape)
             her_pos_b, her_quat_b = subtract_frame_transforms_np(anchor_p, anchor_q, goal_p_w, goal_q_w)
             target_pos_b = her_pos_b.astype(np.float32)
             target_ori_b = matrix_from_quat_np(her_quat_b)[:, :, :2].reshape(-1, 6).astype(np.float32)
+        elif "anchor_pos_w" in data and "anchor_quat_w" in data and "target_obj_quat_b" in data:
+            anc_p0 = np.asarray(data["anchor_pos_w"][0:1], dtype=np.float64)
+            anc_q0 = np.asarray(data["anchor_quat_w"][0:1], dtype=np.float64)
+            goal_p_w_single = anc_p0 + quat_apply_np(anc_q0, np.asarray(data["target_obj_pos_b"][0:1], dtype=np.float64))
+            goal_q_w_single = quat_mul_np(anc_q0, np.asarray(data["target_obj_quat_b"][0:1], dtype=np.float64))
 
         episode_data: dict[str, np.ndarray] = {
-            "obj_pos_b": data["obj_pos_b"][::stride].astype(np.float32),
-            "obj_ori_b": matrix_from_quat_np(data["obj_quat_b"])[::stride, :, :2].reshape(-1, 6).astype(np.float32),
-            "joint_pos": data["joint_pos"][::stride].astype(np.float32),
-            "project_gravity": data["project_gravity"][::stride].astype(np.float32),
+            "obj_pos_b": data["obj_pos_b"][idx_10].astype(np.float32),
+            "obj_ori_b": matrix_from_quat_np(data["obj_quat_b"])[idx_10, :, :2].reshape(-1, 6).astype(np.float32),
+            "joint_pos": data["joint_pos"][idx_10].astype(np.float32),
+            "project_gravity": data["project_gravity"][idx_10].astype(np.float32),
             "target_obj_pos_b": target_pos_b,
             "target_obj_ori_b": target_ori_b,
             "action": action_10,
@@ -239,12 +257,69 @@ def process_data_to_dict(
             if prepend_stand_start:
                 if q_stand_bfs is None:
                     q_stand_bfs = build_g1_actuator_params(G1_ISAACLAB_BFS_JOINT_NAMES, device="cpu").default_joint_pos.numpy()
+                q_stand_row = q_stand_bfs.astype(np.float32).reshape(1, 29)
                 a_stand = np.zeros((1, 36), dtype=np.float32)
-                a_stand[0, :29] = q_stand_bfs.astype(np.float32)
+                a_stand[0, :29] = q_stand_row[0]
                 a0 = episode_data["action"][0:1]
                 alphas = np.array([0.25, 0.50, 0.75], dtype=np.float32)[:, None]
+                obs_alphas = np.array([0.0, 0.25, 0.50], dtype=np.float32)[:, None]
                 pre_actions = (1.0 - alphas) * a_stand + alphas * a0  # (3, 36)
                 pre_last_actions = np.concatenate([a_stand, pre_actions[:-1]], axis=0)
+                pre_joint_pos = (1.0 - obs_alphas) * q_stand_row + obs_alphas * episode_data["joint_pos"][0:1]
+
+                pg_stand = np.array([[0.0, 0.0, -1.0]], dtype=np.float32)
+                pre_pg_raw = (1.0 - obs_alphas) * pg_stand + obs_alphas * episode_data["project_gravity"][0:1]
+                pre_pg = pre_pg_raw / np.clip(np.linalg.norm(pre_pg_raw, axis=-1, keepdims=True), 1e-8, None)
+
+                # Recompute physically consistent anchor-relative `obj_*_b` & `target_obj_*_b` when world root pose exists
+                pre_kin: dict[str, np.ndarray] = {}
+                if all(k in data for k in ("root_pos_w", "root_quat_w", "obj_pos_w", "obj_quat_w")):
+                    if fk_stand is None:
+                        urdf_p = _FUSION_ROOT / "descriptions" / "robots" / "g1" / "g1_29dof_rev_1_0_with_rubber_hand.urdf"
+                        fk_stand = FastTreeKinematics(
+                            urdf_or_xml_path=urdf_p if urdf_p.is_file() else None,
+                            env_joint_names=G1_ISAACLAB_BFS_JOINT_NAMES,
+                            tracked_body_names=["torso_link"],
+                            device="cpu",
+                        )
+                    r_p0 = np.asarray(data["root_pos_w"][0], dtype=np.float64)
+                    r_q0 = np.asarray(data["root_quat_w"][0], dtype=np.float64)
+                    r_q0 = r_q0 / np.clip(np.linalg.norm(r_q0), 1e-12, None)
+                    yaw0 = float(np.arctan2(2.0 * (r_q0[0] * r_q0[3] + r_q0[1] * r_q0[2]), 1.0 - 2.0 * (r_q0[2] ** 2 + r_q0[3] ** 2)))
+                    rq_stand = np.array([np.cos(0.5 * yaw0), 0.0, 0.0, np.sin(0.5 * yaw0)], dtype=np.float64)
+                    if float(np.dot(rq_stand, r_q0)) < 0.0:
+                        rq_stand = -rq_stand
+                    oa64 = obs_alphas.astype(np.float64)
+                    rq_pre = (1.0 - oa64) * rq_stand[None, :] + oa64 * r_q0[None, :]
+                    rq_pre /= np.clip(np.linalg.norm(rq_pre, axis=-1, keepdims=True), 1e-12, None)
+                    v_b_pre = pre_actions[:, 29:32].astype(np.float64)
+                    v_w_pre = quat_apply_np(rq_pre, v_b_pre)
+                    dt_10 = 0.10
+                    rp_pre = np.zeros((3, 3), dtype=np.float64)
+                    cur_p = r_p0.copy()
+                    for k_back in (2, 1, 0):
+                        cur_p = cur_p - v_w_pre[k_back] * dt_10
+                        rp_pre[k_back] = cur_p
+                    rp_pre[:, 2] = (1.0 - oa64[:, 0]) * 0.76 + oa64[:, 0] * float(r_p0[2])
+                    with torch.no_grad():
+                        fk_pre = fk_stand(
+                            torch.from_numpy(rp_pre.astype(np.float32)),
+                            torch.from_numpy(rq_pre.astype(np.float32)),
+                            torch.from_numpy(pre_joint_pos),
+                        )
+                    anc_p_pre = fk_pre.tracked_pos_w[:, 0, :].numpy().astype(np.float64)
+                    anc_q_pre = fk_pre.tracked_quat_w[:, 0, :].numpy().astype(np.float64)
+                    op0 = np.broadcast_to(np.asarray(data["obj_pos_w"][0:1], dtype=np.float64), (3, 3))
+                    oq0 = np.broadcast_to(np.asarray(data["obj_quat_w"][0:1], dtype=np.float64), (3, 4))
+                    ob_p, ob_q = subtract_frame_transforms_np(anc_p_pre, anc_q_pre, op0, oq0)
+                    pre_kin["obj_pos_b"] = ob_p.astype(np.float32)
+                    pre_kin["obj_ori_b"] = matrix_from_quat_np(ob_q)[:, :, :2].reshape(3, 6).astype(np.float32)
+                    if goal_p_w_single is not None and goal_q_w_single is not None:
+                        gp3 = np.broadcast_to(goal_p_w_single, (3, 3))
+                        gq3 = np.broadcast_to(goal_q_w_single, (3, 4))
+                        tb_p, tb_q = subtract_frame_transforms_np(anc_p_pre, anc_q_pre, gp3, gq3)
+                        pre_kin["target_obj_pos_b"] = tb_p.astype(np.float32)
+                        pre_kin["target_obj_ori_b"] = matrix_from_quat_np(tb_q)[:, :, :2].reshape(3, 6).astype(np.float32)
 
                 for key in episode_data.keys():
                     if key == "action":
@@ -253,7 +328,11 @@ def process_data_to_dict(
                         episode_data[key][0:1] = pre_actions[-1:]
                         episode_data[key] = np.concatenate([pre_last_actions, episode_data[key]], axis=0)
                     elif key == "joint_pos":
-                        episode_data[key] = np.concatenate([pre_actions[:, :29].copy(), episode_data[key]], axis=0)
+                        episode_data[key] = np.concatenate([pre_joint_pos, episode_data[key]], axis=0)
+                    elif key == "project_gravity":
+                        episode_data[key] = np.concatenate([pre_pg.astype(np.float32), episode_data[key]], axis=0)
+                    elif key in pre_kin:
+                        episode_data[key] = np.concatenate([pre_kin[key], episode_data[key]], axis=0)
                     else:
                         first_frame = episode_data[key][0:1]
                         episode_data[key] = np.concatenate([np.repeat(first_frame, 3, axis=0), episode_data[key]], axis=0)
@@ -264,17 +343,20 @@ def process_data_to_dict(
             start_padded = True
 
         if is_terminal:
+            # Pad 10 frames (`horizon + 2` for `horizon=8, pad_after=0`) so `SequenceSampler` genuinely samples
+            # both the braking frame `idx=M` and zero-velocity stationary fixed-point frames `idx=M+1, M+2` as `obs`!
+            n_end_pad = 10
             orig_last_action = episode_data["action"][-1:].copy()
             for key in episode_data.keys():
                 last_frame = episode_data[key][-1:]
-                padding = np.repeat(last_frame, 7, axis=0)
+                padding = np.repeat(last_frame, n_end_pad, axis=0)
                 if zero_pad_vel and key == "action":
                     padding[:, 29:36] = 0.0
                 elif zero_pad_vel and key == "last_action":
                     pad_act = orig_last_action.copy()
                     pad_act[:, 29:36] = 0.0
                     padding[0:1] = orig_last_action
-                    padding[1:] = np.repeat(pad_act, 6, axis=0)
+                    padding[1:] = np.repeat(pad_act, n_end_pad - 1, axis=0)
                 episode_data[key] = np.concatenate([episode_data[key], padding], axis=0)
             end_padded = True
 
@@ -351,6 +433,7 @@ def export_union_normalizer(
         )
 
     first_arr = next(iter(combined_by_key.values()))
+    union_norm.requires_grad_(False)
     union_norm._dataset_meta = {"kind": "union", "total_frames": int(first_arr.shape[0])}
 
     out_p = Path(out_normalizer_path)
@@ -401,16 +484,43 @@ def main() -> None:
     parser.add_argument("--prepend_stand_start", action="store_true", help="M2.1: Prepend 3 static-stand ramp frames on t=0 windows.")
     parser.add_argument("--base_generator_ckpt", type=str, default=None, help="M2.2: Base generator.ckpt for union normalizer.")
     parser.add_argument("--export_union_normalizer", type=str, default=None, help="M2.2: Output path for union normalizer.pkl.")
+    parser.add_argument("--rl_dataset_dir", type=str, default=None, help="Optional Stage 2 `rl_dataset` dir to map re-indexed `motion_id` back to root motion ID.")
     args = parser.parse_args()
 
     npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete")
     if not npz_file_paths:
         raise SystemExit(f"No complete tracker rollouts under {args.data_dir}/raw_npz/trajectory_complete")
 
+    rl_ds_cand = Path(args.rl_dataset_dir) if args.rl_dataset_dir else (Path(args.data_dir).resolve().parent / "refiner" / "rl_dataset")
+    root_mid_map: list[int] | None = None
+    if rl_ds_cand.is_dir():
+        sub_folders = sorted([d.name for d in rl_ds_cand.iterdir() if d.is_dir() and d.name.startswith("data_")])
+        parsed_ids: list[int] = []
+        for sname in sub_folders:
+            parts = sname.split("_")
+            if len(parts) >= 2 and parts[1].isdigit():
+                parsed_ids.append(int(parts[1]))
+            else:
+                parsed_ids = []
+                break
+        if parsed_ids:
+            root_mid_map = parsed_ids
+
     print_rollout_diagnostics(npz_file_paths)
 
     q_stand_bfs = (
         build_g1_actuator_params(G1_ISAACLAB_BFS_JOINT_NAMES, device="cpu").default_joint_pos.numpy()
+        if args.prepend_stand_start
+        else None
+    )
+    urdf_p = _FUSION_ROOT / "descriptions" / "robots" / "g1" / "g1_29dof_rev_1_0_with_rubber_hand.urdf"
+    fk_stand = (
+        FastTreeKinematics(
+            urdf_or_xml_path=urdf_p if urdf_p.is_file() else None,
+            env_joint_names=G1_ISAACLAB_BFS_JOINT_NAMES,
+            tracked_body_names=["torso_link"],
+            device="cpu",
+        )
         if args.prepend_stand_start
         else None
     )
@@ -431,12 +541,15 @@ def main() -> None:
             zero_pad_vel=args.zero_pad_vel,
             prepend_stand_start=args.prepend_stand_start,
             q_stand_bfs=q_stand_bfs,
+            fk_stand=fk_stand,
         )
         if e_data is None:
             rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
             continue
         with np.load(npz_path, allow_pickle=True) as d_meta:
             m_id = int(d_meta["motion_id"]) if "motion_id" in d_meta else -1
+        if root_mid_map is not None and 0 <= m_id < len(root_mid_map):
+            m_id = root_mid_map[m_id]
         all_episode_data.append(e_data)
         episode_motion_ids.append(m_id)
         if start_padded:

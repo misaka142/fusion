@@ -3,7 +3,7 @@
 > **[重要源码来源与未开源缺失声明]**
 > 1. **SuperMimic 官方源码缺失声明**：**SuperMimic 原论文官方代码尚未开源（官方源码缺失）**。本工程中的 `sugar_rl.supermimic` 包（依据论文方法结合参考目录设计重构）属于**非官方融合实现，并非原论文作者发布的官方源码**。
 > 2. **SUGAR 官方源码基础**：本工程的全身人-物交互仿真任务（`sugar_rl/tasks`）、URDF/MJCF 资产与高层扩散策略生成器（`sugar_il`）来自已核实的 **SUGAR** 官方开源代码。
-> 3. **验证边界声明**：本融合工程已通过本地 PyTorch CUDA 17 项核心单元测试与 7 项 MuJoCo Sim-to-Sim 端到端测试；完整 Isaac Sim 5.1.0 长周期强化学习训练需按工作流在 **Google Colab GPU** 中完成验证，未在云端实际跑通收敛前不宣称已完成长周期任务收敛。
+> 3. **验证边界声明**：本融合工程已通过本地 PyTorch CUDA 18 项核心单元测试与 7 项 MuJoCo Sim-to-Sim 端到端测试；完整 Isaac Sim 5.1.0 长周期强化学习训练需按工作流在 **Google Colab GPU** 中完成验证，未在云端实际跑通收敛前不宣称已完成长周期任务收敛。
 
 本项目将 **SuperMimic**（基于可微学习世界模型的 32 步想象展开策略梯度 BPTT + 双头悲观 Critic 引导）移植至 **SUGAR**（*Synthesize Whole-Body Loco-Manipulation via Decoupled Tracking and Generation*）全身人-物交互框架中，**同时替换原版 SUGAR 中的 Stage 1 `Refiner`（原 RSL-RL PPO）与 Stage 2 `Tracker`（原 RSL-RL BCPPO）**，并与原版 Rollout 数据转换管线及 Stage 3 扩散策略 `Generator`（`sugar_il`）保持 **100% 接口与数据格式兼容**。
 
@@ -15,7 +15,7 @@
 
 ```text
 [本地 Windows PowerShell]
-   编写/调试代码、生成平滑参考轨迹 data/OmniCarryBox、运行 17+7 项本地单元测试与 Sim2Sim 校验
+   编写/调试代码、生成平滑参考轨迹 data/OmniCarryBox、运行 18+7 项本地单元测试与 Sim2Sim 校验
    │
    ▼  git push origin v2-speed-opt
 [GitHub 远程仓库]
@@ -57,7 +57,7 @@ fusion/
 ├── train_fusion.sh                        # Linux/Colab Bash 5 阶段串联训练脚本
 ├── inference_fusion.sh                    # Stage 6 闭环推理录屏脚本
 ├── tests/
-│   ├── test_supermimic_fusion.py          # 17 项纯 PyTorch GPU/CPU 核心与回归测试套件
+│   ├── test_supermimic_fusion.py          # 18 项纯 PyTorch GPU/CPU 核心与回归测试套件
 │   └── test_mujoco_sim2sim.py             # 7 项全任务 MuJoCo Sim-to-Sim 端到端测试套件
 ├── scripts/
 │   ├── supermimic/
@@ -81,14 +81,14 @@ fusion/
 
 ### 3.1 本地单元测试与数据集准备（Windows 本地 PowerShell）
 
-#### （1）运行 17 项 SuperMimic 核心算法回归测试（无需 Isaac Sim）
+#### （1）运行 18 项 SuperMimic 核心算法回归测试（无需 Isaac Sim）
 
 ```powershell
 & "D:\anaconda\envs\DRL_env\python.exe" "D:\robot\rework\fusion\tests\test_supermimic_fusion.py"
 ```
 - **作用**：在本地 GPU/CPU 上验证四元数零角梯度、11 层深度向量化 URDF FK 与 `scale_grad` 等价性、890/510 维观测与奖励、123 维 `SE(2)` 不变性、`compute_state_delta`/`delta_rms` 往返一致、上下肢残差掩码、前沿边界采样、`OmniCarryBox` 凸包校验、起升平滑拉伸，以及矩阵化 FK/整步编译等价性与零 Dynamo Graph Break。
 - **参数含义**：直接执行测试入口脚本（自动优先选择 `cuda`）。
-- **预期结果**：依次打印 `[PASS] Test 1` 至 `[PASS] Test 17`，末尾输出 `ALL 17 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!`。
+- **预期结果**：依次打印 `[PASS] Test 1` 至 `[PASS] Test 18`，末尾输出 `ALL 18 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!`。
 
 #### （2）运行 7 项 MuJoCo Sim-to-Sim 端到端测试
 

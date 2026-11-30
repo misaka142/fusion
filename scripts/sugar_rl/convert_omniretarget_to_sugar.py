@@ -403,8 +403,12 @@ def main() -> None:
     sdk_for_bfs = np.array([sdk_to_idx[n] for n in G1_ISAACLAB_BFS_JOINT_NAMES], dtype=np.int64)
 
     urdf_path = _FUSION_ROOT / "descriptions" / "robots" / "g1" / "g1_29dof_rev_1_0_with_rubber_hand.urdf"
+    if not urdf_path.is_file():
+        raise FileNotFoundError(
+            f"Missing 35-link G1 URDF `{urdf_path}` required for SUGAR 35-body dataset export."
+        )
     fk_35 = FastTreeKinematics(
-        urdf_or_xml_path=urdf_path if urdf_path.exists() else None,
+        urdf_or_xml_path=urdf_path,
         env_joint_names=G1_ISAACLAB_BFS_JOINT_NAMES,
         tracked_body_names=SUGAR_RAW_35_BODY_NAMES,
         device="cpu",
@@ -507,7 +511,7 @@ def main() -> None:
             orot_al = np.einsum("tij,jk->tik", orot_raw, R_obb)
             opos_al = oxyz + np.einsum("tij,j->ti", orot_raw, p_obb)
             rel = bpos_raw[:, chk_idxs, :] - opos_al[:, None, :]
-            loc = np.einsum("tij,tkj->tki", orot_al, rel)
+            loc = np.einsum("tji,tkj->tki", orot_al, rel)
             min_sd = float((np.abs(loc) - half_ext_al[None, None, :]).max(axis=-1).min())
             if min_sd < -0.02:
                 skipped_pen += 1

@@ -160,6 +160,8 @@ def main() -> None:
         max_steps = runner.clip.length if (runner.mode == "replay" and runner.clip is not None) else 500
 
     min_pelvis_z = 999.0
+    total_steps = 0
+    paused_accum_s = 0.0
     t_wall_start = time.perf_counter()
     info: dict[str, float] = {}
 
@@ -169,6 +171,7 @@ def main() -> None:
             _capture_frame()
             for s in range(max_steps):
                 info = runner.step()
+                total_steps += 1
                 min_pelvis_z = min(min_pelvis_z, info["pelvis_z"])
                 _capture_frame()
                 if (s + 1) % 50 == 0 or (s + 1) == max_steps:
@@ -219,9 +222,11 @@ def main() -> None:
                     if state_flags["paused"]:
                         viewer.sync()
                         time.sleep(0.02)
+                        paused_accum_s += time.perf_counter() - step_t0
                         continue
 
                     info = runner.step()
+                    total_steps += 1
                     min_pelvis_z = min(min_pelvis_z, info["pelvis_z"])
                     viewer.sync()
                     _capture_frame()
@@ -257,13 +262,13 @@ def main() -> None:
         if offscreen_renderer is not None:
             offscreen_renderer.close()
 
-    total_elapsed = max(1e-6, time.perf_counter() - t_wall_start)
-    if runner.step_count > 0:
+    total_elapsed = max(1e-6, (time.perf_counter() - t_wall_start) - paused_accum_s)
+    if total_steps > 0:
         print("=" * 78)
         print(
-            f"[Sim2Sim Summary] Completed {runner.step_count} steps ({runner.step_count * runner.control_dt:.2f}s sim) | "
+            f"[Sim2Sim Summary] Completed {total_steps} steps ({total_steps * runner.control_dt:.2f}s sim) | "
             f"min_pelvis_z={min_pelvis_z:.3f}m | final_goal_dist={info.get('goal_dist_m', 0.0):.3f}m | "
-            f"avg_rate={runner.step_count / total_elapsed:.1f} Hz"
+            f"avg_rate={total_steps / total_elapsed:.1f} Hz"
         )
         print("=" * 78)
 

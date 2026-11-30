@@ -89,6 +89,7 @@ class GeneratorDataset(BaseLowdimDataset):
             image_size=(518, 518),
             use_last_action=None,
             use_target=None,
+            use_proprio: bool = False,
             ):
         
         super().__init__()
@@ -153,6 +154,7 @@ class GeneratorDataset(BaseLowdimDataset):
         self.n_obs_steps = n_obs_steps
         self.use_last_action = use_last_action
         self.use_target = use_target
+        self.use_proprio = bool(use_proprio)
 
     def get_validation_dataset(self):
         val_set = copy.copy(self)
@@ -204,6 +206,9 @@ class GeneratorDataset(BaseLowdimDataset):
         }
         if self.use_last_action:
             data['obs']['last_action'] = last_action[T_slice]
+            if self.use_proprio:
+                data['obs']['joint_pos'] = joint_pos[T_slice]
+                data['obs']['project_gravity'] = project_gravity[T_slice]
         else:
             data['obs']['joint_pos'] = joint_pos[T_slice]
             data['obs']['project_gravity'] = project_gravity[T_slice]

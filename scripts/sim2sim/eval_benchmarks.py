@@ -105,14 +105,14 @@ def run_replay_benchmark(
             last_goal_xy = info["goal_dist_xy_m"]
             q_pol = torch.as_tensor(runner.mj_data.qpos[runner.pol_qpos_adrs], dtype=torch.float32, device=runner.device)
             q_ref = runner.clip.joint_pos_bfs[min(t + 1, T - 1), runner.bfs_to_pol_idx]
-            q_errs.append(float((q_pol - q_ref).pow(2).mean().sqrt().item()))
+            q_errs.append(float((q_pol - q_ref).pow(2).mean().item()))
             if info["pelvis_z"] < FALL_PELVIS_Z_THRESH:
                 break
 
         ok = min_pz >= FALL_PELVIS_Z_THRESH
         survived += int(ok)
         final_errs.append(last_goal_xy)
-        j_rms = float(np.mean(q_errs)) if q_errs else float("nan")
+        j_rms = float(np.sqrt(np.mean(q_errs))) if q_errs else float("nan")
         joint_rms_list.append(j_rms)
         per_clip.append(
             {
@@ -134,11 +134,22 @@ def run_replay_benchmark(
 
     if compare_isaac_json is not None and compare_isaac_json.is_file():
         isaac_data = json.loads(compare_isaac_json.read_text(encoding="utf-8"))
-        isaac_surv = float(isaac_data.get("survival_rate", 1.0))
-        gap_pct = (isaac_surv - summary["survival_rate"]) * 100.0
-        summary["isaac_survival_rate"] = isaac_surv
-        summary["survival_gap_pct"] = gap_pct
-        summary["sim2sim_gap_alert"] = abs(gap_pct) > 15.0
+        raw_surv = isaac_data.get("survival_rate", isaac_data.get("summary", {}).get("survival_rate"))
+        if isinstance(raw_surv, (int, float)):
+            isaac_surv = float(raw_surv)
+            gap_pct = (isaac_surv - summary["survival_rate"]) * 100.0
+            summary["isaac_survival_rate"] = isaac_surv
+            summary["survival_gap_pct"] = gap_pct
+            summary["sim2sim_gap_alert"] = abs(gap_pct) > 15.0
+        else:
+            summary["isaac_survival_rate"] = None
+        isaac_j_rms = isaac_data.get("summary", {}).get("joint_err_rms_all", {})
+        if isinstance(isaac_j_rms, dict) and "median" in isaac_j_rms:
+            surv_j_rms = [r["joint_err_rms_rad"] for r in per_clip if r["survived"]]
+            mj_surv_j_med = _nanmedian(surv_j_rms)
+            summary["isaac_joint_err_rms_rad"] = float(isaac_j_rms["median"])
+            summary["survived_joint_err_rms_rad"] = mj_surv_j_med
+            summary["joint_err_rms_gap_rad"] = mj_surv_j_med - float(isaac_j_rms["median"])
 
     return {"summary": summary, "per_clip": per_clip}
 
@@ -180,7 +191,8 @@ def _run_single_autonomous_episode(
 
         # P1: collect boundary vs inner joint command jump (exclude latch / deadlock reset frames)
         if s > 0 and (not was_latched) and (runner.deadlock_escapes == was_escapes):
-            if (s % interval) == 0:
+            is_bound = info.get("is_block_boundary", float((s % interval) == 0)) > 0.5
+            if is_bound:
                 boundary_jumps.append(info["cmd_jump_rad"])
             else:
                 inner_jumps.append(info["cmd_jump_rad"])
@@ -200,13 +212,14 @@ def _run_single_autonomous_episode(
     if not np.isfinite(pre_latch_err) and runner.has_lifted_box and info.get("obj_z", 99.0) < runner.rest_obj_z + 0.05:
         pre_latch_err = float(info.get("goal_dist_xy_m", float("nan")))
 
-    post_qvel_med = _nanmedian(post_qvels) if post_qvels else (_nanmedian(qvels_tail) if runner.has_lifted_box else float("nan"))
+    post_qvel_med = _nanmedian(post_qvels) if post_qvels else float("nan")
     deadlocked = (not fell) and (not runner.has_lifted_box) and (runner.deadlock_escapes > 0 or _nanmedian(qvels_tail) < 0.35)
 
     return {
         "fell": fell,
         "min_pelvis_z": min_pz,
         "has_lifted_box": bool(runner.has_lifted_box),
+        "has_settled": bool(runner.first_settle_step >= 0),
         "is_latched": bool(runner.is_latched),
         "deadlocked": bool(deadlocked),
         "deadlock_escapes": int(runner.deadlock_escapes),
@@ -229,6 +242,8 @@ def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, float]:
         "n_runs": float(len(episodes)),
         "no_fall_rate": len(non_fall) / float(n),
         "lift_rate": sum(int(e["has_lifted_box"]) for e in episodes) / float(n),
+        "settle_rate": sum(int(e.get("has_settled", False)) for e in episodes) / float(n),
+        "latch_rate": sum(int(e["is_latched"]) for e in episodes) / float(n),
         "p1_boundary_jump_rad": b_jump,
         "p1_inner_jump_rad": i_jump,
         "p1_boundary_inner_ratio": ratio,
@@ -345,10 +360,11 @@ def main() -> None:
         default="outputs/CarryBox_sm_v3_palmgrasp_lafan_full/ckpts/generator.ckpt",
     )
     ap.add_argument("--motion_folder", type=str, default="data/OmniCarryBox")
+    ap.add_argument("--replay_motion_folder", type=str, default=None, help="Optional separate motion folder (e.g. `rl_dataset`) for `--suite replay/all`.")
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--seeds", type=int, nargs="+", default=None)
     ap.add_argument("--n_clips", type=int, default=10)
-    ap.add_argument("--max_steps", type=int, default=420)
+    ap.add_argument("--max_steps", type=int, default=600)
     ap.add_argument("--oblique_dist", type=float, default=DEFAULT_OBLIQUE_DIST_M)
     ap.add_argument("--quick", action="store_true", help="Fast smoke subset (4 clips x 2 seeds, 3 angles).")
     ap.add_argument("--compare_isaac_json", type=str, default=None, help="Optional Isaac replay JSON for Sim-to-Sim gap check.")
@@ -359,6 +375,11 @@ def main() -> None:
     tracker_ckpt = (_FUSION_ROOT / args.tracker_ckpt).resolve() if not Path(args.tracker_ckpt).is_absolute() else Path(args.tracker_ckpt)
     generator_ckpt = (_FUSION_ROOT / args.generator_ckpt).resolve() if not Path(args.generator_ckpt).is_absolute() else Path(args.generator_ckpt)
     motion_folder = (_FUSION_ROOT / args.motion_folder).resolve() if not Path(args.motion_folder).is_absolute() else Path(args.motion_folder)
+    replay_folder = (
+        ((_FUSION_ROOT / args.replay_motion_folder).resolve() if not Path(args.replay_motion_folder).is_absolute() else Path(args.replay_motion_folder))
+        if args.replay_motion_folder
+        else motion_folder
+    )
 
     seeds = args.seeds if args.seeds is not None else ([0, 1] if args.quick else DEFAULT_SEEDS)
     n_clips = min(args.n_clips, 4) if args.quick else args.n_clips
@@ -369,13 +390,14 @@ def main() -> None:
         "tracker_ckpt": str(tracker_ckpt),
         "generator_ckpt": str(generator_ckpt),
         "motion_folder": str(motion_folder),
+        "replay_motion_folder": str(replay_folder),
         "seeds": seeds,
     }
 
     if args.suite in ("replay", "all"):
         rep = run_replay_benchmark(
             tracker_ckpt=tracker_ckpt,
-            motion_folder=motion_folder,
+            motion_folder=replay_folder,
             device=args.device,
             max_clips=20 if args.quick else None,
             compare_isaac_json=Path(args.compare_isaac_json) if args.compare_isaac_json else None,

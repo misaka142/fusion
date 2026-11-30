@@ -18,6 +18,7 @@ import random
 import tqdm
 import numpy as np
 import pickle
+import dill
 
 from sugar_il.common.pytorch_util import dict_apply
 from sugar_il.workspace.base_workspace import BaseWorkspace
@@ -35,8 +36,8 @@ OmegaConf.register_new_resolver("eval", eval, replace=True)
 class TrainGeneratorWorkspace(BaseWorkspace):
     include_keys = ['global_step', 'epoch']
 
-    def __init__(self, cfg: OmegaConf):
-        super().__init__(cfg)
+    def __init__(self, cfg: OmegaConf, output_dir=None):
+        super().__init__(cfg, output_dir=output_dir)
 
         # set seed
         seed = cfg.training.seed
@@ -61,11 +62,43 @@ class TrainGeneratorWorkspace(BaseWorkspace):
 
         if cfg.policy.start_ckpt_path is not None:
             print(f"Starting from checkpoint {cfg.policy.start_ckpt_path}")
-            self.load_checkpoint(
-                path=cfg.policy.start_ckpt_path,
-                exclude_keys=('optimizer',),
-                include_keys=(),
+            self._load_start_checkpoint_compat(cfg.policy.start_ckpt_path)
+            if cfg.training.use_ema:
+                self.ema_model = copy.deepcopy(self.model)
+
+    def _load_start_checkpoint_compat(self, ckpt_path: str) -> None:
+        """Load `start_ckpt_path`, supporting surgical 54D (`use_proprio=False`) -> 86D (`use_proprio=True`) warm-start."""
+        p = pathlib.Path(ckpt_path)
+        with p.open('rb') as f:
+            payload = torch.load(f, pickle_module=dill, map_location='cpu')
+        sd_dict = payload.get('state_dicts', {})
+        use_ckpt_ema = bool(payload.get('cfg', {}).get('training', {}).get('use_ema', False)) and ('ema_model' in sd_dict)
+        src_sd = copy.deepcopy(sd_dict['ema_model'] if use_ckpt_ema else sd_dict['model'])
+
+        cur_cond_pos = self.model.model.cond_pos_emb
+        old_cond_pos = src_sd.get('model.cond_pos_emb')
+        has_new_proprio = hasattr(self.model.obs_encoder, 'proprio_state_net') and not any(
+            k.startswith('obs_encoder.proprio_state_net.') for k in src_sd
+        )
+        if has_new_proprio and old_cond_pos is not None and old_cond_pos.shape[1] < cur_cond_pos.shape[1]:
+            l_old = int(old_cond_pos.shape[1])
+            merged = cur_cond_pos.detach().cpu().clone()
+            merged[:, : l_old - 1, :] = old_cond_pos[:, : l_old - 1, :]
+            merged[:, -1:, :] = old_cond_pos[:, -1:, :]
+            src_sd['model.cond_pos_emb'] = merged
+            missing, unexpected = self.model.load_state_dict(src_sd, strict=False)
+            bad_missing = [k for k in missing if not k.startswith('obs_encoder.proprio_state_net.')]
+            if bad_missing or unexpected:
+                raise RuntimeError(
+                    f"54D->86D warm-start state_dict mismatch: bad_missing={bad_missing}, unexpected={unexpected}"
+                )
+            print(
+                f"[Generator Warm-Start] Surgically upgraded 54D -> 86D proprio-aware architecture "
+                f"(transferred backbone & normalizer; initialized {len(missing)} proprio encoder tensors).",
+                flush=True,
             )
+        else:
+            self.load_payload(payload, exclude_keys=('optimizer',), include_keys=())
 
     def run(self):
         cfg = copy.deepcopy(self.cfg)
@@ -133,6 +166,7 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                     if (
                         has_resume_ckpt
                         or not isinstance(meta, dict)
+                        or meta.get('kind') == 'union'
                         or meta.get('total_frames') in (None, cur_total_frames)
                     ):
                         need_fit_normalizer = False

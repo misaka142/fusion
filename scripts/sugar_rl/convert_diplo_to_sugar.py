@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import pickle
@@ -573,7 +574,9 @@ class _MuJoCoHygieneAuditor:
 
         # Smoothly level box lateral roll, align horizontal box faces with torso C4, and center laterally
         R_orig = _quat_to_rotmat(o_quat_wxyz)
-        rotvec_corr = np.zeros((T, 3), dtype=np.float64)
+        R_lvl_seq = np.zeros((T, 3, 3), dtype=np.float64)
+        u_sag_seq = np.zeros((T, 3), dtype=np.float64)
+        psi_seq = np.zeros(T, dtype=np.float64)
         lat_corr = np.zeros((T, 2), dtype=np.float64)
         for t in range(T):
             Ro = R_orig[t]
@@ -587,12 +590,21 @@ class _MuJoCoHygieneAuditor:
             R_lvl = (_rotvec_to_rotmat(axis / sa * np.arctan2(sa, ca)) @ Ro) if sa > 1e-6 else Ro.copy()
             f_sag = np.cross(lw, u_sag)
             f_sag /= np.linalg.norm(f_sag) + 1e-8
-            psi = np.arctan2(float(np.dot(R_lvl[:, 0], lw)), float(np.dot(R_lvl[:, 0], f_sag)))
-            dpsi = round(psi / (0.5 * np.pi)) * (0.5 * np.pi) - psi
-            R_sq = _rotvec_to_rotmat(dpsi * u_sag) @ R_lvl
-            rotvec_corr[t] = _rotmat_to_rotvec(R_sq @ Ro.T)
+            psi_seq[t] = float(np.arctan2(float(np.dot(R_lvl[:, 0], lw)), float(np.dot(R_lvl[:, 0], f_sag))))
+            R_lvl_seq[t] = R_lvl
+            u_sag_seq[t] = u_sag
             y_lat = float(np.dot(o_pos[t, :2] - torso_pos[t, :2], lw[:2]))
             lat_corr[t] = -0.75 * y_lat * lw[:2]
+
+        # Lock a single C4 quadrant across the entire lifted window to prevent +/-90 deg mid-air snaps
+        psi_unwrapped = np.unwrap(psi_seq)
+        k_c4 = int(math.floor(float(np.median(psi_unwrapped[tg : tp + 1])) / (0.5 * np.pi) + 0.5))
+        target_psi = k_c4 * (0.5 * np.pi)
+        rotvec_corr = np.zeros((T, 3), dtype=np.float64)
+        for t in range(T):
+            dpsi = target_psi - float(psi_unwrapped[t])
+            R_sq = _rotvec_to_rotmat(dpsi * u_sag_seq[t]) @ R_lvl_seq[t]
+            rotvec_corr[t] = _rotmat_to_rotvec(R_sq @ R_orig[t].T)
 
         rv_smooth = _smooth_savgol_np(rotvec_corr * lift_smooth[:, None], window=17, polyorder=2)
         rv_smooth[: max(1, tg - 3)] = 0.0
@@ -940,9 +952,9 @@ class _MuJoCoHygieneAuditor:
             if max_jvel > 12.5:
                 return False, f"joint_vel_spike({max_jvel:.2f})", {}
 
-        # 1. Short-window (0.24s) grounded sole anti-skating gate
+        # 1. Short-window (0.24s) grounded sole anti-skating gate (starts from t=0 to cover S-curve seam 1 as well)
         max_pre_skate_cm = 0.0
-        skate_start = max(0, b0 - 10) if blend_range is not None else 0
+        skate_start = 0
         chk_end = min(T - 12, first_lift + 5)
         for soles in (lf_soles, rf_soles):
             for t in range(skate_start, max(skate_start, chk_end)):
@@ -1010,14 +1022,24 @@ class _MuJoCoHygieneAuditor:
         qd_0 = np.clip(_estimate_initial_slope(q_bfs[::-1], -dt, n_frames=n_tail), -4.5, 4.5)
         w_0 = ang_vel_fn(r_quat_wxyz[-n_tail:].astype(np.float64), dt)[-1]
 
-        d.qpos[self.p_adr : self.p_adr + 3] = r_pos[-1]
-        d.qpos[self.p_adr + 3 : self.p_adr + 7] = r_quat_wxyz[-1]
-        d.qpos[self.b_adrs] = q_bfs[-1]
-        mujoco.mj_forward(m, d)
-        R_LF = d.xmat[self.lf_id].reshape(3, 3).copy()
-        R_RF = d.xmat[self.rf_id].reshape(3, 3).copy()
-        sole_L = d.xpos[self.lf_id].copy() + R_LF @ self.sole_mid_local
-        sole_R = d.xpos[self.rf_id].copy() + R_RF @ self.sole_mid_local
+        lf_R_tail = np.zeros((n_tail, 3, 3), dtype=np.float64)
+        rf_R_tail = np.zeros((n_tail, 3, 3), dtype=np.float64)
+        for ti, idx_t in enumerate(range(len(r_pos) - n_tail, len(r_pos))):
+            d.qpos[self.p_adr : self.p_adr + 3] = r_pos[idx_t]
+            d.qpos[self.p_adr + 3 : self.p_adr + 7] = r_quat_wxyz[idx_t]
+            d.qpos[self.b_adrs] = q_bfs[idx_t]
+            mujoco.mj_forward(m, d)
+            lf_R_tail[ti] = d.xmat[self.lf_id].reshape(3, 3).copy()
+            rf_R_tail[ti] = d.xmat[self.rf_id].reshape(3, 3).copy()
+
+        R_LF = lf_R_tail[-1]
+        R_RF = rf_R_tail[-1]
+        w_LF_0 = ang_vel_fn(_rotmat_to_quat_wxyz(lf_R_tail), dt)[-1]
+        w_RF_0 = ang_vel_fn(_rotmat_to_quat_wxyz(rf_R_tail), dt)[-1]
+        sole_L_0 = d.xpos[self.lf_id].copy() + R_LF @ self.sole_mid_local
+        sole_R_0 = d.xpos[self.rf_id].copy() + R_RF @ self.sole_mid_local
+        sole_L = sole_L_0.copy()
+        sole_R = sole_R_0.copy()
         sole_L[2] = float(np.clip(sole_L[2], 0.002, 0.008))
         sole_R[2] = float(np.clip(sole_R[2], 0.002, 0.008))
         R_LF_tgt = _rotate_z_mat(float(np.arctan2(R_LF[1, 0], R_LF[0, 0])))
@@ -1049,8 +1071,8 @@ class _MuJoCoHygieneAuditor:
         h1 = (u - 6.0 * u3 + 8.0 * u4 - 3.0 * u5)[:, None]
         h3 = (10.0 * u3 - 15.0 * u4 + 6.0 * u5)[:, None]
 
-        p_decel = h0 * r_pos[-1] + h1 * (T_dur * v_0) + h3 * pel_tgt
-        q_decel = h0 * q_bfs[-1] + h1 * (T_dur * qd_0) + h3 * q_tgt
+        p_herm = h0 * r_pos[-1] + h1 * (T_dur * v_0) + h3 * pel_tgt
+        q_herm = h0 * q_bfs[-1] + h1 * (T_dur * qd_0) + h3 * q_tgt
 
         R_start = _quat_to_rotmat_np(r_quat_wxyz[-1])
         theta_rel = _rotmat_to_rotvec(R_start.T @ R_pel_tgt)
@@ -1059,21 +1081,69 @@ class _MuJoCoHygieneAuditor:
         if np.dot(quat_decel[0], r_quat_wxyz[-1]) < 0.0:
             quat_decel = -quat_decel
 
-        # Project decel frames through coupled leg IK to keep soles grounded without skating
+        # Smoothly interpolate foot orientations on SO(3) (eliminates up to >30 rad/s ankle step spikes!)
+        theta_LF = h1 * (T_dur * (R_LF.T @ w_LF_0)) + h3 * _rotmat_to_rotvec(R_LF.T @ R_LF_tgt)
+        theta_RF = h1 * (T_dur * (R_RF.T @ w_RF_0)) + h3 * _rotmat_to_rotvec(R_RF.T @ R_RF_tgt)
         s_z = 3.0 * u2 - 2.0 * u3
-        sole_L_0 = d.xpos[self.lf_id].copy() + R_LF @ self.sole_mid_local
-        sole_R_0 = d.xpos[self.rf_id].copy() + R_RF @ self.sole_mid_local
+
+        p_decel = p_herm.copy()
+        q_decel = q_herm.copy()
+        p_prev = r_pos[-1].astype(np.float64).copy()
+        q_prev = q_bfs[-1].astype(np.float64).copy()
+        o_quat_end = _rotmat_to_quat_wxyz(o_rot[-1:].astype(np.float64))[0]
+        jacp_arm = np.zeros((3, m.nv), dtype=np.float64)
+        jacr_arm = np.zeros((3, m.nv), dtype=np.float64)
+        arm_bfs, arm_rng = self.arm_bfs_idx, self.arm_rng
+
         for k in range(decel_frames):
+            uk = float(u[k])
+            R_LF_k = R_LF @ _rotvec_to_rotmat(theta_LF[k])
+            R_RF_k = R_RF @ _rotvec_to_rotmat(theta_RF[k])
             sL_k = (1.0 - s_z[k]) * sole_L_0 + s_z[k] * sole_L
             sR_k = (1.0 - s_z[k]) * sole_R_0 + s_z[k] * sole_R
-            p_decel[k], q_decel[k] = self._solve_coupled_pelvis_legs_ik(
-                p_decel[k], quat_decel[k], q_decel[k], sL_k, R_LF_tgt, sR_k, R_RF_tgt,
-                pelvis_mobility=0.25, n_iters=10,
+
+            w_seed = uk * uk
+            q_seed = q_herm[k].copy()
+            q_seed[self.l_bfs_idx] = (1.0 - w_seed) * q_prev[self.l_bfs_idx] + w_seed * q_herm[k, self.l_bfs_idx]
+            q_seed[self.r_bfs_idx] = (1.0 - w_seed) * q_prev[self.r_bfs_idx] + w_seed * q_herm[k, self.r_bfs_idx]
+            p_seed = (1.0 - w_seed) * p_prev + w_seed * p_herm[k]
+
+            pk, qk = self._solve_coupled_pelvis_legs_ik(
+                p_seed, quat_decel[k], q_seed, sL_k, R_LF_k, sR_k, R_RF_k,
+                pelvis_mobility=0.30, n_iters=14,
             )
 
-        p_tail = np.concatenate([p_decel, np.repeat(pel_tgt[None, :], hold_frames, axis=0)], axis=0)
-        q_tail = np.concatenate([q_decel, np.repeat(q_tgt[None, :], hold_frames, axis=0)], axis=0)
-        quat_tail = np.concatenate([quat_decel, np.repeat(quat_tgt[None, :], hold_frames, axis=0)], axis=0)
+            # Unilateral box-repulsion on retracting arms so hands never sweep through the placed floor box
+            d.qpos[self.p_adr : self.p_adr + 3] = pk
+            d.qpos[self.p_adr + 3 : self.p_adr + 7] = quat_decel[k]
+            d.qpos[self.o_adr : self.o_adr + 3] = o_pos[-1]
+            d.qpos[self.o_adr + 3 : self.o_adr + 7] = o_quat_end
+            for _ in range(6):
+                d.qpos[self.b_adrs] = qk
+                mujoco.mj_forward(m, d)
+                rep_J, rep_e = self._collect_box_repulsion(
+                    jacp_arm, jacr_arm, o_pos[-1], 0.010, 0.004, 0.012, 0.006, 1.0
+                )
+                if not rep_J:
+                    break
+                J_r = np.vstack(rep_J)
+                e_r = np.concatenate(rep_e)
+                dq_arm = J_r.T @ np.linalg.solve(J_r @ J_r.T + 0.015 * np.eye(len(e_r)), e_r)
+                qk[arm_bfs] = np.clip(
+                    qk[arm_bfs] + np.clip(dq_arm, -0.08, 0.08),
+                    arm_rng[:, 0] * 0.94,
+                    arm_rng[:, 1] * 0.94,
+                )
+
+            p_decel[k] = pk
+            q_decel[k] = qk
+            p_prev = pk
+            q_prev = qk
+
+        # Hold the exact solved final frame `(p_decel[-1], q_decel[-1], quat_decel[-1])` for zero-jump continuity
+        p_tail = np.concatenate([p_decel, np.repeat(p_decel[-1:], hold_frames, axis=0)], axis=0)
+        q_tail = np.concatenate([q_decel, np.repeat(q_decel[-1:], hold_frames, axis=0)], axis=0)
+        quat_tail = np.concatenate([quat_decel, np.repeat(quat_decel[-1:], hold_frames, axis=0)], axis=0)
 
         full_pos = np.concatenate([r_pos.astype(np.float64), p_tail], axis=0)
         full_q = np.concatenate([q_bfs.astype(np.float64), q_tail], axis=0)
@@ -1491,10 +1561,31 @@ def main() -> None:
     yaw_offsets_deg = (0.0, -3.5, 3.5, -2.0, 2.0)
     c4_yaws = (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi)
 
+    def _apply_optional_decel_tail(stitched_dict: dict, oang_core: np.ndarray) -> dict:
+        oang_full = np.concatenate([stitched_dict["obj_ang_vel_pre"], oang_core], axis=0).astype(np.float32)
+        if not args.append_decel_tail:
+            out_d = dict(stitched_dict)
+            out_d["obj_ang_vel"] = oang_full
+            return out_d
+        dec = auditor.append_quintic_decel_to_stand(
+            r_pos=stitched_dict["body_pos_w"][:, 0],
+            r_quat_wxyz=stitched_dict["body_quat_w"][:, 0],
+            q_bfs=stitched_dict["joint_pos"],
+            o_pos=stitched_dict["obj_pos"],
+            o_rot=stitched_dict["obj_rot"],
+            o_lin_vel=stitched_dict["obj_lin_vel"],
+            o_ang_vel=oang_full,
+            contact=stitched_dict["contact"],
+            fk_35=fk_35,
+            ang_vel_fn=_ang_vel_world_from_quats,
+            dt=DT,
+        )
+        dec["meta"] = dict(stitched_dict["meta"])
+        return dec
+
     def _finalize_and_save_clip(
         accepted_stitched: dict,
         accepted_stats: dict,
-        oang_core: np.ndarray,
         src_name: str,
         n_pre_bend: int,
     ) -> None:
@@ -1508,34 +1599,8 @@ def main() -> None:
         opos_out = accepted_stitched["obj_pos"]
         orot_out = accepted_stitched["obj_rot"]
         olin_out = accepted_stitched["obj_lin_vel"]
+        oang_out = accepted_stitched["obj_ang_vel"]
         contact_out = accepted_stitched["contact"]
-        oang_out = np.concatenate([accepted_stitched["obj_ang_vel_pre"], oang_core], axis=0).astype(np.float32)
-
-        if args.append_decel_tail:
-            dec = auditor.append_quintic_decel_to_stand(
-                r_pos=bpos_out[:, 0],
-                r_quat_wxyz=bquat_out[:, 0],
-                q_bfs=q_out,
-                o_pos=opos_out,
-                o_rot=orot_out,
-                o_lin_vel=olin_out,
-                o_ang_vel=oang_out,
-                contact=contact_out,
-                fk_35=fk_35,
-                ang_vel_fn=_ang_vel_world_from_quats,
-                dt=DT,
-            )
-            q_out = dec["joint_pos"]
-            jvel_out = dec["joint_vel"]
-            bpos_out = dec["body_pos_w"]
-            bquat_out = dec["body_quat_w"]
-            blin_out = dec["body_lin_vel_w"]
-            bang_out = dec["body_ang_vel_w"]
-            opos_out = dec["obj_pos"]
-            orot_out = dec["obj_rot"]
-            olin_out = dec["obj_lin_vel"]
-            oang_out = dec["obj_ang_vel"]
-            contact_out = dec["contact"]
 
         clip_folder = out_root / f"data_{kept_idx:03d}"
         clip_folder.mkdir(parents=True, exist_ok=True)
@@ -1591,7 +1656,7 @@ def main() -> None:
             m_tag = "__mirror"
         rest_z = min(float(np.median(op_b[:8, 2])), float(np.median(op_b[-8:, 2])))
         dz = DIPLO_BOX_HALF_EXT[2] - rest_z
-        if abs(dz) < 0.015:
+        if -0.015 < dz < 0.050:
             op_b[:, 2] += dz
         with torch.no_grad():
             fk_core = fk_35(
@@ -1676,6 +1741,8 @@ def main() -> None:
                     except RuntimeError:
                         break
 
+                    seg_idx_cand = int(stitched["meta"]["seg_idx"])
+                    stitched = _apply_optional_decel_tail(stitched, oang_core)
                     bpos_out = stitched["body_pos_w"]
                     bquat_out = stitched["body_quat_w"]
                     q_out = stitched["joint_pos"]
@@ -1705,7 +1772,7 @@ def main() -> None:
                         accepted_stitched = stitched
                         accepted_stats = stats_final
                         break
-                    excluded_segs.add(int(stitched["meta"]["seg_idx"]))
+                    excluded_segs.add(seg_idx_cand)
 
                 if accepted_stitched is None or accepted_stats is None:
                     post_stitch_drops += 1
@@ -1714,7 +1781,7 @@ def main() -> None:
                 c90 = int(round(np.degrees(box_c4_yaw))) % 360
                 rot_tag = f"__rot{c90}" if c90 > 0 else ""
                 src_name = f"{core['base']}#sbto{core['solve_idx']:02d}{mir_tag}{rot_tag}"
-                _finalize_and_save_clip(accepted_stitched, accepted_stats, oang_core, src_name, n_pre_bend)
+                _finalize_and_save_clip(accepted_stitched, accepted_stats, src_name, n_pre_bend)
 
     # Optional Phase III M3.1: Generate S-curve two-segment oblique approach clips (`25~45 deg`, `0.95~1.50m`)
     if args.oblique_scurve_count > 0:
@@ -1785,12 +1852,13 @@ def main() -> None:
                     post_stitch_drops += 1
                     continue
 
+                stitched_sc = _apply_optional_decel_tail(stitched_sc, oang_core)
                 bpos_sc = stitched_sc["body_pos_w"]
                 bquat_sc = stitched_sc["body_quat_w"]
                 q_sc = stitched_sc["joint_pos"]
                 opos_sc = stitched_sc["obj_pos"]
                 oquat_sc = _rotmat_to_quat_wxyz(stitched_sc["obj_rot"].astype(np.float64))
-                t_pre = int(stitched_sc["meta"]["lafan_frames_50hz"])
+                w_n = int(stitched_sc["meta"]["lafan_frames_50hz"])
                 b_n = int(stitched_sc["meta"]["blend_frames_50hz"])
                 lf_idx = np.flatnonzero(opos_sc[:, 2] > (float(opos_sc[0, 2]) + 0.035))
                 if len(lf_idx) < 25:
@@ -1804,8 +1872,8 @@ def main() -> None:
                     oquat_sc,
                     first_lift=int(lf_idx[0]),
                     last_lift=int(lf_idx[-1]),
-                    blend_range=(max(0, t_pre - b_n), t_pre + n_pre_bend),
-                    stand_bend_start=t_pre,
+                    blend_range=(w_n, w_n + b_n + n_pre_bend),
+                    stand_bend_start=w_n + b_n,
                 )
                 if not ok_sc:
                     post_stitch_drops += 1
@@ -1814,7 +1882,7 @@ def main() -> None:
                 c90 = int(round(np.degrees(box_c4_yaw))) % 360
                 rot_tag = f"__rot{c90}" if c90 > 0 else ""
                 src_name = f"{core['base']}#sbto{core['solve_idx']:02d}{mir_tag}{rot_tag}__scurve"
-                _finalize_and_save_clip(stitched_sc, stats_sc, oang_core, src_name, n_pre_bend)
+                _finalize_and_save_clip(stitched_sc, stats_sc, src_name, n_pre_bend)
                 scurve_saved += 1
         print(f"[S-Curve Augment] Generated {scurve_saved}/{args.oblique_scurve_count} MuJoCo-verified S-curve clips.")
 

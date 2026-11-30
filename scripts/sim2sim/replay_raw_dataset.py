@@ -198,7 +198,7 @@ def main() -> None:
             state["clip_idx"] = (state["clip_idx"] - 1) % len(sub_dirs)
             state["reload"] = True
         elif keycode == 262 and state["paused"]:  # Right arrow
-            state["frame"] += 1
+            state["frame"] = min(clip.length - 1, state["frame"] + 1)
         elif keycode == 263 and state["paused"]:  # Left arrow
             state["frame"] = max(0, state["frame"] - 1)
 

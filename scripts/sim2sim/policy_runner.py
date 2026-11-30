@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -379,14 +380,22 @@ class MuJoCoSim2SimRunner:
         self.target_quat_w = torch.tensor([self.spec.default_target_quat], dtype=torch.float32, device=self.device)
 
         # Phase I state: steady-state placement latch, pre-latch KPI snapshot, deadlock escape, static C4
-        self.rest_obj_z = float(self.spec.default_half_extents[2])
+        self.rest_obj_z = (
+            float(self.spec.default_obj_pos[2])
+            if self.spec.task_name in ("CarryBox", "PushBox", "KickBox", "SitChair")
+            else float(self.spec.default_half_extents[2])
+        )
         self.has_lifted_box: bool = False
         self.settle_counter: int = 0
         self.is_latched: bool = False
         self.latch_step: int = -1
         self.latched_q_pol = torch.zeros(1, 29, device=self.device)
         self.latched_q_bfs = torch.zeros(1, 29, device=self.device)
+        self.latched_target_q_pol = torch.zeros(1, 29, device=self.device)
+        self.latched_target_q_bfs = torch.zeros(1, 29, device=self.device)
         self.latched_start_cmd_bfs = torch.zeros(1, 36, device=self.device)
+        self.gen_plan_step: int = 0
+        self._replanned_prev_step: bool = False
         self.deadlock_counter: int = 0
         self.deadlock_escapes: int = 0
         self._snap_settle_counter: int = 0
@@ -459,6 +468,21 @@ class MuJoCoSim2SimRunner:
                 self.mj_model.actuator_forcerange[aid, 0] = -eff
                 self.mj_model.actuator_forcerange[aid, 1] = eff
 
+        # Precompute 3x3 object inertia tensor in `obj` local body frame for PhysX-isomorphic `angular_damping` (s^-1)
+        iq = np.asarray(self.mj_model.body_iquat[self.obj_body_id], dtype=np.float64)
+        iw, ix, iy, iz = iq[0], iq[1], iq[2], iq[3]
+        R_iq = np.array(
+            [
+                [1.0 - 2.0 * (iy * iy + iz * iz), 2.0 * (ix * iy - iz * iw), 2.0 * (ix * iz + iy * iw)],
+                [2.0 * (ix * iy + iz * iw), 1.0 - 2.0 * (ix * ix + iz * iz), 2.0 * (iy * iz - ix * iw)],
+                [2.0 * (ix * iz - iy * iw), 2.0 * (iy * iz + ix * iw), 1.0 - 2.0 * (ix * ix + iy * iy)],
+            ],
+            dtype=np.float64,
+        )
+        I_diag = np.asarray(self.mj_model.body_inertia[self.obj_body_id], dtype=np.float64)
+        self.obj_inertia_body_np = (R_iq * I_diag[None, :]) @ R_iq.T
+        self._torso_vel6_buf = np.zeros(6, dtype=np.float64)
+
     # ------------------------------------------------------------------
     # State Reading & Coordinate Conversions
     # ------------------------------------------------------------------
@@ -513,11 +537,15 @@ class MuJoCoSim2SimRunner:
 
         obj_pos_b, obj_quat_b = subtract_frame_transforms(anchor_pos_w, anchor_quat_w, obj_pos_w, obj_quat_w)
         obj_ori_6d = sugar_rot6d_from_quat(obj_quat_b)
+        mujoco.mj_objectVelocity(
+            self.mj_model, self.mj_data, mujoco.mjtObj.mjOBJ_BODY, self.torso_body_id, self._torso_vel6_buf, 1
+        )
 
         return {
             "root_pos_w": root_pos_w,
             "root_quat_w": root_quat_w,
             "base_ang_vel": base_ang_vel_b,
+            "torso_pitch_rate": float(self._torso_vel6_buf[1]),
             "q": q_pol,
             "qd": qd_pol,
             "joint_pos_rel": q_pol - self.tracker.default_joint_pos.unsqueeze(0),
@@ -621,7 +649,9 @@ class MuJoCoSim2SimRunner:
         ov_adr = self.obj_dof_adr
 
         # Custom object pose benchmarks must spawn the robot in nominal standing pose rather than clip[0]
-        use_clip_init = (self.clip is not None) and (self.mode == "replay" or custom_obj_pos is None)
+        use_clip_init = (self.clip is not None) and (
+            self.mode == "replay" or (custom_obj_pos is None and custom_obj_quat is None)
+        )
         if use_clip_init:
             assert self.clip is not None
             # Initialize from frame 0 of the loaded SUGAR reference clip
@@ -671,6 +701,7 @@ class MuJoCoSim2SimRunner:
             self.mj_data.qvel[ov_adr : ov_adr + 6] = 0.0
         if custom_obj_quat is not None:
             self.mj_data.qpos[o_adr + 3 : o_adr + 7] = np.asarray(custom_obj_quat, dtype=np.float64)
+            self.mj_data.qvel[ov_adr : ov_adr + 6] = 0.0
         if custom_target_pos is not None:
             t_pos = np.asarray(custom_target_pos, dtype=np.float64)
         if custom_target_quat is not None:
@@ -700,7 +731,11 @@ class MuJoCoSim2SimRunner:
         self.latch_step = -1
         self.latched_q_pol.zero_()
         self.latched_q_bfs.zero_()
+        self.latched_target_q_pol.zero_()
+        self.latched_target_q_bfs.zero_()
         self.latched_start_cmd_bfs.zero_()
+        self.gen_plan_step = 0
+        self._replanned_prev_step = False
         self.deadlock_counter = 0
         self.deadlock_escapes = 0
         self._snap_settle_counter = 0
@@ -714,7 +749,7 @@ class MuJoCoSim2SimRunner:
             box_yaw = float(np.arctan2(2.0 * (o_q[0] * o_q[3] + o_q[1] * o_q[2]), 1.0 - 2.0 * (o_q[2] ** 2 + o_q[3] ** 2)))
             ray = self.mj_data.qpos[o_adr : o_adr + 2] - self.mj_data.qpos[p_adr : p_adr + 2]
             ray_yaw = float(np.arctan2(ray[1], ray[0])) if np.linalg.norm(ray) > 1e-4 else 0.0
-            k_c4 = int(round((ray_yaw - box_yaw) / (0.5 * np.pi)))
+            k_c4 = int(math.floor((ray_yaw - box_yaw) / (0.5 * np.pi) + 0.5))
             d_yaw = k_c4 * 0.5 * np.pi
             self.c4_box_quat_mul = torch.tensor(
                 [[float(np.cos(0.5 * d_yaw)), 0.0, 0.0, float(np.sin(0.5 * d_yaw))]],
@@ -741,11 +776,13 @@ class MuJoCoSim2SimRunner:
             self._init_cmd_exec_hist(init_cmd_bfs)
             self._fill_generator_obs_buffer(st)
             self._run_generator_inference()
+            self.gen_plan_step = 0
             self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
             self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
             self.prev_exec_cmd_36 = self.current_cmd_36.clone()
         else:
             self.current_cmd_36 = self._get_replay_command(0)
+            self.current_cmd_36_bfs = self._get_clip_command_bfs(0)
             self.prev_exec_cmd_36 = self.current_cmd_36.clone()
 
         return st
@@ -767,12 +804,16 @@ class MuJoCoSim2SimRunner:
 
     def _single_generator_obs_frame(self, st: dict[str, Tensor]) -> dict[str, Tensor]:
         """Compute current single-frame inputs matching `MotionCommand._get_generator_obs`."""
+        tgt_q_w = (
+            quat_normalize(quat_mul(self.target_quat_w, self.c4_box_quat_mul))
+            if self.c4_box_quat_mul is not None
+            else self.target_quat_w
+        )
         t_pos_b, t_ori_b = subtract_frame_transforms(
-            st["anchor_pos_w"], st["anchor_quat_w"], self.target_pos_w, self.target_quat_w
+            st["anchor_pos_w"], st["anchor_quat_w"], self.target_pos_w, tgt_q_w
         )
         # Generator always expects 29-DoF joints in IsaacLab BFS order (`robot_joint_pos`)
-        pol_to_bfs = torch.argsort(self.bfs_to_pol_idx)
-        q_bfs = st["q"][:, pol_to_bfs]
+        q_bfs = st["q"][:, self.pol_to_bfs_idx]
         return {
             "obj_pos_b": st["obj_pos_b"],
             "obj_ori_b": st["obj_quat_b"],
@@ -831,6 +872,8 @@ class MuJoCoSim2SimRunner:
         self.sync_target_from_viewer_mocap()
         st = self._read_mujoco_tensors()
 
+        is_boundary_step = (self.step_count > 0) and self._replanned_prev_step
+        self._replanned_prev_step = False
         cmd_jump_rad = (
             float((self.current_cmd_36[0, :29] - self.prev_exec_cmd_36[0, :29]).norm().item())
             if self.step_count > 0
@@ -876,9 +919,8 @@ class MuJoCoSim2SimRunner:
                 )
                 self.mj_data.ctrl[self.pol_ctrl_ids] = tau
             if ang_damp > 0.0:
-                self.mj_data.qfrc_applied[ov_adr + 3 : ov_adr + 6] = (
-                    -ang_damp * self.mj_data.qvel[ov_adr + 3 : ov_adr + 6]
-                )
+                w_obj_b = self.mj_data.qvel[ov_adr + 3 : ov_adr + 6]
+                self.mj_data.qfrc_applied[ov_adr + 3 : ov_adr + 6] = -ang_damp * (self.obj_inertia_body_np @ w_obj_b)
             mujoco.mj_step(self.mj_model, self.mj_data)
 
         # 4. Advance step counter, rolling 5-step proprioception history & next reference command
@@ -937,45 +979,60 @@ class MuJoCoSim2SimRunner:
                 self._init_cmd_exec_hist(guide_cmd)
                 self._fill_generator_obs_buffer(st_next)
                 self._run_generator_inference()
+                self.gen_plan_step = self.step_count
                 self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
                 self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
 
             if self.is_latched:
-                # Smoothly ramp residual velocity/contact command to zero over 10 steps while holding steady posture
-                ramp = max(0.0, 1.0 - float(self.step_count - self.latch_step) / 10.0)
+                # Smoothly ramp residual velocity/contact to zero over 10 steps & recover upright stance if bent
+                dt_latch = float(self.step_count - self.latch_step)
+                ramp = max(0.0, 1.0 - dt_latch / 10.0)
+                u_posture = min(1.0, max(0.0, dt_latch / 25.0))
+                s_posture = 0.5 * (1.0 - math.cos(math.pi * u_posture))
+                q_pol_hold = (1.0 - s_posture) * self.latched_q_pol + s_posture * self.latched_target_q_pol
+                q_bfs_hold = (1.0 - s_posture) * self.latched_q_bfs + s_posture * self.latched_target_q_bfs
                 tail_cmd = self.latched_start_cmd_bfs[:, 29:].clone() * ramp
                 tail_cmd[:, 6] = 0.0
-                self.current_cmd_36 = torch.cat([self.latched_q_pol, tail_cmd], dim=-1)
-                self.current_cmd_36_bfs = torch.cat([self.latched_q_bfs, tail_cmd], dim=-1)
+                self.current_cmd_36 = torch.cat([q_pol_hold, tail_cmd], dim=-1)
+                self.current_cmd_36_bfs = torch.cat([q_bfs_hold, tail_cmd], dim=-1)
             elif not unlocked_this_step:
-                # M1.3: Four-condition physical steady-state latch (CarryBox placement completion)
+                # M1.3: Task-completion steady-state latch (avoids Catch-22 deadlock while recovering bent posture)
                 if self.enable_settle_latch and self.spec.task_name == "CarryBox":
                     contact_val = float(executed_cmd_36_bfs[0, 35].item())
                     proj_grav_z = float(st_next["project_gravity"][0, 2].item())
-                    base_w_norm = float(st_next["base_ang_vel"].norm(dim=-1).item())
+                    pel_z = float(st_next["root_pos_w"][0, 2].item())
                     cond_box = (
                         self.has_lifted_box
                         and (obj_z < self.rest_obj_z + 0.03)
-                        and (obj_speed < 0.04)
+                        and (obj_speed < 0.05)
                         and (goal_dist_xy < 0.32)
                     )
-                    cond_rel = contact_val < 0.20
+                    cond_rel = contact_val < 0.25
                     cond_rob = (
-                        (proj_grav_z < -0.965)
-                        and (base_w_norm < 0.20)
-                        and (st_next["max_ankle_z"] <= 0.068)
+                        (pel_z > 0.52)
+                        and (proj_grav_z < -0.45)
+                        and (st_next["max_ankle_z"] <= 0.085)
                     )
                     if cond_box and cond_rel and cond_rob:
                         self.settle_counter += 1
+                    elif cond_box:
+                        self.settle_counter = max(0, self.settle_counter - 1)
                     else:
                         self.settle_counter = 0
 
-                    if self.settle_counter >= 35:
+                    if self.settle_counter >= 15:
                         self.is_latched = True
                         self.latch_step = self.step_count
-                        # Bumpless transfer: freeze the just-executed steady reference command q_ref (zero step jump)
+                        # Bumpless transfer at t_latch, smoothly recovering to nominal stand if pelvis was bent
                         self.latched_q_pol = self.prev_exec_cmd_36[:, :29].clone()
                         self.latched_q_bfs = executed_cmd_36_bfs[:, :29].clone()
+                        if proj_grav_z > -0.92:
+                            q_def_pol = self.tracker.default_joint_pos.unsqueeze(0)
+                            self.latched_target_q_pol = q_def_pol.clone()
+                            self.latched_target_q_bfs = q_def_pol[:, self.pol_to_bfs_idx].clone()
+                        else:
+                            self.latched_target_q_pol = self.latched_q_pol.clone()
+                            self.latched_target_q_bfs = self.latched_q_bfs.clone()
                         self.latched_start_cmd_bfs = executed_cmd_36_bfs.clone()
 
                 # M1.3: KISS deadlock escape when stuck static pre-pickup for 3 blocks (60 steps)
@@ -995,6 +1052,7 @@ class MuJoCoSim2SimRunner:
                         self._init_cmd_exec_hist(guide_cmd)
                         self._fill_generator_obs_buffer(st_next)
                         self._run_generator_inference(old_tail_bfs=None)
+                        self.gen_plan_step = self.step_count
                         self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
                         self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
                         escaped_this_step = True
@@ -1005,7 +1063,7 @@ class MuJoCoSim2SimRunner:
                     self.current_cmd_36 = torch.cat([self.latched_q_pol, tail_cmd], dim=-1)
                     self.current_cmd_36_bfs = torch.cat([self.latched_q_bfs, tail_cmd], dim=-1)
                 elif not escaped_this_step:
-                    if self.step_count % self.generator_call_interval == 0:
+                    if (self.step_count - self.gen_plan_step) >= self.generator_call_interval:
                         old_tail_bfs: Tensor | None = None
                         if self.crossfade_steps > 0:
                             s0 = self.generator_call_interval
@@ -1013,11 +1071,14 @@ class MuJoCoSim2SimRunner:
                             if s1 > s0:
                                 old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
                         self._run_generator_inference(old_tail_bfs=old_tail_bfs)
-                    cmd_idx = self.step_count % self.generator_call_interval
+                        self.gen_plan_step = self.step_count
+                        self._replanned_prev_step = True
+                    cmd_idx = self.step_count - self.gen_plan_step
                     self.current_cmd_36 = self.gen_cmd_buffer[:, cmd_idx, :].clone()
                     self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, cmd_idx, :].clone()
         else:
             self.current_cmd_36 = self._get_replay_command(self.step_count)
+            self.current_cmd_36_bfs = self._get_clip_command_bfs(self.step_count)
 
         return {
             "step": float(self.step_count),
@@ -1029,8 +1090,9 @@ class MuJoCoSim2SimRunner:
             "goal_dist_xy_m": goal_dist_xy,
             "contact_cmd": float(self.current_cmd_36[0, 35].item()),
             "cmd_jump_rad": cmd_jump_rad,
+            "is_block_boundary": float(is_boundary_step),
             "qvel_norm": qvel_norm,
-            "pitch_rate_rads": float(st_next["base_ang_vel"][0, 1].item()),
+            "pitch_rate_rads": st_next["torso_pitch_rate"],
             "is_latched": float(self.is_latched),
             "has_lifted_box": float(self.has_lifted_box),
             "settled_xy_err_m": float(self.placement_err_xy_at_settle),

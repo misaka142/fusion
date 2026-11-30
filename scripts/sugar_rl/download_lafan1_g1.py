@@ -43,8 +43,10 @@ def _is_valid_csv(path: Path) -> bool:
     if not path.is_file() or path.stat().st_size == 0:
         return False
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        first_line = f.readline().strip()
-    return len(first_line.split(",")) == 36
+        lines = [ln.strip() for ln in f if ln.strip()]
+    if len(lines) < 2:
+        return False
+    return len(lines[0].split(",")) == 36 and len(lines[-1].split(",")) == 36
 
 
 def main() -> None:

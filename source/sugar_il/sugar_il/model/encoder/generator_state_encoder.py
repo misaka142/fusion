@@ -15,11 +15,13 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             feature_dim: int,
             use_last_action: bool,
             use_target: bool,
+            use_proprio: bool = False,
         ):
         super().__init__()
 
         self.use_last_action = use_last_action
         self.use_target = use_target
+        self.use_proprio = bool(use_proprio)
 
 
         # Create state_net to process robot arm and dexterous hand states
@@ -40,6 +42,15 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
                 nn.Linear(256, feature_dim),
                 nn.LayerNorm(feature_dim)
             )
+            if self.use_proprio:
+                self.proprio_state_net = nn.Sequential(
+                    nn.Linear(32, 256),
+                    nn.LayerNorm(256),
+                    nn.GELU(),
+                    nn.Dropout(0.1),
+                    nn.Linear(256, feature_dim),
+                    nn.LayerNorm(feature_dim)
+                )
         else:
             self.robot_state_net = nn.Sequential(
                 nn.Linear(32, 256),
@@ -93,6 +104,12 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
         target_state_feature = target_state_feature.reshape(B, T, target_state_feature.shape[-1])  # (B, T, feature_dim)
         return target_state_feature
 
+    def forward_proprio_state(self, proprio_state):
+        B, T = proprio_state.shape[:2]
+        proprio_state = proprio_state.reshape(B * T, -1)
+        proprio_feature = self.proprio_state_net(proprio_state)
+        return proprio_feature.reshape(B, T, proprio_feature.shape[-1])
+
 
     def forward(self, obs_dict, training=True):
         """
@@ -127,6 +144,7 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
                 ],dim=-1)
             )  # B, T, 32 -> B, T, 256
 
+        tokens = [obj_embedding, robot_embedding]
         if self.use_target:
             target_embedding = self.forward_target_state(
                 torch.cat([
@@ -134,22 +152,22 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
                     obs_dict['target_obj_ori_b'],  # B, T, 6
                 ],dim=-1)
             )  # B, T, 9 -> B, T, 256
+            tokens.append(target_embedding)
 
-            return torch.cat([
-                obj_embedding,
-                robot_embedding,
-                target_embedding
-            ],dim=1)
-        else:
-            return torch.cat([
-                obj_embedding,
-                robot_embedding,
-            ],dim=1)
+        if self.use_last_action and self.use_proprio:
+            proprio_embedding = self.forward_proprio_state(
+                torch.cat([
+                    obs_dict['joint_pos'],        # B, T, 29 (IsaacLab BFS order)
+                    obs_dict['project_gravity'],  # B, T, 3  (pelvis frame)
+                ], dim=-1)
+            )  # B, T, 32 -> B, T, 256
+            tokens.append(proprio_embedding)
+
+        return torch.cat(tokens, dim=1)
 
 
     @torch.no_grad()
     def output_shape(self):
-        if self.use_target:
-            return (1, self.shape_meta['obs']['n_obs_steps']*3, self.feature_dim), [self.shape_meta['obs']['n_obs_steps'], self.shape_meta['obs']['n_obs_steps'], self.shape_meta['obs']['n_obs_steps']]
-        else:
-            return (1, self.shape_meta['obs']['n_obs_steps']*2, self.feature_dim), [self.shape_meta['obs']['n_obs_steps'], self.shape_meta['obs']['n_obs_steps']]
+        t_obs = self.shape_meta['obs']['n_obs_steps']
+        n_parts = 2 + int(bool(self.use_target)) + int(bool(self.use_last_action and self.use_proprio))
+        return (1, t_obs * n_parts, self.feature_dim), [t_obs] * n_parts

@@ -107,6 +107,9 @@ class CrossAttention(nn.Module):
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
     ):
+        mask_key = prefix + 'masks'
+        if self.use_attn_mask and mask_key in state_dict and state_dict[mask_key].shape != self.masks.shape:
+            state_dict[mask_key] = self.masks.clone()
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -235,6 +238,7 @@ class TransformerForActionDiffusion(ModuleAttrMixin):
         p_drop_attn: float = 0.1,
         obs_part_length: List[int] = None,
         use_attn_mask: bool = True,
+        last_action_drop_prob: float = 0.1,
         ) -> None:
         super().__init__()
         
@@ -275,7 +279,7 @@ class TransformerForActionDiffusion(ModuleAttrMixin):
         self.action_horizon = action_horizon
         self.use_attn_mask = use_attn_mask
         self.obs_part_length = list(obs_part_length) if obs_part_length is not None else None
-        self.last_action_drop_prob = 0.1
+        self.last_action_drop_prob = float(last_action_drop_prob)
         
         # init
         self.apply(self._init_weights)

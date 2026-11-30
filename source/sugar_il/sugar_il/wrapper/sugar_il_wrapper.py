@@ -40,6 +40,7 @@ class GeneratorWrapper:
     def __init__(self, policy, cfg,
                 use_last_action: bool,
                 use_target: bool,
+                use_proprio: bool = False,
                 device: str = "cuda"):
 
         self.policy = policy
@@ -51,6 +52,7 @@ class GeneratorWrapper:
         self.action_dim = policy.action_dim
         self.use_last_action = use_last_action
         self.use_target = use_target
+        self.use_proprio = bool(use_proprio)
 
     
     @classmethod
@@ -79,6 +81,8 @@ class GeneratorWrapper:
         
         # Extract policy config
         policy_cfg = cfg.policy
+        use_proprio = bool(cfg.get("use_proprio", policy_cfg.get("use_proprio", False)))
+        last_action_drop_prob = policy_cfg.get("last_action_drop_prob", None)
         
         # Build shape_meta (需要包含obs和action)
         shape_meta = {
@@ -95,7 +99,8 @@ class GeneratorWrapper:
             shape_meta=shape_meta,
             feature_dim=policy_cfg.obs_encoder.feature_dim,
             use_last_action=use_last_action,
-            use_target=use_target
+            use_target=use_target,
+            use_proprio=use_proprio,
         )
         
         # Create noise scheduler matching training config (DDIMScheduler by default; backward-compatible with DDPMScheduler)
@@ -133,10 +138,14 @@ class GeneratorWrapper:
             n_head=policy_cfg.n_head,
             p_drop_attn=policy_cfg.p_drop_attn,
             use_attn_mask=policy_cfg.use_attn_mask,
+            use_proprio=use_proprio,
+            last_action_drop_prob=last_action_drop_prob,
         )
         
-        # Load model state dict
-        policy.load_state_dict(payload['state_dicts']['model'])
+        # Load model state dict (prefer EMA weights when trained with `use_ema=True`)
+        state_dicts = payload['state_dicts']
+        use_ema_ckpt = bool(cfg.get("training", {}).get("use_ema", False)) and ("ema_model" in state_dicts)
+        policy.load_state_dict(state_dicts['ema_model'] if use_ema_ckpt else state_dicts['model'])
         
         policy.eval()
         policy.to(device)
@@ -145,11 +154,12 @@ class GeneratorWrapper:
         print(f"  n_obs_steps: {cfg.n_obs_steps}")
         print(f"  n_action_steps: {cfg.n_action_steps}")
         print(f"  horizon: {cfg.n_obs_steps + cfg.n_action_steps - 1}")
-        print(f"  action_dim: {policy.action_dim}")
+        print(f"  action_dim: {policy.action_dim} | use_proprio: {use_proprio} | ema: {use_ema_ckpt}")
         
         return cls(policy, cfg, 
                    use_last_action=use_last_action,
                    use_target=use_target,
+                   use_proprio=use_proprio,
                    device = device)
     
     @staticmethod
@@ -258,6 +268,9 @@ class GeneratorWrapper:
 
         if self.use_last_action:
             obs_dict['last_action'] = obs.last_command[:,::DOWNSAMPLE_RATE]
+            if self.use_proprio:
+                obs_dict['joint_pos'] = obs.joint_pos[:,::DOWNSAMPLE_RATE]
+                obs_dict['project_gravity'] = obs.project_gravity[:,::DOWNSAMPLE_RATE]
         else:
             obs_dict['joint_pos'] = obs.joint_pos[:,::DOWNSAMPLE_RATE]
             obs_dict['project_gravity'] = obs.project_gravity[:,::DOWNSAMPLE_RATE]

@@ -83,24 +83,24 @@ _G1_CAD_INERTIALS: dict[str, tuple[float, tuple[float, float, float], tuple[floa
     "right_ankle_roll_link": (0.608, (0.026505, 0.0, -0.016425), (0.000481092, 0.728482, 0.000618967, 0.685065), (0.00167218, 0.0016161, 0.000217621)),
     "waist_yaw_link": (0.214, (0.003494, 0.000233, 0.018034), (0.289697, 0.591001, -0.337795, 0.672821), (0.000163531, 0.000107714, 0.000102205)),
     "waist_roll_link": (0.086, (0.0, 2.3e-05, 0.0), (0.5, 0.5, -0.5, 0.5), (8.245e-06, 7.079e-06, 6.339e-06)),
-    "torso_link": (7.818, (0.00203158, 0.000339683, 0.184568), (0.999803, -6.03319e-05, 0.0198256, 0.00131986), (0.121847, 0.109825, 0.0273735)),
-    "head_link": (1.036, (0.0001, 0.0001, 0.0001), (1.0, 0.0, 0.0, 0.0), (0.004, 0.004, 0.002)),
+    "torso_link": (6.78, (0.000931, 0.000346, 0.15082), (0.026419, 0.001432, -0.99965, 0.000443), (0.0591438, 0.04701392, 0.02555828)),
+    "head_link": (1.036, (0.005267, 0.000299, 0.449869), (0.715727, -0.011208, 0.010345, -0.698214), (0.00418528, 0.00408711, 0.00180579)),
     "left_shoulder_pitch_link": (0.718, (0.0, 0.035892, -0.011628), (0.654152, 0.0130458, -0.326267, 0.68225), (0.000465864, 0.000432842, 0.000406394)),
     "left_shoulder_roll_link": (0.643, (-0.000227, 0.00727, -0.063243), (0.701256, -0.0196223, -0.00710317, 0.712604), (0.000691311, 0.000618011, 0.000388977)),
     "left_shoulder_yaw_link": (0.734, (0.010773, -0.002949, -0.072009), (0.716879, -0.0964829, -0.0679942, 0.687134), (0.00106187, 0.00103217, 0.000400661)),
     "left_elbow_link": (0.6, (0.064956, 0.004454, -0.010062), (0.541765, 0.636132, 0.388821, 0.388129), (0.000443035, 0.000421612, 0.000259353)),
     "left_wrist_roll_link": (0.085445, (0.0171394, 0.000537591, 4.8864e-07), (0.575338, 0.411667, -0.574906, 0.411094), (5.48211e-05, 4.96646e-05, 3.57798e-05)),
     "left_wrist_pitch_link": (0.48405, (0.0229999, -0.00111685, -0.00111658), (0.249998, 0.661363, 0.293036, 0.643608), (0.000430353, 0.000429873, 0.000164648)),
-    "left_wrist_yaw_link": (0.254576, (0.0708244, 0.000191745, 0.00161742), (0.510571, 0.526295, 0.468078, 0.493188), (0.000646113, 0.000559993, 0.000147566)),
-    "left_rubber_hand": (0.175, (0.055, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.00015, 0.00015, 0.00010)),
+    "left_wrist_yaw_link": (0.084576, (0.022004, 0.000495, 0.000539), (0.121337, 0.682761, 0.707713, 0.135119), (5.976e-05, 5.098e-05, 3.757e-05)),
+    "left_rubber_hand": (0.170, (0.053613, -0.002959, 0.002154), (0.552264, -0.538123, -0.464597, 0.435405), (0.00028849, 0.00021882, 9.399e-05)),
     "right_shoulder_pitch_link": (0.718, (0.0, -0.035892, -0.011628), (0.68225, -0.326267, 0.0130458, 0.654152), (0.000465864, 0.000432842, 0.000406394)),
     "right_shoulder_roll_link": (0.643, (-0.000227, -0.00727, -0.063243), (0.712604, -0.00710317, -0.0196223, 0.701256), (0.000691311, 0.000618011, 0.000388977)),
     "right_shoulder_yaw_link": (0.734, (0.010773, 0.002949, -0.072009), (0.687134, -0.0679942, -0.0964829, 0.716879), (0.00106187, 0.00103217, 0.000400661)),
     "right_elbow_link": (0.6, (0.064956, -0.004454, -0.010062), (0.388129, 0.388821, 0.636132, 0.541765), (0.000443035, 0.000421612, 0.000259353)),
     "right_wrist_roll_link": (0.085445, (0.0171394, -0.000537591, 4.8864e-07), (0.411667, 0.575338, -0.411094, 0.574906), (5.48211e-05, 4.96646e-05, 3.57798e-05)),
     "right_wrist_pitch_link": (0.48405, (0.0229999, 0.00111685, -0.00111658), (0.643608, 0.293036, 0.661363, 0.249998), (0.000430353, 0.000429873, 0.000164648)),
-    "right_wrist_yaw_link": (0.254576, (0.0708244, -0.000191745, 0.00161742), (0.493188, 0.468078, 0.526295, 0.510571), (0.000646113, 0.000559993, 0.000147566)),
-    "right_rubber_hand": (0.175, (0.055, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.00015, 0.00015, 0.00010)),
+    "right_wrist_yaw_link": (0.084576, (0.022004, -0.000495, 0.000539), (0.682761, 0.121337, -0.135119, -0.707713), (5.976e-05, 5.098e-05, 3.757e-05)),
+    "right_rubber_hand": (0.170, (0.053613, 0.002959, 0.002154), (0.435405, -0.464597, -0.538123, 0.552264), (0.00028849, 0.00021882, 9.399e-05)),
 }
 
 _G1_MESH_FILES: dict[str, str] = {
@@ -697,8 +697,9 @@ def _add_object_collision_and_visual(
     half_ext: np.ndarray,
     visual_mesh_name: str | None,
     is_ghost: bool = False,
-) -> None:
+) -> list[str]:
     """Populate collision/visual geoms for `obj` (physical) or `target_vis` (ghost mocap marker)."""
+    col_geom_names: list[str] = []
     rgba_str = "0.18 0.88 0.38 0.32" if is_ghost else _fmt_vec(spec.rgba)
     col_kwargs = (
         {"contype": "0", "conaffinity": "0", "mass": "0"}
@@ -709,6 +710,13 @@ def _add_object_collision_and_visual(
             "friction": _fmt_vec(spec.friction),
         }
     )
+
+    def _col_name(tag: str) -> dict[str, str]:
+        if is_ghost:
+            return {}
+        gname = f"obj_col_{tag}"
+        col_geom_names.append(gname)
+        return {"name": gname}
 
     if visual_mesh_name is not None:
         ET.SubElement(
@@ -726,7 +734,7 @@ def _add_object_collision_and_visual(
     cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
 
     if is_ghost and visual_mesh_name is not None:
-        return
+        return col_geom_names
 
     # When visual mesh is present, hide primitive collision proxies (alpha=0) so visuals stay crisp
     prim_rgba = rgba_str if visual_mesh_name is None else "0.5 0.5 0.5 0.0"
@@ -739,6 +747,7 @@ def _add_object_collision_and_visual(
                 type="mesh",
                 mesh=visual_mesh_name,
                 rgba=prim_rgba,
+                **_col_name("hull"),
                 **({"mass": f"{spec.object_mass:.6g}"} if not is_ghost else {}),
                 **col_kwargs,
             )
@@ -750,6 +759,7 @@ def _add_object_collision_and_visual(
                 pos=_fmt_vec((cx, cy, cz)),
                 size=_fmt_vec((hx, hy, hz)),
                 rgba=prim_rgba,
+                **_col_name("box"),
                 **({"mass": f"{spec.object_mass:.6g}"} if not is_ghost else {}),
                 **col_kwargs,
             )
@@ -766,6 +776,7 @@ def _add_object_collision_and_visual(
             pos=_fmt_vec((cx, cy, body_z)),
             size=_fmt_vec((radius, body_hz)),
             rgba=prim_rgba,
+            **_col_name("bottle_body"),
             **({"mass": f"{spec.object_mass * 0.85:.6g}"} if not is_ghost else {}),
             **col_kwargs,
         )
@@ -776,6 +787,7 @@ def _add_object_collision_and_visual(
             pos=_fmt_vec((cx, cy, neck_z)),
             size=_fmt_vec((radius * 0.42, neck_hz)),
             rgba=prim_rgba,
+            **_col_name("bottle_neck"),
             **({"mass": f"{spec.object_mass * 0.15:.6g}"} if not is_ghost else {}),
             **col_kwargs,
         )
@@ -798,6 +810,7 @@ def _add_object_collision_and_visual(
             pos=_fmt_vec((cx, cy, seat_z)),
             size=_fmt_vec((hx * 0.95, hy * 0.95, seat_thick)),
             rgba=prim_rgba,
+            **_col_name("chair_seat"),
             **({"mass": f"{spec.object_mass * 0.45:.6g}"} if not is_ghost else {}),
             **col_kwargs,
         )
@@ -807,11 +820,13 @@ def _add_object_collision_and_visual(
             pos=_fmt_vec((cx - hx * 0.85, cy, back_z)),
             size=_fmt_vec((back_thick, hy * 0.92, back_hz)),
             rgba=prim_rgba,
+            **_col_name("chair_back"),
             **({"mass": f"{spec.object_mass * 0.25:.6g}"} if not is_ghost else {}),
             **col_kwargs,
         )
         # 4 chair legs
         leg_r = max(0.02, 0.12 * min(hx, hy))
+        leg_idx = 0
         for sx in (-1.0, 1.0):
             for sy in (-1.0, 1.0):
                 ET.SubElement(
@@ -819,11 +834,14 @@ def _add_object_collision_and_visual(
                     pos=_fmt_vec((cx + sx * (hx * 0.80), cy + sy * (hy * 0.80), leg_z)),
                     size=_fmt_vec((leg_r, leg_r, leg_hz)),
                     rgba=prim_rgba,
+                    **_col_name(f"chair_leg_{leg_idx}"),
                     **({"mass": f"{spec.object_mass * 0.075:.6g}"} if not is_ghost else {}),
                     **col_kwargs,
                 )
+                leg_idx += 1
     else:
         raise ValueError(f"Unsupported object_subdir: {spec.object_subdir}")
+    return col_geom_names
 
 
 def build_mujoco_scene_xml(
@@ -862,10 +880,11 @@ def build_mujoco_scene_xml(
         }
         if mass_override is not None:
             spec_updates["object_mass"] = float(mass_override)
-        if spec.task_name == "CarryBox":
+        if spec.task_name != "StandBottle":
             rest_z = float(obj_half_ext[2] - obj_center[2])
             spec_updates["default_obj_pos"] = (spec.default_obj_pos[0], spec.default_obj_pos[1], rest_z)
-            spec_updates["default_target_pos"] = (spec.default_target_pos[0], spec.default_target_pos[1], rest_z)
+            if spec.task_name in ("CarryBox", "PushBox", "KickBox", "SitChair"):
+                spec_updates["default_target_pos"] = (spec.default_target_pos[0], spec.default_target_pos[1], rest_z)
         spec = replace(spec, **spec_updates)
 
     mj_el = ET.Element("mujoco", model=f"sugar_g1_{spec.task_name.lower()}_sim2sim")
@@ -949,9 +968,15 @@ def build_mujoco_scene_xml(
         "freejoint",
         name="obj_freejoint",
     )
-    _add_object_collision_and_visual(
+    obj_col_geoms = _add_object_collision_and_visual(
         obj_body, spec, obj_center, obj_half_ext, vis_obj_mesh_name, is_ghost=False
     )
+    # Align object-vs-floor friction with IsaacLab `friction_combine_mode="multiply"` (`floor=1.0 * obj=spec.friction`)
+    # without lowering rubber-hand-vs-object grip (`max(1.2, spec.friction[0]) = 1.2`)
+    mu_s, mu_t, mu_r = float(spec.friction[0]), float(spec.friction[1]), float(spec.friction[2])
+    pair_fric_str = _fmt_vec((mu_s, mu_s, mu_t, mu_r, mu_r))
+    for gname in obj_col_geoms:
+        ET.SubElement(contact_el, "pair", geom1="floor", geom2=gname, condim="3", friction=pair_fric_str)
 
     # Draggable semi-transparent green target pose marker (`target_vis`, mocap=true)
     target_body = ET.SubElement(

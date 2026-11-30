@@ -23,6 +23,8 @@ class Generator(ModuleAttrMixin):
             n_head=8,
             p_drop_attn=0.1,
             use_attn_mask=False,
+            use_proprio: bool = False,
+            last_action_drop_prob: float = None,
             start_ckpt_path=None,
             # parameters passed to step
             **kwargs):
@@ -37,6 +39,11 @@ class Generator(ModuleAttrMixin):
         obs_shape, obs_part_length = obs_encoder.output_shape()
         n_emb = obs_shape[-1]
         obs_tokens = obs_shape[-2]
+        eff_drop_prob = (
+            float(last_action_drop_prob)
+            if last_action_drop_prob is not None
+            else (0.25 if bool(use_proprio) else 0.1)
+        )
         
         model = TransformerForActionDiffusion(
             input_dim=action_dim,
@@ -48,7 +55,8 @@ class Generator(ModuleAttrMixin):
             max_cond_tokens=obs_tokens+1, # obs tokens + 1 token for time
             p_drop_attn=p_drop_attn,
             obs_part_length=obs_part_length,
-            use_attn_mask=use_attn_mask
+            use_attn_mask=use_attn_mask,
+            last_action_drop_prob=eff_drop_prob,
         )
 
         self.obs_encoder = obs_encoder
@@ -57,6 +65,7 @@ class Generator(ModuleAttrMixin):
         self.normalizer = LinearNormalizer()
         self.action_dim = action_dim
         self.action_horizon = action_horizon
+        self.use_proprio = bool(use_proprio)
         self.start_ckpt_path = start_ckpt_path
         self.kwargs = kwargs
 

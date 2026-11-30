@@ -155,7 +155,10 @@ def _save_dummy_legacy_rsl_tracker(path: Path) -> Path:
 
 
 def _save_dummy_generator_ckpt(
-    path: Path, use_target: bool = True, scheduler_target: str = "diffusers.DDIMScheduler"
+    path: Path,
+    use_target: bool = True,
+    scheduler_target: str = "diffusers.DDIMScheduler",
+    use_proprio: bool = False,
 ) -> Path:
     n_obs_steps = 1
     n_action_steps = 8
@@ -165,7 +168,7 @@ def _save_dummy_generator_ckpt(
         "action": {"shape": [36], "horizon": horizon},
     }
     obs_enc = GeneratorStateObsEncoder(
-        shape_meta=shape_meta, feature_dim=64, use_last_action=True, use_target=use_target
+        shape_meta=shape_meta, feature_dim=64, use_last_action=True, use_target=use_target, use_proprio=use_proprio
     )
     if "DDPMScheduler" in scheduler_target:
         sched = DDPMScheduler(
@@ -196,9 +199,10 @@ def _save_dummy_generator_ckpt(
         n_head=4,
         p_drop_attn=0.0,
         use_attn_mask=True,
+        use_proprio=use_proprio,
     )
     # Initialize identity normalizers for all expected keys
-    obs_keys = ["obj_pos_b", "obj_ori_b", "last_action"]
+    obs_keys = ["obj_pos_b", "obj_ori_b", "last_action", "joint_pos", "project_gravity"]
     if use_target:
         obs_keys.extend(["target_obj_pos_b", "target_obj_ori_b"])
     for k in obs_keys:
@@ -214,6 +218,9 @@ def _save_dummy_generator_ckpt(
         },
         "action": torch.randn(4, horizon, 36),
     }
+    if use_proprio:
+        dummy_batch["obs"]["joint_pos"] = torch.randn(4, n_obs_steps, 29)
+        dummy_batch["obs"]["project_gravity"] = torch.randn(4, n_obs_steps, 3)
     if use_target:
         dummy_batch["obs"]["target_obj_pos_b"] = torch.randn(4, n_obs_steps, 3)
         dummy_batch["obs"]["target_obj_ori_b"] = torch.randn(4, n_obs_steps, 6)
@@ -228,6 +235,7 @@ def _save_dummy_generator_ckpt(
             "n_action_steps": n_action_steps,
             "use_target": use_target,
             "use_last_action": True,
+            "use_proprio": use_proprio,
             "policy": {
                 "shape_meta": shape_meta,
                 "obs_encoder": {"feature_dim": 64},
@@ -788,8 +796,43 @@ def test_7_phase0_to_phase2_fixes_verification(tmp_path: Path) -> None:
     info_l = runner.step()
     assert info_l["is_latched"] > 0.5, f"Expected Phase I steady-state latch to engage! settle_counter={runner.settle_counter}"
     runner.mj_data.mocap_pos[runner.target_mocap_id] = np.array([2.50, 0.0, 0.17])
+    # Set distinct buffer values at index 1 vs `(step_count+1)%20` to verify `gen_plan_step` never skips frames!
+    ramp_buf = torch.arange(36, dtype=torch.float32).view(1, 36, 1).expand(1, 36, 36).clone()
+    runner.generator.predict = lambda obs: ramp_buf.clone()
     info_u = runner.step()
     assert info_u["is_latched"] < 0.5, "Expected latch to unlock when target dragged > 0.38m away!"
+    assert abs(float(runner.current_cmd_36_bfs[0, 0].item()) - 0.0) < 1e-5
+    runner.step()
+    assert abs(float(runner.current_cmd_36_bfs[0, 0].item()) - 1.0) < 1e-5, "Unlock replanning jumped past frame 1!"
+
+    # Verify inertia-scaled object `angular_damping` on PickBottle (`|tau| = 0.2 * I * 1.0 < 0.01 N*m`) & 86D proprio autonomous run
+    gen86_ckpt = _save_dummy_generator_ckpt(tmp_dir / "gen86.ckpt", use_target=True, use_proprio=True)
+    runner_86 = MuJoCoSim2SimRunner(
+        task_name="CarryBox",
+        tracker_ckpt=trk_pt,
+        mode="autonomous",
+        generator_ckpt=gen86_ckpt,
+        motion_folder=ds_dir,
+        device="cpu",
+    )
+    assert runner_86.generator.use_proprio
+    runner_86.reset(custom_obj_pos=(1.10, 0.0, 0.17), custom_target_pos=(1.80, 0.0, 0.17))
+    for _ in range(5):
+        info_86 = runner_86.step()
+    assert np.isfinite(info_86["pelvis_z"])
+
+    runner_bot = MuJoCoSim2SimRunner(
+        task_name="PickBottle",
+        tracker_ckpt=trk_pt,
+        mode="replay",
+        motion_folder=ds_dir,
+        device="cpu",
+    )
+    runner_bot.reset()
+    runner_bot.mj_data.qvel[runner_bot.obj_dof_adr + 3 : runner_bot.obj_dof_adr + 6] = np.array([1.0, 0.0, 1.0])
+    runner_bot.step()
+    tau_damp = np.abs(runner_bot.mj_data.qfrc_applied[runner_bot.obj_dof_adr + 3 : runner_bot.obj_dof_adr + 6]).max()
+    assert tau_damp < 0.01, f"Bottle angular damping not scaled by inertia! got max tau={tau_damp}"
 
     # 3) M2.1 & M2.2: Terminal physics gate, HER relabel, zero_pad_vel, prepend_stand_start & union normalizer
     T_50 = 25
@@ -842,10 +885,10 @@ def test_7_phase0_to_phase2_fixes_verification(tmp_path: Path) -> None:
     assert e_good is not None and sp and ep
     # Check HER updated target_obj_pos_b to actual final obj_pos_w - anchor_pos_w = (1.0, 0.2, -0.73)
     assert np.allclose(e_good["target_obj_pos_b"][-1], np.array([1.0, 0.2, -0.73]), atol=1e-5)
-    # Check prepend_stand_start starts with v=0 in last_action[0] and zero_pad_vel zeroes action[-7:, 29:36]
+    # Check prepend_stand_start starts with v=0 in last_action[0] and zero_pad_vel zeroes action[-10:, 29:36]
     assert np.allclose(e_good["last_action"][0, 29:36], 0.0, atol=1e-6)
-    assert np.allclose(e_good["action"][-7:, 29:36], 0.0, atol=1e-6)
-    assert np.allclose(e_good["last_action"][-6:, 29:36], 0.0, atol=1e-6)
+    assert np.allclose(e_good["action"][-10:, 29:36], 0.0, atol=1e-6)
+    assert np.allclose(e_good["last_action"][-9:, 29:36], 0.0, atol=1e-6)
 
     norm_out = tmp_dir / "union_normalizer.pkl"
     union_n = export_union_normalizer(e_good, gen_ckpt, norm_out)

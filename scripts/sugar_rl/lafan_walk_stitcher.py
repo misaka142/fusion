@@ -1199,6 +1199,36 @@ def stitch_scurve_walk_to_omni_clip(
                 if float(dists.min()) < 0.050:
                     continue
 
+                # CoM margin & short-window grounded foot anti-skating across BOTH S-curve blend seams
+                seam1_s = max(0, len(seg1.pos_w) - 1)
+                seam1_e = min(len(bpos_pre), len(pre1_pos) + 1)
+                seam2_s = max(0, len(pre_pos) - blend_frames - 1)
+                for s_a, s_b in ((seam1_s, seam1_e), (seam2_s, len(bpos_pre))):
+                    if s_b > s_a:
+                        sm = com_to_ankle_margin(
+                            bpos_pre[s_a:s_b, pelvis_idx, :2],
+                            bpos_pre[s_a:s_b, torso_idx, :2],
+                            bpos_pre[s_a:s_b, la_idx, :2],
+                            bpos_pre[s_a:s_b, ra_idx, :2],
+                        )
+                        if float(sm.max()) > 0.145:
+                            break
+                else:
+                    skate_bad = False
+                    for f_idx in (la_idx, ra_idx):
+                        f_pos = bpos_pre[:, f_idx, :]
+                        for t_s in range(0, max(0, len(f_pos) - 12)):
+                            if np.all(f_pos[t_s : t_s + 13, 2] <= 0.044):
+                                if float(np.linalg.norm(f_pos[t_s + 12, :2] - f_pos[t_s, :2])) > 0.026:
+                                    skate_bad = True
+                                    break
+                        if skate_bad:
+                            break
+                    if skate_bad:
+                        continue
+                if s_b > s_a and float(sm.max()) > 0.145:
+                    continue
+
                 # Recompute full unified FK & velocities
                 full_pos = np.concatenate([pre_pos, omni_pos], axis=0)
                 full_q = np.concatenate([pre_q, omni_q_bfs], axis=0)
@@ -1238,7 +1268,9 @@ def stitch_scurve_walk_to_omni_clip(
                     "meta": {
                         "scurve": True,
                         "lafan_source": f"{seg1.source_name}+{seg2.source_name}",
-                        "lafan_frames_50hz": int(len(pre_pos)),
+                        "lafan_frames_50hz": int(len(pre_pos) - blend_frames),
+                        "total_pre_frames_50hz": int(len(pre_pos)),
+                        "seam1_range_50hz": [int(len(seg1.pos_w)), int(len(pre1_pos))],
                         "blend_frames_50hz": int(blend_frames),
                         "start_dist_m": round(d0, 3),
                         "oblique_angle_deg": round(oblique_deg, 2),

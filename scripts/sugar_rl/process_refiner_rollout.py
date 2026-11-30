@@ -224,6 +224,9 @@ def main():
                 if 'obj_pos_b' in d.files and 'target_obj_pos_b' in d.files:
                     err = float(np.linalg.norm(d['obj_pos_b'][-1] - d['target_obj_pos_b'][-1]))
                     final_errs.append(err)
+                elif args.max_final_obj_err is not None:
+                    print(f"[Warn] Skipping `{p}` missing `obj_pos_b` / `target_obj_pos_b` under `--max_final_obj_err`.")
+                    continue
                 else:
                     err = 0.0
             if args.max_final_obj_err is None or err < args.max_final_obj_err:

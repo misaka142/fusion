@@ -31,3 +31,4 @@ dataset:
   val_ratio: 0.05
   use_last_action: ${use_last_action}
   use_target: ${use_target}
+  use_proprio: ${use_proprio}

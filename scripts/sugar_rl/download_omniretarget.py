@@ -96,10 +96,17 @@ def main() -> None:
             _download_file(f"{HF_BASE_URL}/{rel}", dst)
 
     # 2. Fetch and extract robot-object.zip if needed
-    if npz_dir.is_dir() and any(npz_dir.glob("*.npz")):
-        print(f"[Skip] Found existing extracted trajectories in {npz_dir}")
+    zip_cached = cache_root / "robot-object.zip"
+    existing_npz_count = len(list(npz_dir.glob("*.npz"))) if npz_dir.is_dir() else 0
+    expected_npz_count = 0
+    if zip_cached.is_file() and zipfile.is_zipfile(zip_cached):
+        with zipfile.ZipFile(zip_cached, "r") as zf_chk:
+            expected_npz_count = sum(1 for info in zf_chk.infolist() if info.filename.endswith(".npz"))
+
+    min_required = expected_npz_count if expected_npz_count > 0 else 300
+    if existing_npz_count >= min_required:
+        print(f"[Skip] Found existing extracted trajectories in {npz_dir} ({existing_npz_count} .npz)")
     else:
-        zip_cached = cache_root / "robot-object.zip"
         if zip_cached.is_file() and not zipfile.is_zipfile(zip_cached):
             print(f"[Warn] Removing corrupted cached zip: {zip_cached}", flush=True)
             zip_cached.unlink()

@@ -19,6 +19,7 @@ past_action_visible: False
 keypoint_visible_rate: 1.0
 obs_as_cond: True
 use_last_action: True
+use_proprio: False
 use_target: null
 supports_stand_start: False
 num_epochs: null
@@ -49,6 +50,7 @@ policy:
     feature_dim: 256
     use_last_action: ${use_last_action}
     use_target: ${use_target}
+    use_proprio: ${use_proprio}
 
 
   num_inference_steps: 16
@@ -56,7 +58,18 @@ policy:
   n_head: 8
   p_drop_attn: 0.1
   use_attn_mask: True
+  use_proprio: ${use_proprio}
+  last_action_drop_prob: null
   start_ckpt_path: null
+
+
+ema:
+  _target_: sugar_il.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
 
 
 dataloader:
