@@ -125,6 +125,65 @@ class MotionLoader:
             self.obj_ang_vel[i, :t] = torch.tensor(object_data["obj_ang_vel"], dtype=torch.float32, device=device)[:t]
 
             self.contact_label[i,:t] = torch.tensor(contact_label_list[i][:t],dtype=torch.bool, device=device)
+
+    def append_synthetic_stand_motions(
+        self,
+        num_stand: int,
+        stand_frames: int,
+        q_stand_bfs: torch.Tensor,
+        tracked_pos_w: torch.Tensor,
+        tracked_quat_w: torch.Tensor,
+        obj_pos_samples: torch.Tensor,
+        obj_quat_samples: torch.Tensor,
+    ) -> None:
+        """Append zero-velocity upright standing clips in-memory so Tracker learns ankle-balanced static stance."""
+        if num_stand <= 0:
+            return
+        dev = self.joint_pos.device
+        max_t = int(self.joint_pos.shape[1])
+        t_len = min(int(stand_frames), max_t)
+        dof = int(self.joint_pos.shape[2])
+
+        jp = torch.zeros((num_stand, max_t, dof), dtype=torch.float32, device=dev)
+        jp[:, :t_len] = q_stand_bfs.to(device=dev, dtype=torch.float32).view(1, 1, dof)
+        jv = torch.zeros_like(jp)
+
+        bp = torch.zeros((num_stand, max_t, self._body_pos_w.shape[2], 3), dtype=torch.float32, device=dev)
+        bq = torch.zeros((num_stand, max_t, self._body_quat_w.shape[2], 4), dtype=torch.float32, device=dev)
+        bq[..., 0] = 1.0
+        bv = torch.zeros_like(bp)
+        bw = torch.zeros_like(bp)
+
+        if bp.shape[2] == len(self._body_indexes):
+            bp[:, :t_len] = tracked_pos_w.to(device=dev, dtype=torch.float32).view(1, 1, -1, 3)
+            bq[:, :t_len] = tracked_quat_w.to(device=dev, dtype=torch.float32).view(1, 1, -1, 4)
+        else:
+            bp[:, :t_len, self._body_indexes] = tracked_pos_w.to(device=dev, dtype=torch.float32).view(1, 1, -1, 3)
+            bq[:, :t_len, self._body_indexes] = tracked_quat_w.to(device=dev, dtype=torch.float32).view(1, 1, -1, 4)
+
+        op = torch.zeros((num_stand, max_t, 3), dtype=torch.float32, device=dev)
+        oq = torch.zeros((num_stand, max_t, 4), dtype=torch.float32, device=dev)
+        oq[..., 0] = 1.0
+        op[:, :t_len] = obj_pos_samples.to(device=dev, dtype=torch.float32).view(num_stand, 1, 3)
+        oq[:, :t_len] = obj_quat_samples.to(device=dev, dtype=torch.float32).view(num_stand, 1, 4)
+        ov = torch.zeros_like(op)
+        ow = torch.zeros_like(op)
+        cl = torch.zeros((num_stand, max_t), dtype=torch.bool, device=dev)
+        t_lens = torch.full((num_stand,), t_len, dtype=torch.int64, device=dev)
+
+        self.joint_pos = torch.cat([self.joint_pos, jp], dim=0)
+        self.joint_vel = torch.cat([self.joint_vel, jv], dim=0)
+        self._body_pos_w = torch.cat([self._body_pos_w, bp], dim=0)
+        self._body_quat_w = torch.cat([self._body_quat_w, bq], dim=0)
+        self._body_lin_vel_w = torch.cat([self._body_lin_vel_w, bv], dim=0)
+        self._body_ang_vel_w = torch.cat([self._body_ang_vel_w, bw], dim=0)
+        self.obj_pos = torch.cat([self.obj_pos, op], dim=0)
+        self.obj_quat = torch.cat([self.obj_quat, oq], dim=0)
+        self.obj_lin_vel = torch.cat([self.obj_lin_vel, ov], dim=0)
+        self.obj_ang_vel = torch.cat([self.obj_ang_vel, ow], dim=0)
+        self.contact_label = torch.cat([self.contact_label, cl], dim=0)
+        self.time_step_total_permotion = torch.cat([self.time_step_total_permotion, t_lens], dim=0)
+        self.num_motion = int(self.joint_pos.shape[0])
             
             
     @property
@@ -233,6 +292,61 @@ class MotionCommand(CommandTerm):
             assert not ((self.teacher_motion.time_step_total_permotion - self.motion.time_step_total_permotion).abs() > 2.0).any(), print('teacher motion is not aligned with student motion!!!!!!!!!')
         else:
             self.teacher_motion = None
+
+        stand_ratio = float(getattr(self.cfg, "stand_still_ratio", 0.0) or 0.0)
+        if stand_ratio > 0.0 and not (self.cfg.rollout_traj or self.cfg.eval_mode):
+            from sugar_rl.supermimic.urdf_kinematics import FastTreeKinematics
+
+            m0 = int(self.motion.num_motion)
+            n_stand = max(2, int(round(m0 * stand_ratio / max(0.05, 1.0 - stand_ratio))))
+            fk_tmp = FastTreeKinematics(
+                env_joint_names=list(self.robot.joint_names), device=torch.device(self.device)
+            )
+            q_stand = self.robot.data.default_joint_pos[0].to(device=self.device, dtype=torch.float32)
+            r_pos0 = torch.tensor([[0.0, 0.0, 0.752]], dtype=torch.float32, device=self.device)
+            r_quat0 = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=self.device)
+            z3 = torch.zeros((1, 3), dtype=torch.float32, device=self.device)
+            z29 = torch.zeros((1, 29), dtype=torch.float32, device=self.device)
+            fk_stand = fk_tmp(r_pos0, r_quat0, q_stand.unsqueeze(0), z3, z3, z29, with_quat=True)
+            # Align pelvis Z so bilateral ankle_roll_link centers rest at exact ground contact height (0.0303m)
+            ankle_z = float(fk_stand.tracked_pos_w[0, [3, 6], 2].mean().item())
+            dz_pel = 0.0303 - ankle_z
+            t_pos_w = fk_stand.tracked_pos_w[0].clone()
+            t_pos_w[:, 2] += dz_pel
+            t_quat_w = fk_stand.tracked_quat_w[0].clone()
+
+            end_idx = (self.motion.time_step_total_permotion - 1).clamp_min(0)
+            rest_z = float(
+                self.motion.obj_pos[torch.arange(m0, device=self.device), end_idx, 2].median().item()
+            )
+            # Half post-placement close range (0.40..0.68m), half pre-pickup far range (0.85..1.55m)
+            u = torch.linspace(0.0, 1.0, n_stand, device=self.device)
+            n_near = n_stand // 2
+            xs = torch.cat(
+                [
+                    torch.linspace(0.40, 0.68, n_near, device=self.device),
+                    torch.linspace(0.85, 1.55, n_stand - n_near, device=self.device),
+                ]
+            )
+            ys = 0.22 * torch.sin(2.0 * math.pi * u * 3.0)
+            zs = torch.full_like(xs, rest_z)
+            obj_p = torch.stack([xs, ys, zs], dim=-1)
+            yaws = torch.linspace(0.0, 2.0 * math.pi * (1.0 - 1.0 / max(1, n_stand)), n_stand, device=self.device)
+            obj_q = torch.stack(
+                [torch.cos(0.5 * yaws), torch.zeros_like(yaws), torch.zeros_like(yaws), torch.sin(0.5 * yaws)],
+                dim=-1,
+            )
+            self.motion.append_synthetic_stand_motions(
+                n_stand, 200, q_stand, t_pos_w, t_quat_w, obj_p, obj_q
+            )
+            if self.teacher_motion is not None:
+                self.teacher_motion.append_synthetic_stand_motions(
+                    n_stand, 200, q_stand, t_pos_w, t_quat_w, obj_p, obj_q
+                )
+            print(
+                f"[MotionCommand] Injected {n_stand} synthetic zero-velocity standing clips "
+                f"(ratio={stand_ratio:.2f}, total={self.motion.num_motion})"
+            )
 
         self.motion_id = torch.randint(0, self.motion.num_motion, (self.num_envs,), device=self.device)
         self.time_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -1821,5 +1935,6 @@ class MotionCommandCfg(CommandTermCfg):
     # Rollout trajectory collection configuration
     rollout_start_distance: int = None  
     rollout_window_length: int = None  
+    stand_still_ratio: float = 0.0
     
     

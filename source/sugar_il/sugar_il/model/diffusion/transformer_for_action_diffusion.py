@@ -94,6 +94,8 @@ class CrossAttention(nn.Module):
             r_start = obs_part_length[0]
             r_end = r_start + obs_part_length[1]
             self._robot_token_slice = (r_start, r_end)
+            drop_p = float(attn_mask_kwargs.get('last_action_drop_prob', 0.1))
+            self._drop_prob = max(0.0, min(1.0, drop_p))
 
             # Create a unified mask tensor: (2, action_horizon, max_cond_tokens)
             masks = torch.ones((2, action_horizon, max_cond_tokens), dtype=torch.bool)
@@ -102,7 +104,7 @@ class CrossAttention(nn.Module):
             masks[0, :, r_start:r_end] = False
 
             self.register_buffer('masks', masks)
-            self.register_buffer('probs', torch.tensor([0.1, 0.9]))
+            self.register_buffer('probs', torch.tensor([self._drop_prob, 1.0 - self._drop_prob]))
 
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -113,11 +115,14 @@ class CrossAttention(nn.Module):
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
-        # Prevent legacy checkpoints (which saved all-True `masks` due to the 1:1 slice bug) from overwriting fix
+        # Prevent legacy checkpoints (which saved all-True `masks` or old `[0.1, 0.9]` `probs`) from overwriting config
         if self.use_attn_mask and hasattr(self, '_robot_token_slice'):
             r_start, r_end = self._robot_token_slice
             self.masks.fill_(True)
             self.masks[0, :, r_start:r_end] = False
+            if hasattr(self, '_drop_prob'):
+                self.probs[0] = self._drop_prob
+                self.probs[1] = 1.0 - self._drop_prob
 
     def forward(
         self,
@@ -256,7 +261,8 @@ class TransformerForActionDiffusion(ModuleAttrMixin):
             'use_attn_mask': use_attn_mask,
             'obs_part_length': obs_part_length,
             'max_cond_tokens': max_cond_tokens,
-            'action_horizon': action_horizon
+            'action_horizon': action_horizon,
+            'last_action_drop_prob': last_action_drop_prob,
         }
 
         # RDT blocks

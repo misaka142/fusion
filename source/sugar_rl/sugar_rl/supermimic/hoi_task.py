@@ -265,6 +265,7 @@ class SugarHOITask:
         ori_term_temp: float = 0.08,
         stage: str | None = None,
         torso_sway_weight: float = 0.0,
+        stand_still_weight: float = 0.0,
         cmd_noise_scale: float = 1.0,
     ) -> None:
         self.fk = fk
@@ -273,6 +274,7 @@ class SugarHOITask:
         self.pos_term_temp = pos_term_temp
         self.ori_term_temp = ori_term_temp
         self.torso_sway_weight = float(torso_sway_weight)
+        self.stand_still_weight = float(stand_still_weight)
         self.cmd_noise_scale = float(cmd_noise_scale)
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
@@ -1095,6 +1097,23 @@ class SugarHOITask:
                 w_ref_loc = mat_t_vec(ref_anc_rotmat, ref_target.body_ang_vel_w[:, self.anchor_idx])
                 err_sway_xy = ((w_anc_loc[:, :2] - w_ref_loc[:, :2]) ** 2).sum(dim=-1)
                 unscaled_reward = unscaled_reward - self.torso_sway_weight * err_sway_xy
+            if self.stand_still_weight > 0.0:
+                # Anti-tiptoe static stance constraint: active ONLY when both reference feet & joints are stationary
+                ref_f_vxy = torch.sqrt(
+                    (ref_target.body_lin_vel_w[:, [3, 6], :2] ** 2).sum(dim=-1) + 1e-8
+                ).max(dim=-1)[0]
+                ref_q_vel = torch.sqrt((ref_target.joint_vel ** 2).sum(dim=-1) + 1e-8)
+                still_gate = (
+                    (1.0 - ((ref_f_vxy - 0.02) / 0.04).clamp(0.0, 1.0))
+                    * (1.0 - ((ref_q_vel - 0.15) / 0.25).clamp(0.0, 1.0))
+                )
+                ankle_lift = (fk_next.contact_pos_w[:, 2:4, 2] - 0.036).clamp_min(0.0)
+                pen_lift = (1.0 - p_lf_gnd) + (1.0 - p_rf_gnd) + (ankle_lift * 20.0).pow(2).sum(dim=-1)
+                pen_fvel = (fk_next.contact_lin_vel_w[:, 2:4] ** 2).sum(dim=(-1, -2))
+                pen_qd = 0.02 * (qd_next ** 2).sum(dim=-1)
+                unscaled_reward = unscaled_reward - self.stand_still_weight * still_gate * (
+                    1.2 * pen_lift + 1.5 * pen_fvel + pen_qd
+                )
             if self.profile.hoi_mode == "hands":
                 # Focused inner rubber-palm position & orientation alignment in object frame
                 R_ref_wrists = (

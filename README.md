@@ -3,7 +3,7 @@
 > **[重要源码来源与未开源缺失声明]**
 > 1. **SuperMimic 官方源码缺失声明**：**SuperMimic 原论文官方代码尚未开源（官方源码缺失）**。本工程中的 `sugar_rl.supermimic` 包（依据论文方法结合参考目录设计重构）属于**非官方融合实现，并非原论文作者发布的官方源码**。
 > 2. **SUGAR 官方源码基础**：本工程的全身人-物交互仿真任务（`sugar_rl/tasks`）、URDF/MJCF 资产与高层扩散策略生成器（`sugar_il`）来自已核实的 **SUGAR** 官方开源代码。
-> 3. **验证边界声明**：本融合工程已通过本地 PyTorch CUDA 18 项核心单元测试与 7 项 MuJoCo Sim-to-Sim 端到端测试；完整 Isaac Sim 5.1.0 长周期强化学习训练需按工作流在 **Google Colab GPU** 中完成验证，未在云端实际跑通收敛前不宣称已完成长周期任务收敛。
+> 3. **验证边界声明**：本融合工程已通过本地 PyTorch CUDA 19 项核心单元测试与 7 项 MuJoCo Sim-to-Sim 端到端测试；完整 Isaac Sim 5.1.0 长周期强化学习训练需按工作流在 **Google Colab GPU** 中完成验证，未在云端实际跑通收敛前不宣称已完成长周期任务收敛。
 
 本项目将 **SuperMimic**（基于可微学习世界模型的 32 步想象展开策略梯度 BPTT + 双头悲观 Critic 引导）移植至 **SUGAR**（*Synthesize Whole-Body Loco-Manipulation via Decoupled Tracking and Generation*）全身人-物交互框架中，**同时替换原版 SUGAR 中的 Stage 1 `Refiner`（原 RSL-RL PPO）与 Stage 2 `Tracker`（原 RSL-RL BCPPO）**，并与原版 Rollout 数据转换管线及 Stage 3 扩散策略 `Generator`（`sugar_il`）保持 **100% 接口与数据格式兼容**。
 
@@ -15,7 +15,7 @@
 
 ```text
 [本地 Windows PowerShell]
-   编写/调试代码、生成平滑参考轨迹 data/OmniCarryBox、运行 18+7 项本地单元测试与 Sim2Sim 校验
+   编写/调试代码、生成平滑参考轨迹 data/OmniCarryBox、运行 19+7 项本地单元测试与 Sim2Sim 校验
    │
    ▼  git push origin v2-speed-opt
 [GitHub 远程仓库]

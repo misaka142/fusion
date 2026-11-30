@@ -78,6 +78,7 @@ class SuperMimicTrainCfg:
     residual_rate_weight: float = 0.22               # Smoothness penalty on 1st-order residual rate (dampens oscillation)
     residual_jerk_weight: float = 0.25               # 2nd-order residual jerk penalty (suppresses high-freq chatter)
     torso_sway_weight: float = 0.0                   # Extra local roll/pitch sway penalty in BPTT imagination
+    stand_still_weight: float = 0.0                  # Anti-tiptoe foot-grounding & zero-vel stance penalty during static refs
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier (e.g. 2.5 for Generator robustness)
     policy_lr: float = 3e-4
     lr_min_scale: float = 0.15                       # Cosine LR decay floor multiplier
@@ -201,6 +202,7 @@ class SuperMimicTrainer:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg or SuperMimicTrainCfg()
         self.task.torso_sway_weight = float(self.cfg.torso_sway_weight)
+        self.task.stand_still_weight = float(self.cfg.stand_still_weight)
         self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
@@ -799,7 +801,12 @@ class SuperMimicTrainer:
                     s_cur, prev_a, t_fut_win, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur
                 )
                 a_teacher = self.teacher_policy.act_inference(obs_teacher)
-            step_bc = ((a_mean - a_teacher) ** 2).mean(dim=-1)
+            raw_bc = ((a_mean - a_teacher) ** 2).mean(dim=-1)
+            if self.task.stand_still_weight > 0.0:
+                bc_gate = ((torch.sqrt((ref_jvel ** 2).sum(dim=-1) + 1e-8) - 0.08) / 0.12).clamp(0.0, 1.0)
+                step_bc = raw_bc * bc_gate
+            else:
+                step_bc = raw_bc
         else:
             step_bc = self._zero_scalar
 
@@ -939,7 +946,12 @@ class SuperMimicTrainer:
                             s_cur, prev_a, t_fut, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_w0
                         )
                         a_teacher = self.teacher_policy.act_inference(obs_teacher)
-                    bc_term = ((a_mean - a_teacher) ** 2).mean()
+                    raw_bc0 = ((a_mean - a_teacher) ** 2).mean(dim=-1)
+                    if self.task.stand_still_weight > 0.0:
+                        bc_gate0 = ((torch.sqrt((ref0.joint_vel ** 2).sum(dim=-1) + 1e-8) - 0.08) / 0.12).clamp(0.0, 1.0)
+                        bc_term = (raw_bc0 * bc_gate0).mean()
+                    else:
+                        bc_term = raw_bc0.mean()
                     policy_loss = bc_term
                     self.policy_opt.zero_grad(set_to_none=True)
                     policy_loss.backward()

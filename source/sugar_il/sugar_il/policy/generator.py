@@ -25,6 +25,7 @@ class Generator(ModuleAttrMixin):
             use_attn_mask=False,
             use_proprio: bool = False,
             last_action_drop_prob: float = None,
+            last_action_noise_std: float = 0.0,
             start_ckpt_path=None,
             # parameters passed to step
             **kwargs):
@@ -66,6 +67,7 @@ class Generator(ModuleAttrMixin):
         self.action_dim = action_dim
         self.action_horizon = action_horizon
         self.use_proprio = bool(use_proprio)
+        self.last_action_noise_std = float(last_action_noise_std)
         self.start_ckpt_path = start_ckpt_path
         self.kwargs = kwargs
 
@@ -196,6 +198,9 @@ class Generator(ModuleAttrMixin):
         # normalize input
         assert 'valid_mask' not in batch
         nobs = self.normalizer.normalize(batch['obs'])
+        if training and self.last_action_noise_std > 0.0 and 'last_action' in nobs:
+            nobs = dict(nobs)
+            nobs['last_action'] = nobs['last_action'] + torch.randn_like(nobs['last_action']) * self.last_action_noise_std
         # nobs = batch['obs']
         nactions = self.normalizer['action'].normalize(batch['action'])
         trajectory = nactions

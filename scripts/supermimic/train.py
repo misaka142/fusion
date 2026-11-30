@@ -101,6 +101,18 @@ parser.add_argument(
     help="Extra local torso roll/pitch sway penalty weight during BPTT imagination (e.g. 0.08 for Tracker fine-tuning).",
 )
 parser.add_argument(
+    "--stand_still_weight",
+    type=float,
+    default=0.0,
+    help="Static stance anti-tiptoe foot-grounding penalty weight when reference motion is stationary (e.g. 0.8).",
+)
+parser.add_argument(
+    "--stand_still_ratio",
+    type=float,
+    default=0.0,
+    help="Fraction of synthetic zero-velocity upright standing clips appended in-memory during training (e.g. 0.18).",
+)
+parser.add_argument(
     "--cmd_noise_scale",
     type=float,
     default=1.0,
@@ -199,6 +211,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
 
     if args_cli.motion_folder is not None and hasattr(env_cfg, "commands") and hasattr(env_cfg.commands, "motion"):
         env_cfg.commands.motion.motion_folder = args_cli.motion_folder
+    if args_cli.stand_still_ratio > 0.0 and hasattr(env_cfg, "commands") and hasattr(env_cfg.commands, "motion"):
+        env_cfg.commands.motion.stand_still_ratio = float(args_cli.stand_still_ratio)
 
     if (
         args_cli.teacher_motion_folder is not None
@@ -278,6 +292,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             else default_sm_cfg.residual_jerk_weight
         ),
         torso_sway_weight=args_cli.torso_sway_weight,
+        stand_still_weight=args_cli.stand_still_weight,
         cmd_noise_scale=args_cli.cmd_noise_scale,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,

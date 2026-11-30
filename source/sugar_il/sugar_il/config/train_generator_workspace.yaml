@@ -22,6 +22,8 @@ use_last_action: True
 use_proprio: False
 use_target: null
 supports_stand_start: False
+terminal_upsample_steps: 0
+terminal_upsample_factor: 1
 num_epochs: null
 dataset_path: null
 log_path: null
@@ -60,6 +62,7 @@ policy:
   use_attn_mask: True
   use_proprio: ${use_proprio}
   last_action_drop_prob: null
+  last_action_noise_std: 0.0
   start_ckpt_path: null
 
 

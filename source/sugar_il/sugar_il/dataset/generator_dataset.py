@@ -90,6 +90,8 @@ class GeneratorDataset(BaseLowdimDataset):
             use_last_action=None,
             use_target=None,
             use_proprio: bool = False,
+            terminal_upsample_steps: int = 0,
+            terminal_upsample_factor: int = 1,
             ):
         
         super().__init__()
@@ -143,6 +145,23 @@ class GeneratorDataset(BaseLowdimDataset):
                 episode_mask=train_mask,
                 # key_first_k=dict(right_cam_img=n_obs_steps, rgbm=n_obs_steps)
                 )
+            if int(terminal_upsample_steps) > 0 and int(terminal_upsample_factor) > 1 and len(sampler.indices) > 0:
+                extra_chunks = []
+                ep_ends = replay_buffer.episode_ends[:]
+                win_tail = int(terminal_upsample_steps)
+                rep = int(terminal_upsample_factor) - 1
+                for ep_i in range(len(ep_ends)):
+                    if not train_mask[ep_i]:
+                        continue
+                    ep_start = 0 if ep_i == 0 else int(ep_ends[ep_i - 1])
+                    ep_end = int(ep_ends[ep_i])
+                    thresh = max(ep_start, ep_end - win_tail)
+                    mask_tail = (sampler.indices[:, 0] >= thresh) & (sampler.indices[:, 1] <= ep_end)
+                    if np.any(mask_tail):
+                        tail_idx = sampler.indices[mask_tail]
+                        extra_chunks.extend([tail_idx] * rep)
+                if extra_chunks:
+                    sampler.indices = np.concatenate([sampler.indices] + extra_chunks, axis=0)
             self.samplers.append(sampler)
             
             # Record sampler length

@@ -1023,16 +1023,12 @@ class MuJoCoSim2SimRunner:
                     if self.settle_counter >= 15:
                         self.is_latched = True
                         self.latch_step = self.step_count
-                        # Bumpless transfer at t_latch, smoothly recovering to nominal stand if pelvis was bent
+                        # Bumpless transfer at t_latch, smoothly converging over 25 steps to symmetric default stand
                         self.latched_q_pol = self.prev_exec_cmd_36[:, :29].clone()
                         self.latched_q_bfs = executed_cmd_36_bfs[:, :29].clone()
-                        if proj_grav_z > -0.92:
-                            q_def_pol = self.tracker.default_joint_pos.unsqueeze(0)
-                            self.latched_target_q_pol = q_def_pol.clone()
-                            self.latched_target_q_bfs = q_def_pol[:, self.pol_to_bfs_idx].clone()
-                        else:
-                            self.latched_target_q_pol = self.latched_q_pol.clone()
-                            self.latched_target_q_bfs = self.latched_q_bfs.clone()
+                        q_def_pol = self.tracker.default_joint_pos.unsqueeze(0)
+                        self.latched_target_q_pol = q_def_pol.clone()
+                        self.latched_target_q_bfs = q_def_pol[:, self.pol_to_bfs_idx].clone()
                         self.latched_start_cmd_bfs = executed_cmd_36_bfs.clone()
 
                 # M1.3: KISS deadlock escape when stuck static pre-pickup for 3 blocks (60 steps)

@@ -2473,6 +2473,158 @@ def test_18_step4_proprio_generator_and_full_audit_fixes() -> None:
     print("[PASS] Test 18: Step 4 86D proprio Generator (54D->86D surgical warm-start + EMA) & Sim2Sim/Data audit fixes verified")
 
 
+def test_19_anti_tiptoe_stance_and_54d_precision_upgrades() -> None:
+    """Verify Tracker static stance anti-tiptoe shaping/BC-gating and 54D Generator shortcut-breaking + terminal upsampling."""
+    from sugar_rl.supermimic.hoi_task import RefFrame
+
+    fk = FastTreeKinematics(device=DEVICE)
+    task_off = SugarHOITask(fk, "CarryBox", stage="tracker", stand_still_weight=0.0)
+    task_on = SugarHOITask(fk, "CarryBox", stage="tracker", stand_still_weight=0.8)
+
+    # 1) Build exact upright static reference frame (`pelvis_z=0.752`, `ankle_z=0.0303m`, zero velocity)
+    B = 4
+    q_def = fk.default_joint_pos.unsqueeze(0).expand(B, -1)
+    r_pos = torch.tensor([[0.0, 0.0, 0.752]], device=DEVICE).expand(B, -1)
+    r_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=DEVICE).expand(B, -1)
+    z3 = torch.zeros(B, 3, device=DEVICE)
+    z29 = torch.zeros(B, 29, device=DEVICE)
+    fk_ref = fk(r_pos, r_quat, q_def, z3, z3, z29, with_quat=True)
+    obj_p = torch.tensor([[0.55, 0.0, 0.17]], device=DEVICE).expand(B, -1)
+    obj_q = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=DEVICE).expand(B, -1)
+
+    ref_static = RefFrame(
+        joint_pos=q_def.clone(),
+        joint_vel=z29.clone(),
+        body_pos_w=fk_ref.tracked_pos_w.clone(),
+        body_quat_w=fk_ref.tracked_quat_w.clone(),
+        body_lin_vel_w=torch.zeros_like(fk_ref.tracked_pos_w),
+        body_ang_vel_w=torch.zeros_like(fk_ref.tracked_pos_w),
+        obj_pos_w=obj_p.clone(),
+        obj_quat_w=obj_q.clone(),
+        obj_lin_vel_w=z3.clone(),
+        obj_ang_vel_w=z3.clone(),
+        contact_label=torch.zeros(B, device=DEVICE),
+    )
+    s_grounded = task_on.pack_state(r_pos, r_quat, q_def, z3, z3, z29, obj_p, obj_q, z3, z3)
+    q_tiptoe = q_def.clone().detach().requires_grad_(True)
+    r_pos_lift = torch.tensor([[0.0, 0.0, 0.815]], device=DEVICE).expand(B, -1)  # lifted +6.3cm tiptoe!
+    qd_tiptoe = torch.ones(B, 29, device=DEVICE) * 0.8
+    s_tiptoe = task_on.pack_state(r_pos_lift, r_quat, q_tiptoe, z3, z3, qd_tiptoe, obj_p, obj_q, z3, z3)
+    a_zero = torch.zeros(B, 29, device=DEVICE)
+
+    rew_gnd, _, _ = task_on.compute_reward_and_termination(
+        s_grounded, s_grounded, a_zero, a_zero, ref_cur=ref_static, imagination_shaping=True
+    )
+    rew_tip, _, _ = task_on.compute_reward_and_termination(
+        s_grounded, s_tiptoe, a_zero, a_zero, ref_cur=ref_static, imagination_shaping=True
+    )
+    rew_tip_off, _, _ = task_off.compute_reward_and_termination(
+        s_grounded, s_tiptoe, a_zero, a_zero, ref_cur=ref_static, imagination_shaping=True
+    )
+    # Tiptoe penalty must strongly reduce reward under static ref and backpropagate cleanly to `q_tiptoe`
+    pen_diff = float((rew_tip_off - rew_tip).mean().item())
+    assert pen_diff > 0.03 and float((rew_gnd - rew_tip).mean().item()) > 0.03, f"Weak tiptoe penalty: {pen_diff}"
+    rew_tip.sum().backward()
+    assert q_tiptoe.grad is not None and float(q_tiptoe.grad.abs().max().item()) > 1e-6
+
+    # Walking reference (`ref_f_vxy = 0.35 m/s` > 0.06) must incur ZERO `stand_still_weight` penalty!
+    bv_walk = torch.zeros_like(fk_ref.tracked_pos_w)
+    bv_walk[:, [3, 6], 0] = 0.35
+    ref_walk = RefFrame(
+        joint_pos=q_def.clone(),
+        joint_vel=torch.ones_like(z29) * 0.5,
+        body_pos_w=fk_ref.tracked_pos_w.clone(),
+        body_quat_w=fk_ref.tracked_quat_w.clone(),
+        body_lin_vel_w=bv_walk,
+        body_ang_vel_w=torch.zeros_like(fk_ref.tracked_pos_w),
+        obj_pos_w=obj_p.clone(),
+        obj_quat_w=obj_q.clone(),
+        obj_lin_vel_w=z3.clone(),
+        obj_ang_vel_w=z3.clone(),
+        contact_label=torch.zeros(B, device=DEVICE),
+    )
+    s_tip_det = s_tiptoe.detach()
+    rw_on, _, _ = task_on.compute_reward_and_termination(
+        s_grounded, s_tip_det, a_zero, a_zero, ref_cur=ref_walk, imagination_shaping=True
+    )
+    rw_off, _, _ = task_off.compute_reward_and_termination(
+        s_grounded, s_tip_det, a_zero, a_zero, ref_cur=ref_walk, imagination_shaping=True
+    )
+    assert float((rw_on - rw_off).abs().max().item()) < 1e-7, "stand_still_weight leaked into walking gait!"
+
+    # 2) Verify 54D Generator `probs` preservation across warm-start, `last_action_noise_std` & `GeneratorDataset` terminal upsampling
+    import importlib.machinery
+    import types
+    import numpy as np
+
+    sugar_il_src = str(REPO_ROOT / "source" / "sugar_il")
+    if sugar_il_src not in sys.path:
+        sys.path.insert(0, sugar_il_src)
+
+    injected_stubs: list[str] = []
+    for mod_name in ("zarr", "numcodecs"):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            m = types.ModuleType(mod_name)
+            m.__spec__ = importlib.machinery.ModuleSpec(mod_name, loader=None)
+            m.Group = object
+            m.abc = types.SimpleNamespace(Codec=object)
+            sys.modules[mod_name] = m
+            injected_stubs.append(mod_name)
+
+    try:
+        from sugar_il.common.streaming_replay_buffer import StreamingReplayBuffer
+        from sugar_il.dataset.generator_dataset import GeneratorDataset
+        from sugar_il.model.diffusion.transformer_for_action_diffusion import TransformerForActionDiffusion
+
+        m_old = TransformerForActionDiffusion(
+            input_dim=36, output_dim=36, action_horizon=8, n_layer=2, n_head=4, n_emb=64,
+            max_cond_tokens=4, obs_part_length=[1, 1, 1], use_attn_mask=True, last_action_drop_prob=0.10,
+        )
+        m_new = TransformerForActionDiffusion(
+            input_dim=36, output_dim=36, action_horizon=8, n_layer=2, n_head=4, n_emb=64,
+            max_cond_tokens=4, obs_part_length=[1, 1, 1], use_attn_mask=True, last_action_drop_prob=0.40,
+        )
+        m_new.load_state_dict(m_old.state_dict(), strict=True)
+        assert abs(float(m_new.blocks[0].cross_attn.probs[0].item()) - 0.40) < 1e-6, "Old checkpoint overwrote probs buffer!"
+
+        L_tot = 40
+        fake_buf = StreamingReplayBuffer()
+        fake_buf._data = {
+            "obj_pos_b": np.zeros((L_tot, 3), dtype=np.float32),
+            "obj_ori_b": np.tile(np.array([[1, 0, 0, 0]], dtype=np.float32), (L_tot, 1)),
+            "joint_pos": np.zeros((L_tot, 29), dtype=np.float32),
+            "project_gravity": np.tile(np.array([[0, 0, -1]], dtype=np.float32), (L_tot, 1)),
+            "target_obj_pos_b": np.ones((L_tot, 3), dtype=np.float32),
+            "target_obj_ori_b": np.tile(np.array([[1, 0, 0, 0]], dtype=np.float32), (L_tot, 1)),
+            "action": np.zeros((L_tot, 36), dtype=np.float32),
+            "last_action": np.zeros((L_tot, 36), dtype=np.float32),
+        }
+        fake_buf._meta = {
+            "episode_ends": np.array([20, 40], dtype=np.int64),
+            "motion_ids": np.array([0, 1], dtype=np.int64),
+        }
+        orig_copy = StreamingReplayBuffer.copy_from_path
+        StreamingReplayBuffer.copy_from_path = classmethod(lambda cls, path, keys=None: fake_buf)
+        try:
+            ds_base = GeneratorDataset(["mem://mini"], horizon=8, n_obs_steps=1, val_ratio=0.5, use_last_action=True, use_target=True)
+            ds_up = GeneratorDataset(
+                ["mem://mini"], horizon=8, n_obs_steps=1, val_ratio=0.5, use_last_action=True, use_target=True,
+                terminal_upsample_steps=10, terminal_upsample_factor=3,
+            )
+            # Base train has 13 windows (starts 0..12); tail `thresh = 20 - 10 = 10` matches starts [10, 11, 12] (3 windows) -> +3*(3-1)=+6 -> 19!
+            assert len(ds_base) == 13 and len(ds_up) == 19, f"Unexpected upsampled len: base={len(ds_base)}, up={len(ds_up)}"
+            assert len(ds_up.get_validation_dataset()) == 13, "Validation dataset must NOT be upsampled!"
+        finally:
+            StreamingReplayBuffer.copy_from_path = orig_copy
+    finally:
+        for mod_name in injected_stubs:
+            sys.modules.pop(mod_name, None)
+
+    print("[PASS] Test 19: Anti-tiptoe static stance shaping/gating & 54D shortcut-breaking + terminal upsampling verified")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -2493,4 +2645,5 @@ if __name__ == "__main__":
     test_16_code_review_bugs_and_matrix_identities()
     test_17_audit_fixes_verification()
     test_18_step4_proprio_generator_and_full_audit_fixes()
-    print("\nALL 18 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_19_anti_tiptoe_stance_and_54d_precision_upgrades()
+    print("\nALL 19 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
