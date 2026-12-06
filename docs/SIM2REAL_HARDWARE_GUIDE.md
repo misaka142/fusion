@@ -1,28 +1,35 @@
 # Sim-to-Real 实物硬件配置与迁移参考手册
 
 > **适用工程**：`fusion`（`CarryBox` 全身搬运：`Tracker` 50 Hz RL 底层跟踪 + `Generator` 2.5 Hz 54D 扩散高层规划）  
-> **文档状态**：🚧 **阶段性参考文档（尚未进行真机实测验证）**。当前已录入末端灵巧手实物规格与仿真侧精确参数；**宇树机器人本体型号配置截图待补传**（详见第 1.1 节占位表）。  
+> **硬件组合**：**Unitree G1 Edu 进阶版（`G1edu-U2`，29-DoF）** + **BrainCo 强脑仿生灵巧手 Revo 2 触觉版（含 RGB 相机）× 2**  
+> **文档状态**：🚧 **阶段性参考文档（尚未进行真机实测验证）**。本体型号与末端灵巧手核心规格均已根据采购规格截图录入；部分随箱细项（如实际算力板内存、手腕电机批次、是否附带备用橡胶手、外部位姿源）待实物到货核验。  
 > **⚠️ 安全声明**：本文档仅用于 Sim-to-Real 工程对齐与方案规划。未经仿真增重/抗延迟微调、MuJoCo 压测及吊绳保护（Gantry）分步验证，**严禁**将当前仅在仿真橡胶手条件下训练的权重直接上真机运行。
 
 ---
 
 ## 1. 实物硬件配置清单
 
-### 1.1 宇树机器人本体（待补传型号截图确认）
+### 1.1 宇树机器人本体：G1 Edu 进阶版（`G1edu-U2`）
 
-> **说明**：本次提供的两张硬件配置截图经 SHA256 校验完全相同，均为 BrainCo Revo 2 灵巧手规格表，缺少机器人本体配置表。当前仿真工程默认假设本体为 **Unitree G1 29-DoF (`rev_1_0`)**，补传本体清单后请核对并替换下表中的待确认项：
+> ✅ **好消息**：`G1edu-U2` 为 **29-DoF** 且属于 **Edu 系列**（具备二次开发权限），与当前 `fusion` 仿真工程的自由度与关节拓扑 **100% 匹配**。  
+> 注：下表严格区分 **“规格截图已确认”** 与 **“G1 Edu 标准版公开标配参考（仍需实物到货/合同核验）”**。
 
-| 配置项 | 当前仿真默认假设 | 实物配置（待补填） | 关键核对点 |
+| 配置项 | 当前仿真默认假设 | 实物配置 | 来源 / 核对状态 |
 | :--- | :--- | :--- | :--- |
-| **机器人型号 / 版本** | Unitree G1 EDU (`rev_1_0`) | _[待确认]_ | 确认是否为 G1 EDU；AIR 版通常无二次开发底层控制权限 |
-| **本体自由度** | **29-DoF**（双腿 12 + 腰 3 + 双臂 14） | _[待确认]_ | **关键**：23-DoF 版无 `waist_roll/pitch` 与 `wrist_pitch/yaw`，无法直接复用 29-DoF 策略 |
-| **机载开发算力板** | —（仿真在 GPU 工作站运行） | _[待确认]_ | 如 Jetson Orin NX 16GB（100 TOPS）；决定 `Generator` 能否机载跑满 2.5 Hz |
-| **头部深度相机** | 未使用（仿真读真值位姿） | _[待确认]_ | 如 Intel RealSense D435i |
-| **头部激光雷达** | 未使用 | _[待确认]_ | 如 Livox Mid-360（用于机身里程计 / 定位） |
-| **IMU 位置与频率** | `pelvis` / `torso_link`（50 Hz 读取） | _[待确认]_ | 核对 `unitree_sdk2` 实际 IMU 挂载连杆与坐标朝向 |
-| **原厂备用橡胶手** | `left/right_rubber_hand`（`170 g`/只） | _[待确认]_ | 建议确认是否随箱附带，Phase 2 初期可用作低风险替代末端 |
-| **外部 6DoF 位姿源** | 真值 `obj_pos_b / obj_ori_b` | _[待确认]_ | 如 OptiTrack / Vicon 动捕，或纯机载视觉（RGB-D / AprilTag） |
-| **供电 / 通信网口** | — | _[待确认]_ | 千兆以太网 DDS 通信，核对固定 IP 与 `unitree_sdk2` 版本 |
+| **产品名称 / 型号** | Unitree G1 EDU (`rev_1_0`) | **G1 Edu 进阶版（型号 `G1edu-U2`）** | ✅ 截图已确认 |
+| **基础功能 / 开发权限** | 支持底层 29-DoF 控制 | **具备 G1 Edu 标准版所有功能**（支持 `unitree_sdk2` 二次开发） | ✅ 截图已确认 |
+| **整机本体自由度** | **29-DoF** | **29-DoF**（不含末端灵巧手） | ✅ 截图已确认（完全匹配） |
+| **腿部自由度** | 12-DoF（单腿 6） | **12-DoF**（单腿 6：`hip×3, knee, ankle×2`） | ✅ 与整机 29-DoF 一致 |
+| **腰部自由度** | 3-DoF（`yaw/roll/pitch`） | **3-DoF**（由标准版 1 个升级为 3 个） | ✅ 截图已确认（完全匹配） |
+| **双臂自由度** | 14-DoF（单臂 7） | **14-DoF**（单臂由 5 个升级为 7 个，双臂均升级） | ✅ 截图已确认（完全匹配） |
+| **整机质保** | — | **18 个月质保** | ✅ 截图已确认 |
+| **机载开发算力板（PC2）** | —（仿真在 GPU 服务器运行） | 参考标配：NVIDIA Jetson Orin NX（~100 TOPS） | 🔎 公开标配参考，待实物核验 |
+| **头部深度相机** | 未使用（仿真读真值位姿） | 参考标配：Intel RealSense D435i | 🔎 公开标配参考，待实物核验 |
+| **头部 3D 激光雷达** | 未使用 | 参考标配：Livox Mid-360 | 🔎 公开标配参考，待实物核验 |
+| **手腕 pitch/yaw 电机** | 4010（峰值 `5.0 N·m`） | 待核验实物是否为标准 4010（或升级批次） | 🔎 待查铭牌 / 宇树文档 |
+| **原厂备用橡胶手** | `left/right_rubber_hand`（`170 g`/只） | 待确认随箱是否附带 | 🔎 Phase 2 首测建议优先使用 |
+| **外部 6DoF 位姿源** | 真值 `obj_pos_b / obj_ori_b` | 待确认实验室是否配 OptiTrack / Vicon 动捕 | 🔎 首期强烈建议与视觉解耦 |
+| **总自由度（含双手）** | 29-DoF（固定橡胶手） | **41 主动 DoF**（本体 29 + Revo 2 双手 `2×6`） | ✅ 本体与灵巧手独立通信 |
 
 ---
 
@@ -138,9 +145,48 @@
 
 > 注：BrainCo Revo 2 的 `2 × 6 = 12` 个灵巧手自由度**不在**上述 0..28 数组内，由独立灵巧手 SDK / DDS 话题控制。
 
+### 3.3 观测空间与坐标系对齐（源码核实）
+
+好消息是，当前 `Tracker`（510D）与 `Generator`（54D）的推理观测**均不依赖**真机难以直测的 `base_lin_vel`（仅 Privileged Critic 890D 使用），但 **IMU 与物体位姿位于不同连杆坐标系下**，真机部署时切勿混用：
+
+| 模块 | 观测项 | 维度 | 参考坐标系（源码核实） | 真机数据来源 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Tracker (510D)** | `ref_cmd_36`（`q_ref(29) + v_ref(3) + w_ref(3) + contact(1)`） | `36` | 参考指令 | `Generator` 异步输出 |
+| **Tracker (510D)** | `base_ang_vel`（5 帧历史） | `15` | **`pelvis`**（`hoi_task.py` L722–728） | `unitree_sdk2` 主 IMU（`LowState.imu_state`） |
+| **Tracker (510D)** | `project_gravity`（5 帧历史） | `15` | **`pelvis`**（`observations.py` L723–727） | `unitree_sdk2` 主 IMU 姿态解算 |
+| **Tracker (510D)** | `joint_pos_rel / joint_vel_rel / last_action`（各 5 帧） | `435` | 关节空间（Policy 序） | 电机编码器（需 `sdk_to_policy` 置换） |
+| **Tracker (510D)** | `obj_pos_b / obj_ori_b (rot6d)` | `9` | **`torso_link`**（`hoi_task.py` L279, L803–804） | 动捕 / 视觉（⚠️ **须经 3 轴腰部 FK** 或直接标定在 `torso_link`） |
+| **Generator (54D)** | `obj_pos_b, obj_ori_b, target_obj_pos_b, target_obj_ori_b, last_command` | `54` | 相对机身 / 历史命令 | 动捕/视觉 + `last_command` 缓存（`policy_runner.py` L841–849） |
+
 ---
 
-## 4. 分阶段 Sim-to-Real 迁移路线图
+## 4. `fusion` 代码修改审计清单（按优先级分级）
+
+针对 **`G1edu-U2 (29-DoF)` + `BrainCo Revo 2`** 组合，核对当前代码库后分为三类：
+
+### 4.1 无需修改（直接复用，勿打断当前 Stage 8B 训练）
+- **29-DoF 本体拓扑与关节定义**：`unitree.py`、`joint_sdk_names`（0..28）、`G1_29DOF_SDK_JOINT_NAMES` 与 `G1edu-U2` 完全一致。
+- **`Refiner`（`refiner.pt`）与 54D `Generator`（当前 Stage 8B）**：`Generator` 输出高层运动学参考指令，不直接输出力矩，无需因为换装 Revo 2 推倒重训；**建议正常跑完 Stage 8B**。
+- **网络观测维度与结构**：510D `Tracker` 与 54D `Generator` 均为真机可观测输入（无 `base_lin_vel` 泄漏）。
+
+### 4.2 上真机前必须修改的代码（对应文件与行号）
+
+| 优先级 | 修改项 | 涉及文件 / 位置 | 具体修改内容 | 备注 |
+| :---: | :--- | :--- | :--- | :--- |
+| 🔴 **必改** | **末端质量 DR 增重（Revo 2 `383 g`）** | `source/sugar_rl/sugar_rl/tasks/locomanip/robots/g129dof/train_tracker/base_tracker_env_cfg.py`（L357–367） | 现有 `robot_mass` 对全身统一 `(0.92, 1.08)`，对 `170 g` 橡胶手仅覆盖 `±13.6 g`。需为 `left/right_rubber_hand` 单独新增 `mass_distribution_params=(0.35, 0.50)`（`operation="abs"`）与质心前移 `2~3 cm`，开启 `recompute_inertia=True`，基于 `tracker_stand_ft.pt` 短程微调 | 若 Phase 2 首测先拆换原厂橡胶手，可暂缓 |
+| 🔴 **必改** | **替换 Revo 2 URDF（标准方案）** | `descriptions/robots/g1/`、`unitree.py`（L114）、`urdf_kinematics.py`（L75–193）、`hoi_task.py`（L281–286）、`env_bridge.py`（L79–82） | 当前仅含 `g1_29dof_rev_1_0_with_rubber_hand.urdf`（无 Revo 2 URDF）。接入官方 G1+Revo 2 URDF（锁定手指为托抱手型）时，需同步更新 `asset_path`、掌心偏置 `_palm_local_offset_from_wrist` 及允许接触连杆白名单 | `meshes/` 中存在 `*_5010.STL` 与普通手腕壳件，需核对实物手腕电机是否为 4010 |
+| 🔴 **必改** | **MuJoCo 末端质量同步** | `scripts/sim2sim/scene_builder.py`（L95, L103） | `left/right_rubber_hand` 当前硬编码 `0.170 kg`，改为可配置参数并在压测时设为 `0.383~0.45 kg` | 用于上机前 Sim2Sim 抗重验证 |
+| 🟠 **必改** | **动作 / 通信延迟随机化** | `Tracker` 训练动作链路 + `scripts/sim2sim/policy_runner.py` | 加入 `1~2` 步（`20~40 ms`）动作延迟 FIFO 队列与实机量级位姿/IMU 噪声 | 当前仿真为 `0 ms` 理想无延迟 |
+| 🔴 **新增** | **真机部署模块（`scripts/sim2real/`）** | 仓库新建 `scripts/sim2real/`（当前仅有 `sim2sim/`） | 对接 `unitree_sdk2`（50 Hz `LowState/LowCmd` + 索引置换）、`pelvis → torso_link` 3 轴腰部 FK、50 Hz `Tracker`（ONNX/TRT）与 2.5 Hz `Generator` 双线程异步、BrainCo Revo 2 独立固定手型锁定、软件急停/阻尼护栏 | — |
+| 🟡 **适配** | **稳态锁存高度判据** | 参考 `scripts/sim2sim/policy_runner.py`（L1003–1015） | `pel_z > 0.52` 与 `max_ankle_z <= 0.085` 依赖仿真世界系高度；真机若无全局动捕测机身/脚踝高度，需改为基于支撑脚 FK 的相对高度或静止判据 | — |
+
+### 4.3 进阶可选修改（Phase 3，基础搬运跑通后）
+- 接入 Revo 2 **触觉数据**（压力/摩擦力/方向/接近觉），替换开环 `contact_label` 判断并实现低频闭环防滑抓握；
+- 接入 **双腕 1080p 广角 RGB 相机**（结合头部 D435i / Mid-360）实现近场箱体 6DoF 位姿估计，摆脱外部动捕依赖。
+
+---
+
+## 5. 分阶段 Sim-to-Real 迁移路线图
 
 遵循 **“先安全、后精度、再灵巧”** 原则，分 4 个阶段推进：
 
@@ -195,9 +241,9 @@
 
 ---
 
-## 5. 上机前安全检查清单（Pre-Flight Checklist）
+## 6. 上机前安全检查清单（Pre-Flight Checklist）
 
-- [ ] **本体型号与自由度**：确认真机为 29-DoF（腰 3 + 腕 3/臂）且具备底层 `LowCmd` 控制权限。
+- [x] **本体型号与自由度**：已通过规格表确认 **`G1edu-U2`（29-DoF，腰 3 + 臂 7×2）**；到货后仍需在 `unitree_sdk2` 中实测底层 `LowCmd` 控制权限与手腕电机型号。
 - [ ] **关节映射与转向**：悬空状态下核对 `0..28` 每个关节的 `sdk_to_policy` / `policy_to_sdk` 映射、正方向与零点校准。
 - [ ] **物理急停与吊绳**：手持物理急停遥控器处于专人值守状态；保护吊绳承重、扣具与离地余量检查完毕。
 - [ ] **灵巧手保护**：确认已换装原厂橡胶手，**或** Revo 2 已独立上电锁定为保护性托抱手型且手指无突出硬顶风险。
@@ -209,9 +255,9 @@
 
 ---
 
-## 6. 宇树官方资源与开发 / 售后导航
+## 7. 宇树官方资源与开发 / 售后导航
 
-### 6.1 开发文档、开源与社区
+### 7.1 开发文档、开源与社区
 | 名称 | 链接 |
 | :--- | :--- |
 | 宇树官网 | https://www.unitree.com/cn |
@@ -222,14 +268,14 @@
 | 宇树应用平台（Unistore） | https://unistore.unitree.com/ |
 | 开发咨询（提交工单） | https://serviceconsole.unitree.com/index.html#/new-work-order?progress=1&type=develop_help |
 
-### 6.2 使用手册、视频与 APP
+### 7.2 使用手册、视频与 APP
 | 名称 | 链接 |
 | :--- | :--- |
 | 产品使用（视频教程） | https://serviceconsole.unitree.com/index.html#/tutorial-videos |
 | 产品使用（文档手册） | https://serviceconsole.unitree.com/index.html#/user-manuals |
 | APP 下载 | https://serviceconsole.unitree.com/index.html#/app-downloads |
 
-### 6.3 故障排查、序列号与售后维修
+### 7.3 故障排查、序列号与售后维修
 | 名称 | 链接 |
 | :--- | :--- |
 | 设备故障诊断 | https://serviceconsole.unitree.com/mobile/index.html#/help/HowtoUse |
