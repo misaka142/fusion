@@ -181,7 +181,7 @@
 | 🟡 **适配** | **稳态锁存高度判据** | 参考 `scripts/sim2sim/policy_runner.py`（L1003–1015） | `pel_z > 0.52` 与 `max_ankle_z <= 0.085` 依赖仿真世界系高度；真机若无全局动捕测机身/脚踝高度，需改为基于支撑脚 FK 的相对高度或静止判据 | — |
 
 ### 4.3 进阶可选修改（Phase 3，基础搬运跑通后）
-- 接入 Revo 2 **触觉数据**（压力/摩擦力/方向/接近觉），替换开环 `contact_label` 判断并实现低频闭环防滑抓握；
+- 接入 Revo 2 **触觉数据**（压力/摩擦力/方向/接近觉）：推荐采用 **解耦式外环规则控制（零重训）**，驱动独立手部防滑/限力闭环与真机稳态锁存状态机（详见 **第 6 节**；⚠️ **严禁**直接覆盖送入策略网络的 `ref_cmd_36[35]`）；
 - 接入 **双腕 1080p 广角 RGB 相机**（结合头部 D435i / Mid-360）实现近场箱体 6DoF 位姿估计，摆脱外部动捕依赖。
 
 ---
@@ -236,12 +236,196 @@
 
 ### Phase 3：发挥 Revo 2 触觉与双腕相机优势（进阶演进）
 在基础托抱稳定后，可逐步解锁 Revo 2 的高价值硬件能力：
-- **触觉闭环防滑**：读取 Revo 2 的**压力、摩擦力、方向、接近觉**信号，作为真实 `contact_label` 检测依据，替代纯几何距离判断；当切向摩擦力/滑移趋势增大时，低频微调手指包络力（利用 `50 N` 握力 / `15 N` 捏力与 `0.1°` 精度）提升重箱与光滑箱体稳定性。
+- **触觉闭环防滑（推荐方案一，零重训）**：读取 Revo 2 的**压力、摩擦力、方向、接近觉**信号，通过独立外环 FSM 控制器实现柔顺贴合、滑移增压、过载泄力与真实脱手确认（具体实现方案见 **第 6 节**）。
 - **双腕视觉近距感知**：利用双手腕自带的 **1920×1080、`130°` 广角 RGB 相机**（覆盖抱箱时头部相机极易被双臂/胸口遮挡的近场盲区），做箱体 AprilTag / 6DoF 位姿融合估计或近距离视觉伺服，逐步摆脱对外部动捕的依赖。
 
 ---
 
-## 6. 上机前安全检查清单（Pre-Flight Checklist）
+## 6. Revo 2 触觉接入具体方案（推荐：解耦式外环规则控制 / 零重训）
+
+> **⚠️ 声明**：本节为工程设计方案，所有力/滑移/时间阈值均为**初始保守参考占位值**（**未经真机实测验证**），上机前必须按 BrainCo Revo 2 实机 SDK 量纲与目标纸箱完成台架标定。
+
+### 6.1 方案选型与两条硬红线
+
+| 接入方案 | 是否重训模型 | 结论 |
+| :--- | :---: | :--- |
+| **方案一：解耦式外环手部控制 + 状态机** | **否** | ✅ **当前推荐首选**（规避触觉仿真失真、可调、护手） |
+| 方案二：用触觉直接覆盖 `ref_cmd_36[35]` | 否 | ❌ **禁止**（`ref_cmd_36[35]` 是目标意图，不是实测接触） |
+| 方案三：触觉端到端输入神经网络 | **是** | ⏳ 仅作后续科研进阶（需先跑通方案一 Baseline） |
+
+**两条硬红线**：
+1. **本体策略零触觉输入、零重训**：54D `Generator` 与 510D `Tracker` 的网络结构与输入观测保持不变（注：Phase 0 的 `383 g` 末端增重与 `20~40 ms` 延迟微调属于动力学对齐，不属于触觉重训）。
+2. **严禁反向污染网络输入**：`Revo2TactileController` 仅**单向只读** `contact_intent = ref_cmd_36[35]`，**严禁**修改送入 `Tracker` 的 `ref_cmd_36[35]` 或送入 `Generator` 的 `last_command[35]`，防止分布偏移。
+
+### 6.2 三线程解耦架构
+
+```text
+┌─────────────────────────────────────────────────────────────┐
+│ Generator 线程（2.5 Hz）                                     │
+│  输出 ref_cmd_36 ──► [0:36] 送 Tracker                       │
+│                  └──► [35] contact_intent（单向只读）         │
+└───────────────────────────────┬─────────────────────────────┘
+                                │
+        ┌───────────────────────┴───────────────────────┐
+        ▼                                               ▼
+┌──────────────────────────────┐  ┌──────────────────────────────────────┐
+│ Tracker 线程（50 Hz 硬实时）  │  │ Revo2TactileController（50 Hz 独立）  │
+│ - 控制本体 29-DoF LowCmd      │  │ - 输入：contact_intent + 双手触觉流   │
+│ - 不直接读取触觉信号          │  │ - 输出：左右 Revo 2 各 6-DoF 目标角   │
+│ - 稳态锁存读取只读布尔状态 ◄──┼──┤ - 状态：hand_in_contact / overforce   │
+└──────────────────────────────┘  └──────────────────────────────────────┘
+```
+
+### 6.3 触觉信号预处理（左右手独立）
+
+1. **开机空载去皮（Tare）**：上电悬空无接触状态下采集 `1.0 s`（50 帧）均值作为零点偏置，后续每帧减去零偏并截断负值。
+2. **一阶低通滤波（EMA）**：对压力、摩擦力、接近觉分别做 `y_t = α · x_t + (1 - α) · y_{t-1}`（建议 `α ∈ [0.25, 0.35]`），抑制瞬态毛刺。
+3. **聚合 4 个物理标量（每只手）**：
+   - `p_prox`：近距接近觉强度（取手掌/手指内侧最大值）；
+   - `F_n`：单手总法向压力（掌 + 五指内侧有效通道求和）；另取单指峰值 `F_n_max` 用于护指限幅；
+   - `F_t`：单手总切向摩擦力幅值；若有方向矢量，投影到“箱体向下滑移方向”得 `F_t_down`；
+   - `slip_idx`：无量纲滑移趋势指标 `F_t / (F_n + ε)`（`ε = 0.5 N` 防除零），可辅以切向力瞬时抖动 `|ΔF_t|` 判别微滑移。
+
+### 6.4 五状态有限状态机（FSM）+ 全局过载抢占
+
+左右手各自独立运行以下 FSM（避免单手先碰到箱子时另一只手提前锁死）：
+
+| 状态 | 进入条件 | 控制动作（6-DoF 目标手型 / 力控） | 退出 / 降级条件 |
+| :--- | :--- | :--- | :--- |
+| **`OPEN_GUARD`**（护指预备） | 初始状态；或 `RELEASE` 完成 | 保持预设 **半张微弧、五指并拢** 保护手型 `q_guard`（指尖略微内收，防前伸硬顶箱体） | `contact_intent ≥ 0.50` 持续 `≥ 3` 帧（`60 ms`）→ `PRE_CLOSE` |
+| **`PRE_CLOSE`**（接近贴合） | 收到稳定抓取意图 | 以慢速步进 `v_close` 从 `q_guard` 向托抱手型 `q_wrap` 闭合；若 `p_prox ≥ P_near` 则降速至 `0.5 × v_close` 柔顺靠近 | `F_n ≥ F_touch` 持续 `≥ 2` 帧 → `HOLD_REGULATE`；或 `contact_intent < 0.25` 持续 `≥ 5` 帧 → `RELEASE` |
+| **`HOLD_REGULATE`**（恒力托抱） | 触觉确认真实接触 | 导纳 / 积分微调闭合量 `u ∈ [0, 1]`：`u += k_f · (F_target - F_n)`（带死区 `±F_deadband` 与步长限幅），保持轻柔贴合不压扁纸箱 | 检测到滑移（`slip_idx > μ_warn` 且 `F_t_down > F_t_min` 持续 `≥ 3` 帧）→ `SLIP_BOOST`；释放意图 → `RELEASE` |
+| **`SLIP_BOOST`**（防滑增压） | 托抱中出现滑移趋势 | 按固定步长上调目标压力：`F_target = min(F_target + ΔF_boost, F_max_safe)`，继续执行恒力闭环 | 滑移指标回落至 `< 0.8 × μ_warn` 并稳定 `≥ 0.5 s` → 回到 `HOLD_REGULATE`（**保持**已上调的 `F_target` 直至 `RELEASE` 复位，防中途松手二次打滑）；释放意图 → `RELEASE` |
+| **`RELEASE`**（平稳释放） | `contact_intent < 0.25` 持续 `≥ 5` 帧（`100 ms`） | 在 `~0.30 s`（15 帧）内平滑插值退回 `q_guard`，复位 `F_target = F_base` | 回到 `q_guard` 且 `F_n < F_release` 持续 `≥ 3` 帧 → `OPEN_GUARD` |
+| **`OVERFORCE_YIELD`**（全局抢占） | **任意状态**下 `F_n_max > F_finger_limit` 或 `F_n > F_hand_limit` | 立即反向微张泄力（`u -= Δu_yield`）并记录告警日志，保护触觉膜与连杆 | 压力回落至安全阈值的 `70%` 以下并稳定 `≥ 0.2 s` 后恢复 `HOLD_REGULATE` 或 `OPEN_GUARD` |
+
+**通信丢帧降级（Fail-Safe）**：若单手触觉数据超时 `> 100 ms`（5 帧），**立即冻结当前手型 `u`、禁止继续闭合加力**，并上报告警；若同时收到 `RELEASE` 意图仍允许安全张开回 `q_guard`。
+
+### 6.5 初始保守参考阈值表（针对 `0.6 kg` 瓦楞纸箱，待实物标定）
+
+> 参考硬件极限：Revo 2 整手握力 `50 N`、单指捏力 `15 N`、重复精度 `0.1°`。对 `0.6 kg` 纸箱（单手需承受切向静摩擦约 `3 ~ 6 N`）初期**严禁**接近硬件极限：
+
+| 参数 | 含义 | 建议初始保守值 | 标定 / 调节原则 |
+| :--- | :--- | :---: | :--- |
+| `F_touch` | 确认接触法向力阈值 | `1.0 ~ 1.5 N` | 必须明显大于空载去皮后的噪声峰值（`≥ 3×` 噪声） |
+| `F_release` | 确认脱手法向力阈值 | `0.5 N` | 小于 `F_touch`（形成滞回区间，防 0/1 抖动） |
+| `F_base` | 默认托抱目标法向力 | `4.0 ~ 6.0 N` | 轻抱不压凹纸箱为宜；箱重增至 `1.2 kg` 时可相应提高 |
+| `F_deadband` | 恒力控制死区 | `±0.5 N` | 消除传感器微噪引起的手指持续高频微动 |
+| `ΔF_boost` | 每次滑移增压步长 | `+1.5 ~ 2.0 N` | 宁小勿大，避免瞬间捏爆轻质纸箱 |
+| `F_max_safe` | 整手允许最大目标力 | `15.0 N` | 远低于 `50 N` 极限与纸箱压溃力 |
+| `F_finger_limit` | 单指过载泄力阈值 | `6.0 ~ 8.0 N` | 低于单指 `15 N` 捏力极限，优先保护指尖触觉膜 |
+| `F_hand_limit` | 整手过载泄力阈值 | `22.0 N` | 撞击桌子/箱角时触发 `OVERFORCE_YIELD` |
+| `μ_warn` | 滑移摩擦比预警线 | `0.45 ~ 0.60` | 取决于纸箱-手掌实测静摩擦系数 `μ_s`，建议设 `0.75 × μ_s` |
+
+### 6.6 与稳态锁存状态机的对接（替代纯开环判据）
+
+在新建的 `scripts/sim2real/` 中迁移 `scripts/sim2sim/policy_runner.py`（L1000–1016）的稳态锁存逻辑时：
+- **释放判据 `cond_rel`**：由单看 `contact_val < 0.25` 改为双条件 `AND`：
+  `cond_rel = (contact_intent < 0.25) and (not left_hand.in_contact) and (not right_hand.in_contact)`
+  确保箱子**真正离开双手**后才切入锁存回站姿，避免箱子挂在手上时提前松劲。
+- **抬箱确认 `has_lifted_box`**：结合 `left_hand.in_contact and right_hand.in_contact` 持续 `≥ 0.3 s` 与箱体高度上升共同判定，降低视觉/动捕单帧毛刺造成的误触发。
+
+### 6.7 极简参考实现骨架（`scripts/sim2real/revo2_tactile_ctrl.py`）
+
+```python
+class SingleRevo2TactileController:
+    """单手 50 Hz 解耦式触觉外环控制器（伪代码骨架，需对接实际 Revo 2 SDK）。"""
+
+    def __init__(self, q_guard, q_wrap, cfg):
+        self.q_guard = q_guard            # (6,) 保护性半张微弧手型
+        self.q_wrap = q_wrap              # (6,) 最大允许托抱闭合手型（无自碰撞）
+        self.cfg = cfg
+        self.state = "OPEN_GUARD"
+        self.u = 0.0                      # 归一化闭合进度 [0.0=q_guard, 1.0=q_wrap]
+        self.f_target = cfg.f_base
+        self._cnt_on = self._cnt_off = self._cnt_touch = self._cnt_slip = self._cnt_calm = 0
+
+    @property
+    def in_contact(self) -> bool:
+        return self.state in ("HOLD_REGULATE", "SLIP_BOOST", "OVERFORCE_YIELD")
+
+    def step(self, contact_intent: float, f_n: float, f_n_max: float,
+             f_t: float, f_t_down: float, p_prox: float, tactile_stale: bool):
+        # 1. 通信超时降级：冻结加力，仅允许安全张开
+        if tactile_stale:
+            if contact_intent < 0.25:
+                self.state = "RELEASE"
+                self.u = max(0.0, self.u - self.cfg.du_release)
+            return self._interp_q()
+
+        # 2. 全局过载抢占（护指最高优先级）
+        if f_n_max > self.cfg.f_finger_limit or f_n > self.cfg.f_hand_limit:
+            self.state = "OVERFORCE_YIELD"
+            self.u = max(0.0, self.u - self.cfg.du_yield)
+            return self._interp_q()
+
+        # 3. 意图防抖计数
+        self._cnt_on = self._cnt_on + 1 if contact_intent >= 0.50 else 0
+        self._cnt_off = self._cnt_off + 1 if contact_intent < 0.25 else 0
+        slip_idx = f_t / (f_n + 0.5)
+        is_slip = (slip_idx > self.cfg.mu_warn) and (f_t_down > self.cfg.f_t_min)
+
+        # 4. 五状态转移与闭合量 u 更新
+        if self.state == "OVERFORCE_YIELD":
+            if f_n_max < 0.7 * self.cfg.f_finger_limit and f_n < 0.7 * self.cfg.f_hand_limit:
+                self.state = "HOLD_REGULATE" if f_n >= self.cfg.f_touch else "OPEN_GUARD"
+        elif self.state == "OPEN_GUARD":
+            self.u, self.f_target = 0.0, self.cfg.f_base
+            if self._cnt_on >= 3:
+                self.state = "PRE_CLOSE"
+        elif self.state == "PRE_CLOSE":
+            if self._cnt_off >= 5:
+                self.state = "RELEASE"
+            else:
+                step_u = self.cfg.du_close * (0.5 if p_prox >= self.cfg.p_near else 1.0)
+                self.u = min(1.0, self.u + step_u)
+                self._cnt_touch = self._cnt_touch + 1 if f_n >= self.cfg.f_touch else 0
+                if self._cnt_touch >= 2:
+                    self.state = "HOLD_REGULATE"
+        elif self.state in ("HOLD_REGULATE", "SLIP_BOOST"):
+            if self._cnt_off >= 5:
+                self.state = "RELEASE"
+            else:
+                if is_slip:
+                    self._cnt_slip += 1
+                    self._cnt_calm = 0
+                    if self._cnt_slip >= 3:
+                        self.state = "SLIP_BOOST"
+                        self.f_target = min(self.cfg.f_max_safe, self.f_target + self.cfg.df_boost)
+                        self._cnt_slip = 0
+                else:
+                    self._cnt_slip = 0
+                    if self.state == "SLIP_BOOST" and slip_idx < 0.8 * self.cfg.mu_warn:
+                        self._cnt_calm += 1
+                        if self._cnt_calm >= 25:  # 稳定 0.5 s 后回到恒力态
+                            self.state = "HOLD_REGULATE"
+                            self._cnt_calm = 0
+                err = self.f_target - f_n
+                if abs(err) > self.cfg.f_deadband:
+                    du = max(-self.cfg.du_reg, min(self.cfg.du_reg, self.cfg.k_f * err))
+                    self.u = max(0.0, min(1.0, self.u + du))
+        elif self.state == "RELEASE":
+            self.u = max(0.0, self.u - self.cfg.du_release)
+            self.f_target = self.cfg.f_base
+            if self.u <= 1e-3 and f_n < self.cfg.f_release:
+                self.state = "OPEN_GUARD"
+
+        return self._interp_q()
+
+    def _interp_q(self):
+        return (1.0 - self.u) * self.q_guard + self.u * self.q_wrap
+```
+
+### 6.8 四步台架标定与联调顺序
+
+1. **Step 1 — 静态标定**：空载测 `10 s` 零偏与噪声峰值（确定 `F_touch / F_release`）；用测力计或标准砝码建立 SDK 原始读数到牛顿（`N`）的换算；手压测试纸箱测出不发生凹陷的最大安全力（设 `F_max_safe`）。
+2. **Step 2 — 极限手型验收**：离线测试 `u ∈ [0, 1]` 全行程插值，确认 `q_guard → q_wrap` 过程无拇指/四指自碰撞、无线束拉扯。
+3. **Step 3 — 原地静站递箱测试**：机器人原地 `Tracker` 零速站立（带吊绳），先关闭 `SLIP_BOOST` 调稳 `k_f` 与 `F_deadband`（无持续嗡鸣/震荡）；再人为轻向下拉箱子，确认 `SLIP_BOOST` 能及时增压防滑且 `OVERFORCE_YIELD` 手动按压可立刻泄力。
+4. **Step 4 — 全流程 `CarryBox` 联调**：先用 `0.4 ~ 0.6 kg` 空纸箱，再逐步加重至 `1.0 ~ 1.2 kg`；全程落盘 `contact_intent / F_n / F_n_max / F_t / slip_idx / state / u`，用于事后复盘阈值与对比实验（`固定手型` vs `外环触觉控制`）。
+
+---
+
+## 7. 上机前安全检查清单（Pre-Flight Checklist）
 
 - [x] **本体型号与自由度**：已通过规格表确认 **`G1edu-U2`（29-DoF，腰 3 + 臂 7×2）**；到货后仍需在 `unitree_sdk2` 中实测底层 `LowCmd` 控制权限与手腕电机型号。
 - [ ] **关节映射与转向**：悬空状态下核对 `0..28` 每个关节的 `sdk_to_policy` / `policy_to_sdk` 映射、正方向与零点校准。
@@ -255,9 +439,9 @@
 
 ---
 
-## 7. 宇树官方资源与开发 / 售后导航
+## 8. 宇树官方资源与开发 / 售后导航
 
-### 7.1 开发文档、开源与社区
+### 8.1 开发文档、开源与社区
 | 名称 | 链接 |
 | :--- | :--- |
 | 宇树官网 | https://www.unitree.com/cn |
@@ -268,14 +452,14 @@
 | 宇树应用平台（Unistore） | https://unistore.unitree.com/ |
 | 开发咨询（提交工单） | https://serviceconsole.unitree.com/index.html#/new-work-order?progress=1&type=develop_help |
 
-### 7.2 使用手册、视频与 APP
+### 8.2 使用手册、视频与 APP
 | 名称 | 链接 |
 | :--- | :--- |
 | 产品使用（视频教程） | https://serviceconsole.unitree.com/index.html#/tutorial-videos |
 | 产品使用（文档手册） | https://serviceconsole.unitree.com/index.html#/user-manuals |
 | APP 下载 | https://serviceconsole.unitree.com/index.html#/app-downloads |
 
-### 7.3 故障排查、序列号与售后维修
+### 8.3 故障排查、序列号与售后维修
 | 名称 | 链接 |
 | :--- | :--- |
 | 设备故障诊断 | https://serviceconsole.unitree.com/mobile/index.html#/help/HowtoUse |
