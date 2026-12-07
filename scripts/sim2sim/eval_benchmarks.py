@@ -369,6 +369,10 @@ def main() -> None:
     ap.add_argument("--action_delay_steps", type=int, default=0, help="Simulated control delay in 50Hz steps (e.g. 1 = 20ms).")
     ap.add_argument("--action_ema_alpha", type=float, default=1.0, help="Deployment EMA smoothing factor in (0, 1] (1.0 disables).")
     ap.add_argument("--substep_interp", action="store_true", help="Linearly interpolate PD target across 500Hz substeps.")
+    ap.add_argument("--obj_mass_kg", type=float, default=None, help="Optional object mass override (kg) for stress testing (e.g. 0.3 or 1.2).")
+    ap.add_argument("--obj_pos_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (m) on observed `obj_pos_b`.")
+    ap.add_argument("--obj_ori_noise_deg", type=float, default=0.0, help="Optional Gaussian angle noise std (deg) on observed `obj_ori_b`.")
+    ap.add_argument("--imu_ang_vel_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (rad/s) on observed IMU angular velocity.")
     ap.add_argument("--quick", action="store_true", help="Fast smoke subset (4 clips x 2 seeds, 3 angles).")
     ap.add_argument("--compare_isaac_json", type=str, default=None, help="Optional Isaac replay JSON for Sim-to-Sim gap check.")
     ap.add_argument("--out_json", type=str, default=None, help="Optional path to save JSON benchmark report.")
@@ -425,6 +429,10 @@ def main() -> None:
                 "action_delay_steps": args.action_delay_steps,
                 "action_ema_alpha": args.action_ema_alpha,
                 "substep_interp": args.substep_interp,
+                "obj_mass_kg": args.obj_mass_kg,
+                "obj_pos_noise_std": args.obj_pos_noise_std,
+                "obj_ori_noise_deg": args.obj_ori_noise_deg,
+                "imu_ang_vel_noise_std": args.imu_ang_vel_noise_std,
             },
         )
         report["clips"] = res
@@ -448,6 +456,10 @@ def main() -> None:
                 "action_delay_steps": args.action_delay_steps,
                 "action_ema_alpha": args.action_ema_alpha,
                 "substep_interp": args.substep_interp,
+                "obj_mass_kg": args.obj_mass_kg,
+                "obj_pos_noise_std": args.obj_pos_noise_std,
+                "obj_ori_noise_deg": args.obj_ori_noise_deg,
+                "imu_ang_vel_noise_std": args.imu_ang_vel_noise_std,
             },
         )
         report["oblique"] = res_ob

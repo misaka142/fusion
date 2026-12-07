@@ -72,6 +72,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--action_delay_steps", type=int, default=0, help="Optional simulated control delay in 50Hz steps (e.g. 1 = 20ms; default: 0).")
     p.add_argument("--action_ema_alpha", type=float, default=1.0, help="Optional deployment EMA smoothing factor in (0, 1] (1.0 disables).")
     p.add_argument("--substep_interp", action="store_true", help="Linearly interpolate PD target `q_target` across 500Hz physics substeps.")
+    p.add_argument("--obj_mass_kg", type=float, default=None, help="Optional object mass override (kg) for stress testing (e.g. 0.3 or 1.2).")
+    p.add_argument("--obj_pos_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (m) on observed `obj_pos_b`.")
+    p.add_argument("--obj_ori_noise_deg", type=float, default=0.0, help="Optional Gaussian angle noise std (deg) on observed `obj_ori_b`.")
+    p.add_argument("--imu_ang_vel_noise_std", type=float, default=0.0, help="Optional Gaussian noise std (rad/s) on observed IMU angular velocity.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="PyTorch inference device.")
 
     p.add_argument("--steps", type=int, default=None, help="Max 50Hz control steps to run (default: unlimited in viewer, 500 in headless/video).")
@@ -111,6 +115,10 @@ def main() -> None:
         action_delay_steps=args.action_delay_steps,
         action_ema_alpha=args.action_ema_alpha,
         substep_interp=args.substep_interp,
+        obj_mass_kg=args.obj_mass_kg,
+        obj_pos_noise_std=args.obj_pos_noise_std,
+        obj_ori_noise_deg=args.obj_ori_noise_deg,
+        imu_ang_vel_noise_std=args.imu_ang_vel_noise_std,
         seed=args.seed,
     )
 

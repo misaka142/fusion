@@ -290,6 +290,10 @@ class MuJoCoSim2SimRunner:
         action_delay_steps: int = 0,
         action_ema_alpha: float = 1.0,
         substep_interp: bool = False,
+        obj_mass_kg: float | None = None,
+        obj_pos_noise_std: float = 0.0,
+        obj_ori_noise_deg: float = 0.0,
+        imu_ang_vel_noise_std: float = 0.0,
         seed: int | None = None,
     ) -> None:
         if mode not in ("replay", "autonomous"):
@@ -318,6 +322,10 @@ class MuJoCoSim2SimRunner:
         self.action_delay_steps = max(0, int(action_delay_steps))
         self.action_ema_alpha = max(1e-3, min(1.0, float(action_ema_alpha)))
         self.substep_interp = bool(substep_interp)
+        self.obj_mass_kg = float(obj_mass_kg) if obj_mass_kg is not None else None
+        self.obj_pos_noise_std = max(0.0, float(obj_pos_noise_std))
+        self.obj_ori_noise_deg = max(0.0, float(obj_ori_noise_deg))
+        self.imu_ang_vel_noise_std = max(0.0, float(imu_ang_vel_noise_std))
         self.default_seed = seed
         self.active_seed: int | None = seed
 
@@ -412,6 +420,8 @@ class MuJoCoSim2SimRunner:
         self._action_delay_queue: list[np.ndarray] = []
         self._ema_action_np: np.ndarray | None = None
         self._prev_q_target_np: np.ndarray | None = None
+        self._obs_noise_rng = np.random.default_rng(0)
+        self._cur_obs_st: dict[str, Tensor] | None = None
 
     def _setup_mujoco_indices(self) -> None:
         """Build exact index permutations between MuJoCo qpos/qvel/ctrl and Policy 29-DoF joint order."""
@@ -477,6 +487,15 @@ class MuJoCoSim2SimRunner:
                 self.mj_model.actuator_forcerange[aid, 0] = -eff
                 self.mj_model.actuator_forcerange[aid, 1] = eff
 
+        # Optional object mass override (scales both mass & inertia uniformly for stress testing)
+        if self.obj_mass_kg is not None and self.obj_mass_kg > 0.0 and self.obj_body_id >= 0:
+            orig_m = float(self.mj_model.body_mass[self.obj_body_id])
+            if orig_m > 1e-8:
+                m_scale = self.obj_mass_kg / orig_m
+                self.mj_model.body_mass[self.obj_body_id] = self.obj_mass_kg
+                self.mj_model.body_inertia[self.obj_body_id] *= m_scale
+                mujoco.mj_setConst(self.mj_model, self.mj_data)
+
         # Precompute 3x3 object inertia tensor in `obj` local body frame for PhysX-isomorphic `angular_damping` (s^-1)
         iq = np.asarray(self.mj_model.body_iquat[self.obj_body_id], dtype=np.float64)
         iw, ix, iy, iz = iq[0], iq[1], iq[2], iq[3]
@@ -495,6 +514,38 @@ class MuJoCoSim2SimRunner:
     # ------------------------------------------------------------------
     # State Reading & Coordinate Conversions
     # ------------------------------------------------------------------
+
+    def _noisy_obs_state(self, st: dict[str, Tensor]) -> dict[str, Tensor]:
+        """Return observation-only noisy view of `st` without perturbing ground-truth eval tensors."""
+        if (
+            self.obj_pos_noise_std <= 0.0
+            and self.obj_ori_noise_deg <= 0.0
+            and self.imu_ang_vel_noise_std <= 0.0
+        ):
+            return st
+        out = dict(st)
+        rng = self._obs_noise_rng
+        if self.imu_ang_vel_noise_std > 0.0:
+            dw = rng.normal(0.0, self.imu_ang_vel_noise_std, size=(1, 3)).astype(np.float32)
+            out["base_ang_vel"] = st["base_ang_vel"] + torch.from_numpy(dw).to(self.device)
+        if self.obj_pos_noise_std > 0.0:
+            dp = rng.normal(0.0, self.obj_pos_noise_std, size=(1, 3)).astype(np.float32)
+            out["obj_pos_b"] = st["obj_pos_b"] + torch.from_numpy(dp).to(self.device)
+        if self.obj_ori_noise_deg > 0.0:
+            axis = rng.normal(0.0, 1.0, size=(3,))
+            an = float(np.linalg.norm(axis))
+            axis = axis / an if an > 1e-8 else np.array([0.0, 0.0, 1.0])
+            ang = float(rng.normal(0.0, math.radians(self.obj_ori_noise_deg)))
+            s_half = math.sin(0.5 * ang)
+            dq = torch.tensor(
+                [[math.cos(0.5 * ang), axis[0] * s_half, axis[1] * s_half, axis[2] * s_half]],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            noisy_qb = quat_normalize(quat_mul(dq, st["obj_quat_b"]))
+            out["obj_quat_b"] = noisy_qb
+            out["obj_ori_6d"] = sugar_rot6d_from_quat(noisy_qb)
+        return out
 
     def sync_target_from_viewer_mocap(self) -> None:
         """Read back `target_vis` mocap pose so Ctrl+Mouse dragging in `mujoco.viewer` updates the goal live!"""
@@ -757,6 +808,7 @@ class MuJoCoSim2SimRunner:
         ]
         self._ema_action_np = None
         self._prev_q_target_np = self.mj_data.qpos[self.pol_qpos_adrs].astype(np.float64, copy=True)
+        self._obs_noise_rng = np.random.default_rng((int(self.active_seed) if self.active_seed is not None else 0) + 9973)
 
         if self.canonicalize_box_c4 and self.spec.task_name == "CarryBox":
             o_q = self.mj_data.qpos[o_adr + 3 : o_adr + 7]
@@ -772,23 +824,25 @@ class MuJoCoSim2SimRunner:
             )
 
         st = self._read_mujoco_tensors()
+        st_obs = self._noisy_obs_state(st)
+        self._cur_obs_st = st_obs
         self.history = TrackerHistoryState(
-            base_ang_vel=st["base_ang_vel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
-            joint_pos_rel=st["joint_pos_rel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
-            joint_vel_rel=st["joint_vel_rel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
+            base_ang_vel=st_obs["base_ang_vel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
+            joint_pos_rel=st_obs["joint_pos_rel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
+            joint_vel_rel=st_obs["joint_vel_rel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
             actions=torch.zeros(1, HISTORY_LEN, 29, device=self.device),
-            project_gravity=st["project_gravity"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
+            project_gravity=st_obs["project_gravity"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
         )
 
         if self.mode == "autonomous":
             if use_clip_init:
                 init_cmd_bfs = self._get_clip_command_bfs(0)
             elif self._resolve_init_cmd_mode() == "zero_stand":
-                init_cmd_bfs = self._build_stand_cmd_bfs(st)
+                init_cmd_bfs = self._build_stand_cmd_bfs(st_obs)
             else:
-                init_cmd_bfs = self._build_walk_guide_cmd_bfs(st)
+                init_cmd_bfs = self._build_walk_guide_cmd_bfs(st_obs)
             self._init_cmd_exec_hist(init_cmd_bfs)
-            self._fill_generator_obs_buffer(st)
+            self._fill_generator_obs_buffer(st_obs)
             self._run_generator_inference()
             self.gen_plan_step = 0
             self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
@@ -884,7 +938,16 @@ class MuJoCoSim2SimRunner:
         """Execute one 50Hz policy control step (`decimation` MuJoCo physics substeps)."""
         assert self.history is not None
         self.sync_target_from_viewer_mocap()
-        st = self._read_mujoco_tensors()
+        has_obs_noise = (
+            self.obj_pos_noise_std > 0.0
+            or self.obj_ori_noise_deg > 0.0
+            or self.imu_ang_vel_noise_std > 0.0
+        )
+        st_obs = (
+            self._cur_obs_st
+            if (has_obs_noise and self._cur_obs_st is not None)
+            else self._read_mujoco_tensors()
+        )
 
         is_boundary_step = (self.step_count > 0) and self._replanned_prev_step
         self._replanned_prev_step = False
@@ -906,8 +969,8 @@ class MuJoCoSim2SimRunner:
                 self.history.joint_vel_rel.reshape(1, -1),
                 self.history.actions.reshape(1, -1),
                 self.history.project_gravity.reshape(1, -1),
-                st["obj_pos_b"],
-                st["obj_ori_6d"],
+                st_obs["obj_pos_b"],
+                st_obs["obj_ori_6d"],
             ],
             dim=-1,
         )
@@ -964,13 +1027,15 @@ class MuJoCoSim2SimRunner:
         self.step_count += 1
         self.last_action = raw_action.clone()
         st_next = self._read_mujoco_tensors()
+        st_next_obs = self._noisy_obs_state(st_next)
+        self._cur_obs_st = st_next_obs
 
         self.history = TrackerHistoryState(
-            base_ang_vel=torch.cat([self.history.base_ang_vel[:, 1:], st_next["base_ang_vel"].unsqueeze(1)], dim=1),
-            joint_pos_rel=torch.cat([self.history.joint_pos_rel[:, 1:], st_next["joint_pos_rel"].unsqueeze(1)], dim=1),
-            joint_vel_rel=torch.cat([self.history.joint_vel_rel[:, 1:], st_next["joint_vel_rel"].unsqueeze(1)], dim=1),
+            base_ang_vel=torch.cat([self.history.base_ang_vel[:, 1:], st_next_obs["base_ang_vel"].unsqueeze(1)], dim=1),
+            joint_pos_rel=torch.cat([self.history.joint_pos_rel[:, 1:], st_next_obs["joint_pos_rel"].unsqueeze(1)], dim=1),
+            joint_vel_rel=torch.cat([self.history.joint_vel_rel[:, 1:], st_next_obs["joint_vel_rel"].unsqueeze(1)], dim=1),
             actions=torch.cat([self.history.actions[:, 1:], self.last_action.unsqueeze(1)], dim=1),
-            project_gravity=torch.cat([self.history.project_gravity[:, 1:], st_next["project_gravity"].unsqueeze(1)], dim=1),
+            project_gravity=torch.cat([self.history.project_gravity[:, 1:], st_next_obs["project_gravity"].unsqueeze(1)], dim=1),
         )
 
         obj_z = float(st_next["obj_pos_w"][0, 2].item())
@@ -995,7 +1060,7 @@ class MuJoCoSim2SimRunner:
         if self.mode == "autonomous":
             # M1.0: Push executed cmd into FIFO so `self.last_command` strictly reflects `t - cmd_lag_steps`
             self._push_cmd_exec_hist(executed_cmd_36_bfs)
-            self._update_generator_obs_buffer(st_next)
+            self._update_generator_obs_buffer(st_next_obs)
 
             escaped_this_step = False
             unlocked_this_step = False
