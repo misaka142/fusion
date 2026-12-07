@@ -53,13 +53,24 @@ Get-Content SHA256SUMS.txt | ForEach-Object {
     if ($actual -eq $expected) { "[OK]   $file" } else { throw "[FAIL] $file hash mismatch!" }
 }
 
-# 2) 使用冻结权重运行自由起步（walk_guide）+ 20 ms 延迟 + 子步插值 MuJoCo 回放
+# 2) 使用冻结权重运行自由起步（walk_guide）MuJoCo 回放（已实测通过）
+#    注：--substep_interp 会额外引入约 +10 ms（0.5 步）线性插值群延迟，
+#        请勿与 --action_delay_steps 1 (20 ms) 叠加（否则总延迟 ~30 ms 超出 0~20 ms 训练包络）
 Set-Location D:\robot\rework\fusion
 D:\anaconda\envs\DRL_env\python.exe scripts/sim2sim/run_sim2sim.py `
   --task CarryBox --mode autonomous `
   --tracker_ckpt "sim2real\releases\sim2real_v1_rubber_hand\tracker_stand_v2.pt" `
   --generator_ckpt "sim2real\releases\sim2real_v1_rubber_hand\generator_54d_v2.ckpt" `
   --obj_pos 1.15 0.0 0.17 --target_pos 1.85 0.0 0.17 `
-  --init_cmd_mode walk_guide --action_delay_steps 1 --substep_interp `
+  --init_cmd_mode walk_guide `
+  --seed 1 --device cuda
+
+# 3) 可选：仅开 --substep_interp 模拟 ~10 ms 轻度延迟 + 平滑插值（已实测通过）
+D:\anaconda\envs\DRL_env\python.exe scripts/sim2sim/run_sim2sim.py `
+  --task CarryBox --mode autonomous `
+  --tracker_ckpt "sim2real\releases\sim2real_v1_rubber_hand\tracker_stand_v2.pt" `
+  --generator_ckpt "sim2real\releases\sim2real_v1_rubber_hand\generator_54d_v2.ckpt" `
+  --obj_pos 1.15 0.0 0.17 --target_pos 1.85 0.0 0.17 `
+  --init_cmd_mode walk_guide --substep_interp `
   --seed 1 --device cuda
 ```

@@ -20,7 +20,7 @@
 | **参考箱体规格** | `box_spec.json` | `351` | `a5fdba22b2e69ac802f20a6c8a79d049d34e60161850c99c7775259dbafee87d` |
 | *备选 `Generator`（留存 `ckpts/`）* | *`generator_her_ft.ckpt`* | *`33,235,371`* | *`5fd3aecec845d5b63e65332f5996b55b6d7016af7b5e9b9b4192da76daf8f8cf`* |
 
-- **关键推理参数**：`Tracker 50 Hz` / `Generator 2.5 Hz`（`interval=20`）/ `cmd_lag_steps=5` / `crossfade_steps=4` / **自由起步必须设 `init_cmd_mode="walk_guide"`**（消除 `zero_stand` 退后撤离多模态歧义）/ 真机锁存距离门限建议放宽至 `0.38 m` / 推荐开启 `50→500 Hz` 子步线性插值。
+- **关键推理参数**：`Tracker 50 Hz` / `Generator 2.5 Hz`（`interval=20`）/ `cmd_lag_steps=5` / `crossfade_steps=4` / **自由起步必须设 `init_cmd_mode="walk_guide"`**（消除 `zero_stand` 退后撤离多模态歧义）/ 真机锁存距离门限建议放宽至 `0.38 m` / **`substep_interp` 默认关闭**（它会额外引入 `~10 ms` 群延迟，仅在实测总线总延迟 `< 10 ms` 时才考虑开启；真机建议总等效延迟控在 **`≤ 15 ms`**）。
 - **核心仿真验收指标**：
   - `0 ms` 50 clips：`no_fall = 92% (46/50)`、`lift = 100%`、`settle = 96%`、`latch = 84%`、`pre_err` 中位 `15.0 cm`（P25 `8.8 cm`、`≤20 cm` 占 `70%`）、`post_qvel = 0.181 rad/s`（锁存 **`0.143 rad/s`**）；
   - `20 ms (delay=1)` 20 clips：`no_fall = 85%`、`lift = 95%`、`settle = 90%`、`pre_err = 21.5 cm`、`post_qvel = 0.199 rad/s`（锁存）；

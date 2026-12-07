@@ -46,11 +46,11 @@ control:
   walk_guide_yaw_max_rads: 0.60
   enable_settle_latch: true
   settle_latch_xy_thresh_m: 0.38      # Slightly relaxed from sim 0.32m for real delay/noise
-  substep_interp: true
-  action_ema_alpha: 1.0               # 1.0 = off; try 0.7~0.85 only if micro-jitter remains
+  substep_interp: false               # Adds ~10ms group delay; only enable when total link delay < 10ms!
+  action_ema_alpha: 1.0               # 1.0 = off; avoid stacking filter lag onto hardware delay
 
 safety:
-  max_control_delay_ms: 20.0          # Hard budget (40ms drops no_fall to 60%)
+  max_control_delay_ms: 15.0          # Recommended <=15ms (20ms is edge on OOD free-start; 30~40ms destabilizes!)
   max_tilt_deg: 40.0                  # Cut to safe damping (kp=0) above 40 deg roll/pitch
   soft_joint_pos_limit_factor: 0.90
   startup_ramp_s: 2.5
