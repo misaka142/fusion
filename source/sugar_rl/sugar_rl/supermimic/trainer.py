@@ -79,6 +79,8 @@ class SuperMimicTrainCfg:
     residual_jerk_weight: float = 0.25               # 2nd-order residual jerk penalty (suppresses high-freq chatter)
     torso_sway_weight: float = 0.0                   # Extra local roll/pitch sway penalty in BPTT imagination
     stand_still_weight: float = 0.0                  # Anti-tiptoe foot-grounding & zero-vel stance penalty during static refs
+    flat_feet_weight: float = 0.0                    # Stance foot sole roll/pitch alignment penalty against reference
+    action_delay_prob: float = 0.0                   # Per-rollout prob of 1-step (20ms) causal action delay in Tracker BPTT
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier (e.g. 2.5 for Generator robustness)
     policy_lr: float = 3e-4
     lr_min_scale: float = 0.15                       # Cosine LR decay floor multiplier
@@ -203,6 +205,7 @@ class SuperMimicTrainer:
         self.cfg = cfg or SuperMimicTrainCfg()
         self.task.torso_sway_weight = float(self.cfg.torso_sway_weight)
         self.task.stand_still_weight = float(self.cfg.stand_still_weight)
+        self.task.flat_feet_weight = float(self.cfg.flat_feet_weight)
         self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
@@ -705,6 +708,7 @@ class SuperMimicTrainer:
         fut_obj_rot: Tensor | None = None,
         t_fut_anc_rot: Tensor | None = None,
         t_fut_obj_rot: Tensor | None = None,
+        action_delay_mask: Tensor | None = None,
     ) -> tuple[Any, ...]:
         """Single branchless 50Hz imagination step (policy + WM + FK + reward), ready for torch.compile."""
         anc_i = self.fk.anchor_tracked_idx
@@ -807,6 +811,9 @@ class SuperMimicTrainer:
                 step_bc = raw_bc * bc_gate
             else:
                 step_bc = raw_bc
+            if action_delay_mask is not None:
+                # Teacher (Refiner) is zero-delay; mask BC on 1-step-delayed rollouts so BPTT learns lead compensation
+                step_bc = step_bc * (1.0 - action_delay_mask.squeeze(-1))
         else:
             step_bc = self._zero_scalar
 
@@ -815,8 +822,15 @@ class SuperMimicTrainer:
         next_prev2_res = prev_res
         next_prev_res = res_cur * (1.0 - step0_flag) + res_cur.detach() * step0_flag
 
+        # Causal 0/1-step (0/20ms) actuator delay: WM stays strictly Markovian on executed `a_exec`,
+        # while `prev_a` stays differentiable so gradients from `s_{t+2}` train lead compensation on `a_cur`.
+        a_exec = (
+            a_cur
+            if action_delay_mask is None
+            else (1.0 - action_delay_mask) * a_cur + action_delay_mask * prev_a
+        )
         s_next, c_logits = self._raw_world_model.step(
-            self.task, s_cur, a_cur, xi, fk_res=fk_cur, obj_rotmat_w=R_obj_cur, update_rms=False
+            self.task, s_cur, a_exec, xi, fk_res=fk_cur, obj_rotmat_w=R_obj_cur, update_rms=False
         )
         fk_next = self.task.run_fk(s_next, with_quat=False, with_anchor_quat=False)
 
@@ -1005,6 +1019,11 @@ class SuperMimicTrainer:
                 h_qd = hist_cur.joint_vel_rel if hist_cur is not None else None
                 h_act = hist_cur.actions if hist_cur is not None else None
                 h_grav = hist_cur.project_gravity if hist_cur is not None else None
+                action_delay_mask = (
+                    (torch.rand((B, 1), device=self.device) < float(self.cfg.action_delay_prob)).float()
+                    if (is_tracker and self.cfg.action_delay_prob > 0.0)
+                    else None
+                )
 
                 for tau in range(H):
                     t_cur = t_0 + tau
@@ -1168,6 +1187,7 @@ class SuperMimicTrainer:
                         fut_obj_rot,
                         t_fut_anc_rot,
                         t_fut_obj_rot,
+                        action_delay_mask,
                     )
 
                     if self.teacher_policy is not None:

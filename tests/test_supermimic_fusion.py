@@ -2625,6 +2625,119 @@ def test_19_anti_tiptoe_stance_and_54d_precision_upgrades() -> None:
     print("[PASS] Test 19: Anti-tiptoe static stance shaping/gating & 54D shortcut-breaking + terminal upsampling verified")
 
 
+def test_20_tracker_stand_v2_flat_feet_upright_gate_and_delay() -> None:
+    """Verify tracker_stand_v2 upgrades: static/stance flat-foot tilt penalty, crouch upright_gate, & causal 1-step BPTT delay."""
+    import math
+    from sugar_rl.supermimic.hoi_task import RefFrame
+
+    torch.manual_seed(2030)
+    fk = FastTreeKinematics(device=DEVICE)
+    B = 4
+    q_def = fk.default_joint_pos.unsqueeze(0).expand(B, -1)
+    r_pos = torch.tensor([[0.0, 0.0, 0.752]], device=DEVICE).expand(B, -1)
+    r_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=DEVICE).expand(B, -1)
+    z3 = torch.zeros(B, 3, device=DEVICE)
+    z29 = torch.zeros(B, 29, device=DEVICE)
+    obj_p = torch.tensor([[0.55, 0.0, 0.17]], device=DEVICE).expand(B, -1)
+    obj_q = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=DEVICE).expand(B, -1)
+    a_zero = torch.zeros(B, 29, device=DEVICE)
+
+    fk_ref = fk(r_pos, r_quat, q_def, z3, z3, z29, with_quat=True)
+    ref_static = RefFrame(
+        joint_pos=q_def.clone(), joint_vel=z29.clone(),
+        body_pos_w=fk_ref.tracked_pos_w.clone(), body_quat_w=fk_ref.tracked_quat_w.clone(),
+        body_lin_vel_w=torch.zeros_like(fk_ref.tracked_pos_w), body_ang_vel_w=torch.zeros_like(fk_ref.tracked_pos_w),
+        obj_pos_w=obj_p.clone(), obj_quat_w=obj_q.clone(), obj_lin_vel_w=z3.clone(), obj_ang_vel_w=z3.clone(),
+        contact_label=torch.zeros(B, device=DEVICE),
+    )
+
+    # 1) Tilted left ankle (~8.6 deg = 0.15 rad) while grounded (p_gnd=1, ankle_z <= 0.036m) must be penalized by pen_flat & flat_feet
+    l_ank_pitch = fk.env_joint_names.index("left_ankle_pitch_joint")
+    q_tilt = q_def.clone()
+    q_tilt[:, l_ank_pitch] = q_tilt[:, l_ank_pitch] + 0.15
+    q_tilt = q_tilt.detach().requires_grad_(True)
+    s_flat = SugarHOITask.pack_state(r_pos, r_quat, q_def, z3, z3, z29, obj_p, obj_q, z3, z3)
+    s_tilt = SugarHOITask.pack_state(r_pos, r_quat, q_tilt, z3, z3, z29, obj_p, obj_q, z3, z3)
+    logits_gnd = torch.tensor([[-10.0, -10.0, 10.0, 10.0, -20.0]], device=DEVICE).expand(B, 5)
+    logits_air = torch.tensor([[-10.0, -10.0, -10.0, -10.0, -20.0]], device=DEVICE).expand(B, 5)
+
+    task_base = SugarHOITask(fk, "CarryBox", stage="tracker", stand_still_weight=0.0, flat_feet_weight=0.0)
+    task_still = SugarHOITask(fk, "CarryBox", stage="tracker", stand_still_weight=0.5, flat_feet_weight=0.0)
+    task_ff = SugarHOITask(fk, "CarryBox", stage="tracker", stand_still_weight=0.0, flat_feet_weight=12.0)
+
+    r_b, _, _ = task_base.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_static, contact_logits=logits_gnd, imagination_shaping=True)
+    r_s, _, _ = task_still.compute_reward_and_termination(s_flat, s_tilt, a_zero, a_zero, ref_cur=ref_static, contact_logits=logits_gnd, imagination_shaping=True)
+    assert float((r_b - r_s).mean().item()) > 0.004, f"Static pen_flat too weak on 8.6-deg tilted grounded foot: {(r_b - r_s).mean().item()}"
+    r_s.sum().backward()
+    assert q_tilt.grad is not None and float(q_tilt.grad[:, l_ank_pitch].abs().mean().item()) > 1e-4
+
+    # 2) Low-crouch static reference (`ref_pelvis_z = 0.52m < 0.58m`) must zero out `upright_gate` (free low-crouch recovery steps)
+    bpos_crouch = fk_ref.tracked_pos_w.clone()
+    bpos_crouch[:, 0, 2] = 0.52
+    ref_crouch = RefFrame(
+        joint_pos=q_def.clone(), joint_vel=z29.clone(),
+        body_pos_w=bpos_crouch, body_quat_w=fk_ref.tracked_quat_w.clone(),
+        body_lin_vel_w=torch.zeros_like(bpos_crouch), body_ang_vel_w=torch.zeros_like(bpos_crouch),
+        obj_pos_w=obj_p.clone(), obj_quat_w=obj_q.clone(), obj_lin_vel_w=z3.clone(), obj_ang_vel_w=z3.clone(),
+        contact_label=torch.zeros(B, device=DEVICE),
+    )
+    r_cb, _, _ = task_base.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_crouch, contact_logits=logits_gnd, imagination_shaping=True)
+    r_cs, _, _ = task_still.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_crouch, contact_logits=logits_gnd, imagination_shaping=True)
+    assert float((r_cb - r_cs).abs().max().item()) < 1e-7, "stand_still_weight leaked into low-crouch box placement!"
+
+    # 3) Stance `flat_feet_weight` active when grounded & deviating, zero when airborne, zero when matching tilted reference
+    r_ff_gnd, _, _ = task_ff.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_static, contact_logits=logits_gnd, imagination_shaping=True)
+    r_b_air, _, _ = task_base.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_static, contact_logits=logits_air, imagination_shaping=True)
+    r_ff_air, _, _ = task_ff.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_static, contact_logits=logits_air, imagination_shaping=True)
+    assert float((r_b - r_ff_gnd).mean().item()) > 0.004, "flat_feet_weight failed to penalize tilted stance foot!"
+    assert float((r_b_air - r_ff_air).abs().max().item()) < 1e-4, "flat_feet_weight leaked into airborne swing foot!"
+    fk_tilt_ref = fk(r_pos, r_quat, q_tilt.detach(), z3, z3, z29, with_quat=True)
+    ref_tilted = RefFrame(
+        joint_pos=q_tilt.detach().clone(), joint_vel=z29.clone(),
+        body_pos_w=fk_tilt_ref.tracked_pos_w.clone(), body_quat_w=fk_tilt_ref.tracked_quat_w.clone(),
+        body_lin_vel_w=torch.zeros_like(fk_tilt_ref.tracked_pos_w), body_ang_vel_w=torch.zeros_like(fk_tilt_ref.tracked_pos_w),
+        obj_pos_w=obj_p.clone(), obj_quat_w=obj_q.clone(), obj_lin_vel_w=z3.clone(), obj_ang_vel_w=z3.clone(),
+        contact_label=torch.zeros(B, device=DEVICE),
+    )
+    r_bt, _, _ = task_base.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_tilted, contact_logits=logits_gnd, imagination_shaping=True)
+    r_fft, _, _ = task_ff.compute_reward_and_termination(s_flat, s_tilt.detach(), a_zero, a_zero, ref_cur=ref_tilted, contact_logits=logits_gnd, imagination_shaping=True)
+    assert float((r_bt - r_fft).abs().max().item()) < 1e-6, "flat_feet_weight penalized foot matching tilted reference!"
+
+    # 4) Causal 1-step (20ms) BPTT action delay in SuperMimicTrainer + Teacher BC masking on delayed rollouts
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        b_ref = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        cfg_ref = SuperMimicTrainCfg(
+            steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=4,
+            policy_updates_per_iter=1, policy_batch_size=8, save_interval=1,
+            enable_tensorboard=False, compile_models=False,
+        )
+        t_ref = SuperMimicTrainer(b_ref, tmp / "ref", cfg_ref)
+        ref_ckpt = t_ref.learn(max_iterations=1)
+
+        b_trk = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
+        cfg_delay = SuperMimicTrainCfg(
+            steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=4,
+            policy_updates_per_iter=1, policy_batch_size=8, frontier_sample_frac=0.0,
+            stand_still_weight=0.48, flat_feet_weight=12.0, action_delay_prob=1.0,
+            bc_init_coef=1.0, enable_tensorboard=False, compile_models=False,
+        )
+        t_trk = SuperMimicTrainer(b_trk, tmp / "trk_delay", cfg_delay, teacher_ckpt=ref_ckpt)
+        t_trk.collect_rollout()
+        t_trk.update_world_model()
+        w_before = [p.detach().clone() for p in t_trk._raw_policy.parameters() if p.requires_grad]
+        pol_stats = t_trk.update_policy(iteration=0)
+        assert abs(float(pol_stats.get("policy/bc_loss", 0.0))) < 1e-7, (
+            f"Expected zero Teacher BC when action_delay_prob=1.0, got {pol_stats.get('policy/bc_loss')}"
+        )
+        w_delta = max(float((p.detach() - wb).abs().max().item()) for p, wb in zip((x for x in t_trk._raw_policy.parameters() if x.requires_grad), w_before))
+        assert math.isfinite(w_delta) and w_delta > 0.0, f"Policy did not update through 1-step delayed BPTT (delta={w_delta})"
+
+    print("[PASS] Test 20: tracker_stand_v2 flat-foot tilt penalty, crouch upright_gate & causal 1-step BPTT delay verified")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -2646,4 +2759,5 @@ if __name__ == "__main__":
     test_17_audit_fixes_verification()
     test_18_step4_proprio_generator_and_full_audit_fixes()
     test_19_anti_tiptoe_stance_and_54d_precision_upgrades()
-    print("\nALL 19 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_20_tracker_stand_v2_flat_feet_upright_gate_and_delay()
+    print("\nALL 20 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

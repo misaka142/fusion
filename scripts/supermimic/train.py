@@ -113,6 +113,18 @@ parser.add_argument(
     help="Fraction of synthetic zero-velocity upright standing clips appended in-memory during training (e.g. 0.18).",
 )
 parser.add_argument(
+    "--flat_feet_weight",
+    type=float,
+    default=0.0,
+    help="Stance foot sole roll/pitch alignment penalty weight against reference during BPTT (e.g. 12.0).",
+)
+parser.add_argument(
+    "--action_delay_prob",
+    type=float,
+    default=0.0,
+    help="Per-rollout probability of 1-step (20ms) causal action delay in Tracker BPTT (e.g. 0.50 for 0~1 step DR).",
+)
+parser.add_argument(
     "--cmd_noise_scale",
     type=float,
     default=1.0,
@@ -293,6 +305,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         ),
         torso_sway_weight=args_cli.torso_sway_weight,
         stand_still_weight=args_cli.stand_still_weight,
+        flat_feet_weight=args_cli.flat_feet_weight,
+        action_delay_prob=max(0.0, min(1.0, float(args_cli.action_delay_prob))),
         cmd_noise_scale=args_cli.cmd_noise_scale,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,

@@ -69,6 +69,9 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--no_settle_latch", action="store_true", help="Disable Phase I steady-state placement latch.")
     p.add_argument("--no_deadlock_escape", action="store_true", help="Disable Phase I pre-pickup deadlock escape.")
     p.add_argument("--canonicalize_box_c4", action="store_true", help="Optional static initial C4 box yaw canonicalization (default: off).")
+    p.add_argument("--action_delay_steps", type=int, default=0, help="Optional simulated control delay in 50Hz steps (e.g. 1 = 20ms; default: 0).")
+    p.add_argument("--action_ema_alpha", type=float, default=1.0, help="Optional deployment EMA smoothing factor in (0, 1] (1.0 disables).")
+    p.add_argument("--substep_interp", action="store_true", help="Linearly interpolate PD target `q_target` across 500Hz physics substeps.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="PyTorch inference device.")
 
     p.add_argument("--steps", type=int, default=None, help="Max 50Hz control steps to run (default: unlimited in viewer, 500 in headless/video).")
@@ -105,6 +108,9 @@ def main() -> None:
         enable_settle_latch=not args.no_settle_latch,
         enable_deadlock_escape=not args.no_deadlock_escape,
         canonicalize_box_c4=args.canonicalize_box_c4,
+        action_delay_steps=args.action_delay_steps,
+        action_ema_alpha=args.action_ema_alpha,
+        substep_interp=args.substep_interp,
         seed=args.seed,
     )
 

@@ -287,6 +287,9 @@ class MuJoCoSim2SimRunner:
         enable_settle_latch: bool = True,
         enable_deadlock_escape: bool = True,
         canonicalize_box_c4: bool = False,
+        action_delay_steps: int = 0,
+        action_ema_alpha: float = 1.0,
+        substep_interp: bool = False,
         seed: int | None = None,
     ) -> None:
         if mode not in ("replay", "autonomous"):
@@ -312,6 +315,9 @@ class MuJoCoSim2SimRunner:
         self.enable_settle_latch = bool(enable_settle_latch)
         self.enable_deadlock_escape = bool(enable_deadlock_escape)
         self.canonicalize_box_c4 = bool(canonicalize_box_c4)
+        self.action_delay_steps = max(0, int(action_delay_steps))
+        self.action_ema_alpha = max(1e-3, min(1.0, float(action_ema_alpha)))
+        self.substep_interp = bool(substep_interp)
         self.default_seed = seed
         self.active_seed: int | None = seed
 
@@ -403,6 +409,9 @@ class MuJoCoSim2SimRunner:
         self.placement_err_xy_at_settle: float = float("nan")
         self.c4_box_quat_mul: Tensor | None = None
         self.last_cmd_jump_rad: float = 0.0
+        self._action_delay_queue: list[np.ndarray] = []
+        self._ema_action_np: np.ndarray | None = None
+        self._prev_q_target_np: np.ndarray | None = None
 
     def _setup_mujoco_indices(self) -> None:
         """Build exact index permutations between MuJoCo qpos/qvel/ctrl and Policy 29-DoF joint order."""
@@ -743,6 +752,11 @@ class MuJoCoSim2SimRunner:
         self.placement_err_xy_at_settle = float("nan")
         self.last_cmd_jump_rad = 0.0
         self.c4_box_quat_mul = None
+        self._action_delay_queue = [
+            np.zeros(29, dtype=np.float64) for _ in range(self.action_delay_steps)
+        ]
+        self._ema_action_np = None
+        self._prev_q_target_np = self.mj_data.qpos[self.pol_qpos_adrs].astype(np.float64, copy=True)
 
         if self.canonicalize_box_c4 and self.spec.task_name == "CarryBox":
             o_q = self.mj_data.qpos[o_adr + 3 : o_adr + 7]
@@ -898,22 +912,44 @@ class MuJoCoSim2SimRunner:
             dim=-1,
         )
 
-        # 2. Tracker forward pass -> raw action `a` (1, 29) -> PD target `q_target`
+        # 2. Tracker forward pass -> raw action `a` (1, 29) -> optional delay/EMA -> PD target `q_target`
         raw_action = self.tracker.policy.act_inference(obs_510)
         raw_act_np = raw_action[0].detach().cpu().numpy().astype(np.float64)
-        q_target_np = self.q_def_np + self.scale_np * raw_act_np
+        if self.action_delay_steps > 0:
+            exec_act_np = self._action_delay_queue.pop(0)
+            self._action_delay_queue.append(raw_act_np)
+        else:
+            exec_act_np = raw_act_np
+        if self.action_ema_alpha < 1.0:
+            if self._ema_action_np is None:
+                self._ema_action_np = exec_act_np.copy()
+            else:
+                a_f = self.action_ema_alpha
+                self._ema_action_np = a_f * exec_act_np + (1.0 - a_f) * self._ema_action_np
+            exec_act_np = self._ema_action_np
+        q_target_np = self.q_def_np + self.scale_np * exec_act_np
+        q_prev_np = self._prev_q_target_np if self._prev_q_target_np is not None else q_target_np
 
         # 3. Step MuJoCo physics `decimation` times with 500Hz implicit PD (`ImplicitActuatorCfg` isomorphic)
         ov_adr = self.obj_dof_adr
         ang_damp = float(self.spec.angular_damping)
-        if self._use_implicit_pos_actuators:
+        use_interp = self.substep_interp and self.decimation > 1
+        if self._use_implicit_pos_actuators and not use_interp:
             self.mj_data.ctrl[self.pol_ctrl_ids] = q_target_np
-        for _ in range(self.decimation):
-            if not self._use_implicit_pos_actuators:
+        for sub_i in range(self.decimation):
+            if use_interp:
+                frac = float(sub_i + 1) / float(self.decimation)
+                q_sub_np = (1.0 - frac) * q_prev_np + frac * q_target_np
+            else:
+                q_sub_np = q_target_np
+            if self._use_implicit_pos_actuators:
+                if use_interp:
+                    self.mj_data.ctrl[self.pol_ctrl_ids] = q_sub_np
+            else:
                 q_cur = self.mj_data.qpos[self.pol_qpos_adrs]
                 qd_cur = self.mj_data.qvel[self.pol_dof_adrs]
                 tau = np.clip(
-                    self.kp_np * (q_target_np - q_cur) - self.kd_np * qd_cur,
+                    self.kp_np * (q_sub_np - q_cur) - self.kd_np * qd_cur,
                     -self.eff_np,
                     self.eff_np,
                 )
@@ -922,6 +958,7 @@ class MuJoCoSim2SimRunner:
                 w_obj_b = self.mj_data.qvel[ov_adr + 3 : ov_adr + 6]
                 self.mj_data.qfrc_applied[ov_adr + 3 : ov_adr + 6] = -ang_damp * (self.obj_inertia_body_np @ w_obj_b)
             mujoco.mj_step(self.mj_model, self.mj_data)
+        self._prev_q_target_np = q_target_np.copy()
 
         # 4. Advance step counter, rolling 5-step proprioception history & next reference command
         self.step_count += 1

@@ -366,6 +366,9 @@ def main() -> None:
     ap.add_argument("--n_clips", type=int, default=10)
     ap.add_argument("--max_steps", type=int, default=600)
     ap.add_argument("--oblique_dist", type=float, default=DEFAULT_OBLIQUE_DIST_M)
+    ap.add_argument("--action_delay_steps", type=int, default=0, help="Simulated control delay in 50Hz steps (e.g. 1 = 20ms).")
+    ap.add_argument("--action_ema_alpha", type=float, default=1.0, help="Deployment EMA smoothing factor in (0, 1] (1.0 disables).")
+    ap.add_argument("--substep_interp", action="store_true", help="Linearly interpolate PD target across 500Hz substeps.")
     ap.add_argument("--quick", action="store_true", help="Fast smoke subset (4 clips x 2 seeds, 3 angles).")
     ap.add_argument("--compare_isaac_json", type=str, default=None, help="Optional Isaac replay JSON for Sim-to-Sim gap check.")
     ap.add_argument("--out_json", type=str, default=None, help="Optional path to save JSON benchmark report.")
@@ -419,6 +422,9 @@ def main() -> None:
                 "crossfade_steps": 4,
                 "enable_settle_latch": True,
                 "enable_deadlock_escape": True,
+                "action_delay_steps": args.action_delay_steps,
+                "action_ema_alpha": args.action_ema_alpha,
+                "substep_interp": args.substep_interp,
             },
         )
         report["clips"] = res
@@ -439,6 +445,9 @@ def main() -> None:
                 "crossfade_steps": 4,
                 "enable_settle_latch": True,
                 "enable_deadlock_escape": True,
+                "action_delay_steps": args.action_delay_steps,
+                "action_ema_alpha": args.action_ema_alpha,
+                "substep_interp": args.substep_interp,
             },
         )
         report["oblique"] = res_ob
