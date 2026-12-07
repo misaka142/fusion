@@ -10,7 +10,7 @@
 ## 0. 已冻结 Sim-to-Real 候选模型基线（`sim2real_v1_rubber_hand`）
 
 > **状态**：✅ 已完成 500 Hz MuJoCo Sim-to-Sim 基准与极限压测；🚧 **尚未进行真机实测验证**。  
-> **适用硬件**：**方案 A — `G1edu-U2` (29-DoF) + 宇树官方橡胶假手 (`170 g`/只)**（大权重存放于本地与服务器 `outputs/.../releases/sim2real_v1_rubber_hand/`，不提交至 GitHub）。  
+> **适用硬件**：**方案 A — `G1edu-U2` (29-DoF) + 宇树官方橡胶假手 (`170 g`/只)**（冻结目录位于 [`sim2real/releases/sim2real_v1_rubber_hand/`](../sim2real/README.md)，大权重已被 `sim2real/.gitignore` 屏蔽，不提交至 GitHub）。  
 > **冻结代码基线**：分支 `v2-speed-opt`，commit `af5ea4d`（冻结时间 `2026-12-07`）。
 
 | 角色 | 文件名 | 大小 (Bytes) | SHA256 |

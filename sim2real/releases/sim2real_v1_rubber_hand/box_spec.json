@@ -1,0 +1,20 @@
+{
+  "dataset": "diplo_sbto_lafan1_palmgrasp_v3",
+  "task": "CarryBox",
+  "box_size_xyz": [
+    0.31,
+    0.31,
+    0.34
+  ],
+  "box_center_xyz": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "mass_kg": 0.6,
+  "pickup_stretch": 1.65,
+  "hull_vertices": 8,
+  "hull_faces": 12,
+  "mesh_file": "obj_aligned.obj",
+  "usd_file": "obj_aligned.usda"
+}

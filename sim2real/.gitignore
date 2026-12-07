@@ -1,0 +1,23 @@
+# Ignore large binary weights, exported engines, videos, and raw real-robot logs
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.onnx.data
+*.engine
+*.trt
+*.plan
+*.bin
+*.npz
+*.npy
+*.mp4
+*.avi
+*.bag
+*.mcap
+*.h5
+*.zarr
+
+logs/*
+!logs/.gitkeep
+exports/*
+!exports/.gitkeep

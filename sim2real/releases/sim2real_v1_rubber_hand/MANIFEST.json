@@ -1,0 +1,108 @@
+{
+  "release_id": "sim2real_v1_rubber_hand",
+  "created_at": "2026-12-07 21:41:36",
+  "status": "sim2sim_verified_candidate_not_real_robot_tested",
+  "hardware_target": "Unitree G1edu-U2 (29-DoF) + Official Unitree Rubber Hands (170 g/hand, Plan A)",
+  "git_branch": "v2-speed-opt",
+  "git_commit": "af5ea4d",
+  "files": {
+    "tracker_stand_v2.pt": {
+      "role": "tracker",
+      "tier": "primary",
+      "bytes": 49231666,
+      "sha256": "2ca8c2dab4188079ec8885fe9a8e309a79cbbe5bccd01a62950fc17df59b7acc"
+    },
+    "generator_54d_v2.ckpt": {
+      "role": "generator",
+      "tier": "primary",
+      "bytes": 66455319,
+      "sha256": "1d98d2082c9553ee1c5d44cd17e7c696bdd20605e68bda0eb587184d1a41fbb8"
+    },
+    "box_spec.json": {
+      "role": "box_spec",
+      "tier": "reference",
+      "bytes": 351,
+      "sha256": "a5fdba22b2e69ac802f20a6c8a79d049d34e60161850c99c7775259dbafee87d"
+    }
+  },
+  "optional_backup_generator_in_ckpts": {
+    "name": "generator_her_ft.ckpt",
+    "bytes": 33235371,
+    "sha256": "5fd3aecec845d5b63e65332f5996b55b6d7016af7b5e9b9b4192da76daf8f8cf"
+  },
+  "inference_config": {
+    "tracker_hz": 50,
+    "generator_hz": 2.5,
+    "generator_call_interval_steps": 20,
+    "cmd_lag_steps": 5,
+    "crossfade_steps": 4,
+    "init_cmd_mode": "walk_guide",
+    "enable_settle_latch": true,
+    "recommended_real_latch_xy_thresh_m": 0.38,
+    "max_safe_control_delay_ms": 20,
+    "recommended_substep_interp": true,
+    "action_dim": 36,
+    "tracker_obs_dim": 510,
+    "generator_obs_dim": 54,
+    "use_proprio": false,
+    "use_ema": true
+  },
+  "sim2sim_benchmarks_mujoco_500hz": {
+    "clips_50_0ms": {
+      "no_fall_rate": 0.92,
+      "lift_rate": 1.0,
+      "settle_rate": 0.96,
+      "latch_rate": 0.84,
+      "pre_latch_xy_err_p25_p50_p75_m": [
+        0.0879,
+        0.1495,
+        0.2009
+      ],
+      "final_xy_err_le_15_20_30cm": [
+        0.5,
+        0.7,
+        0.9
+      ],
+      "post_qvel_med_rads": 0.1807,
+      "post_qvel_latched_med_rads": 0.143,
+      "deadlock_rate": 0.0,
+      "boundary_inner_ratio": 0.9985
+    },
+    "clips_20_delay1_20ms": {
+      "no_fall_rate": 0.85,
+      "lift_rate": 0.95,
+      "settle_rate": 0.9,
+      "latch_rate": 0.7,
+      "pre_latch_xy_err_med_m": 0.2147,
+      "post_qvel_med_rads": 0.291,
+      "post_qvel_latched_med_rads": 0.199,
+      "carry_pitch_rms_rads": 1.0941
+    },
+    "oblique_18_walk_guide_d1.15m": {
+      "no_fall_rate": 0.7222,
+      "no_fall_0_to_90deg": 0.8667,
+      "lift_rate": 1.0,
+      "settle_rate": 0.9444,
+      "pre_latch_xy_err_med_m": 0.5035,
+      "post_qvel_med_rads": 0.205,
+      "deadlock_rate": 0.0
+    },
+    "pure_5s_zero_vel_stand": {
+      "qvel_med_rads": 0.385,
+      "max_ankle_z_cm": 6.28,
+      "foot_tilt_lr_deg": [
+        0.75,
+        0.37
+      ],
+      "drift_5s_m": 0.482
+    },
+    "tracker_v2_stress_envelope_with_her_10clips": {
+      "mass_0.3kg_no_fall": 1.0,
+      "mass_1.2kg_no_fall": 0.9,
+      "mass_1.2kg_err_m": 0.1074,
+      "delay_20ms_plus_noise_no_fall": 0.9,
+      "delay_40ms_no_fall": 0.6,
+      "delay_40ms_post_qvel_rads": 3.8582
+    }
+  }
+}

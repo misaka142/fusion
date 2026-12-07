@@ -1,0 +1,98 @@
+# Frozen Sim-to-Real candidate config (auto-generated from `urdf_kinematics.py`)
+# STATUS: MuJoCo 500Hz Sim-to-Sim verified; NOT yet tested on physical robot.
+
+release_id: sim2real_v1_rubber_hand
+hardware:
+  robot: Unitree G1 Edu Plus (G1edu-U2, 29-DoF)
+  end_effector: official_unitree_rubber_hand
+  hand_mass_kg_per_hand: 0.170
+  palm_offset_from_wrist_yaw_m:
+    left:  [0.1065, -0.019, 0.0]
+    right: [0.1065,  0.019, 0.0]
+  wrist_pitch_yaw_motor: "4010 (5.0 N*m peak - verify on physical robot)"
+
+checkpoints:
+  tracker:
+    path: sim2real/releases/sim2real_v1_rubber_hand/tracker_stand_v2.pt
+    sha256: 2ca8c2dab4188079ec8885fe9a8e309a79cbbe5bccd01a62950fc17df59b7acc
+    obs_dim: 510
+    action_dim: 29
+    history_len: 5
+  generator:
+    path: sim2real/releases/sim2real_v1_rubber_hand/generator_54d_v2.ckpt
+    sha256: 1d98d2082c9553ee1c5d44cd17e7c696bdd20605e68bda0eb587184d1a41fbb8
+    obs_dim: 54
+    action_dim: 36
+    horizon: 8
+    n_action_steps: 8
+    use_proprio: false
+    use_ema: true
+
+frames:
+  base_ang_vel_frame: pelvis          # LowState.imu_state
+  project_gravity_frame: pelvis       # LowState.imu_state
+  object_pose_frame: torso_link       # Requires 3-DoF waist FK from pelvis (or direct calibration)
+
+control:
+  tracker_hz: 50
+  control_dt_s: 0.02
+  generator_hz: 2.5
+  generator_call_interval_steps: 20
+  cmd_lag_steps: 5
+  crossfade_steps: 4
+  init_cmd_mode: walk_guide           # Eliminates zero_stand reverse-retreat ambiguity
+  walk_guide_speed_mps: 0.50
+  walk_guide_yaw_gain: 0.80
+  walk_guide_yaw_max_rads: 0.60
+  enable_settle_latch: true
+  settle_latch_xy_thresh_m: 0.38      # Slightly relaxed from sim 0.32m for real delay/noise
+  substep_interp: true
+  action_ema_alpha: 1.0               # 1.0 = off; try 0.7~0.85 only if micro-jitter remains
+
+safety:
+  max_control_delay_ms: 20.0          # Hard budget (40ms drops no_fall to 60%)
+  max_tilt_deg: 40.0                  # Cut to safe damping (kp=0) above 40 deg roll/pitch
+  soft_joint_pos_limit_factor: 0.90
+  startup_ramp_s: 2.5
+  lowstate_timeout_ms: 40.0
+  pose_timeout_ms: 200.0
+
+box:
+  size_xyz_m: [0.31, 0.31, 0.34]
+  nominal_mass_kg: 0.60
+  verified_mass_range_kg: [0.30, 1.20]
+
+joint_permutations:
+  sdk_to_bfs_indices: [0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 22, 4, 10, 16, 23, 5, 11, 17, 24, 18, 25, 19, 26, 20, 27, 21, 28]
+  bfs_to_sdk_indices: [0, 3, 6, 9, 13, 17, 1, 4, 7, 10, 14, 18, 2, 5, 8, 11, 15, 19, 21, 23, 25, 27, 12, 16, 20, 22, 24, 26, 28]
+
+joints_sdk_order:
+  - {sdk_id:  0, name: left_hip_pitch_joint, default_pos: -0.3120, kp: 40.1792, kd: 2.5579, effort: 88.0, action_scale: 0.547546}
+  - {sdk_id:  1, name: left_hip_roll_joint, default_pos: +0.0000, kp: 99.0984, kd: 6.3088, effort: 139.0, action_scale: 0.350661}
+  - {sdk_id:  2, name: left_hip_yaw_joint, default_pos: +0.0000, kp: 40.1792, kd: 2.5579, effort: 88.0, action_scale: 0.547546}
+  - {sdk_id:  3, name: left_knee_joint, default_pos: +0.6690, kp: 99.0984, kd: 6.3088, effort: 139.0, action_scale: 0.350661}
+  - {sdk_id:  4, name: left_ankle_pitch_joint, default_pos: -0.3630, kp: 28.5012, kd: 1.8144, effort: 50.0, action_scale: 0.438577}
+  - {sdk_id:  5, name: left_ankle_roll_joint, default_pos: +0.0000, kp: 28.5012, kd: 1.8144, effort: 50.0, action_scale: 0.438577}
+  - {sdk_id:  6, name: right_hip_pitch_joint, default_pos: -0.3120, kp: 40.1792, kd: 2.5579, effort: 88.0, action_scale: 0.547546}
+  - {sdk_id:  7, name: right_hip_roll_joint, default_pos: +0.0000, kp: 99.0984, kd: 6.3088, effort: 139.0, action_scale: 0.350661}
+  - {sdk_id:  8, name: right_hip_yaw_joint, default_pos: +0.0000, kp: 40.1792, kd: 2.5579, effort: 88.0, action_scale: 0.547546}
+  - {sdk_id:  9, name: right_knee_joint, default_pos: +0.6690, kp: 99.0984, kd: 6.3088, effort: 139.0, action_scale: 0.350661}
+  - {sdk_id: 10, name: right_ankle_pitch_joint, default_pos: -0.3630, kp: 28.5012, kd: 1.8144, effort: 50.0, action_scale: 0.438577}
+  - {sdk_id: 11, name: right_ankle_roll_joint, default_pos: +0.0000, kp: 28.5012, kd: 1.8144, effort: 50.0, action_scale: 0.438577}
+  - {sdk_id: 12, name: waist_yaw_joint, default_pos: +0.0000, kp: 40.1792, kd: 2.5579, effort: 88.0, action_scale: 0.547546}
+  - {sdk_id: 13, name: waist_roll_joint, default_pos: +0.0000, kp: 28.5012, kd: 1.8144, effort: 50.0, action_scale: 0.438577}
+  - {sdk_id: 14, name: waist_pitch_joint, default_pos: +0.0000, kp: 28.5012, kd: 1.8144, effort: 50.0, action_scale: 0.438577}
+  - {sdk_id: 15, name: left_shoulder_pitch_joint, default_pos: +0.2000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 16, name: left_shoulder_roll_joint, default_pos: +0.2000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 17, name: left_shoulder_yaw_joint, default_pos: +0.0000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 18, name: left_elbow_joint, default_pos: +0.6000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 19, name: left_wrist_roll_joint, default_pos: +0.0000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 20, name: left_wrist_pitch_joint, default_pos: +0.0000, kp: 16.7783, kd: 1.0681, effort: 5.0, action_scale: 0.074501}
+  - {sdk_id: 21, name: left_wrist_yaw_joint, default_pos: +0.0000, kp: 16.7783, kd: 1.0681, effort: 5.0, action_scale: 0.074501}
+  - {sdk_id: 22, name: right_shoulder_pitch_joint, default_pos: +0.2000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 23, name: right_shoulder_roll_joint, default_pos: -0.2000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 24, name: right_shoulder_yaw_joint, default_pos: +0.0000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 25, name: right_elbow_joint, default_pos: +0.6000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 26, name: right_wrist_roll_joint, default_pos: +0.0000, kp: 14.2506, kd: 0.9072, effort: 25.0, action_scale: 0.438577}
+  - {sdk_id: 27, name: right_wrist_pitch_joint, default_pos: +0.0000, kp: 16.7783, kd: 1.0681, effort: 5.0, action_scale: 0.074501}
+  - {sdk_id: 28, name: right_wrist_yaw_joint, default_pos: +0.0000, kp: 16.7783, kd: 1.0681, effort: 5.0, action_scale: 0.074501}
