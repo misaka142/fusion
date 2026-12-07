@@ -66,6 +66,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--cmd_lag_steps", type=int, default=5, help="Autoregressive `last_command` lag in 50Hz steps (default: 5 = 10Hz stride).")
     p.add_argument("--crossfade_steps", type=int, default=4, help="Short-window cross-fade steps on block boundaries (default: 4; 0 disables).")
     p.add_argument("--init_cmd_mode", type=str, choices=["auto", "walk_guide", "zero_stand"], default="auto", help="Autonomous nominal-stand start `last_command` init mode.")
+    p.add_argument("--start_blend_steps", type=int, default=10, help="Linearly blend initial walk_guide command from static stand over N steps (default: 10 = 0.2s; 0 disables).")
+    p.add_argument("--settle_latch_xy_thresh", type=float, default=0.55, help="Post-place steady-state latch XY distance threshold in meters (default: 0.55).")
     p.add_argument("--no_settle_latch", action="store_true", help="Disable Phase I steady-state placement latch.")
     p.add_argument("--no_deadlock_escape", action="store_true", help="Disable Phase I pre-pickup deadlock escape.")
     p.add_argument("--canonicalize_box_c4", action="store_true", help="Optional static initial C4 box yaw canonicalization (default: off).")
@@ -108,8 +110,10 @@ def main() -> None:
         device=args.device,
         cmd_lag_steps=args.cmd_lag_steps,
         init_cmd_mode=args.init_cmd_mode,
+        start_blend_steps=args.start_blend_steps,
         crossfade_steps=args.crossfade_steps,
         enable_settle_latch=not args.no_settle_latch,
+        settle_latch_xy_thresh=args.settle_latch_xy_thresh,
         enable_deadlock_escape=not args.no_deadlock_escape,
         canonicalize_box_c4=args.canonicalize_box_c4,
         action_delay_steps=args.action_delay_steps,

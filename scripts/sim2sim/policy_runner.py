@@ -283,8 +283,12 @@ class MuJoCoSim2SimRunner:
         scene_xml_out: str | Path | None = None,
         cmd_lag_steps: int = 5,
         init_cmd_mode: str = "auto",
+        start_blend_steps: int = 10,
         crossfade_steps: int = 4,
         enable_settle_latch: bool = True,
+        settle_latch_xy_thresh: float = 0.55,
+        settle_latch_frames: int = 10,
+        latch_posture_ramp_steps: int = 40,
         enable_deadlock_escape: bool = True,
         canonicalize_box_c4: bool = False,
         action_delay_steps: int = 0,
@@ -315,8 +319,12 @@ class MuJoCoSim2SimRunner:
         self.generator_call_interval = int(generator_call_interval)
         self.cmd_lag_steps = max(1, int(cmd_lag_steps))
         self.init_cmd_mode = str(init_cmd_mode)
+        self.start_blend_steps = max(0, int(start_blend_steps))
         self.crossfade_steps = max(0, int(crossfade_steps))
         self.enable_settle_latch = bool(enable_settle_latch)
+        self.settle_latch_xy_thresh = max(0.10, float(settle_latch_xy_thresh))
+        self.settle_latch_frames = max(1, int(settle_latch_frames))
+        self.latch_posture_ramp_steps = max(1, int(latch_posture_ramp_steps))
         self.enable_deadlock_escape = bool(enable_deadlock_escape)
         self.canonicalize_box_c4 = bool(canonicalize_box_c4)
         self.action_delay_steps = max(0, int(action_delay_steps))
@@ -400,9 +408,12 @@ class MuJoCoSim2SimRunner:
             else float(self.spec.default_half_extents[2])
         )
         self.has_lifted_box: bool = False
+        self.max_obj_z: float = self.rest_obj_z
         self.settle_counter: int = 0
         self.is_latched: bool = False
         self.latch_step: int = -1
+        self.latched_target_xy = torch.zeros(2, device=self.device)
+        self.latched_goal_dist_xy: float = 0.0
         self.latched_q_pol = torch.zeros(1, 29, device=self.device)
         self.latched_q_bfs = torch.zeros(1, 29, device=self.device)
         self.latched_target_q_pol = torch.zeros(1, 29, device=self.device)
@@ -786,9 +797,12 @@ class MuJoCoSim2SimRunner:
         self.last_command.zero_()
         self.cmd_exec_hist.zero_()
         self.has_lifted_box = False
+        self.max_obj_z = float(self.mj_data.qpos[o_adr + 2])
         self.settle_counter = 0
         self.is_latched = False
         self.latch_step = -1
+        self.latched_target_xy.zero_()
+        self.latched_goal_dist_xy = 0.0
         self.latched_q_pol.zero_()
         self.latched_q_bfs.zero_()
         self.latched_target_q_pol.zero_()
@@ -835,15 +849,18 @@ class MuJoCoSim2SimRunner:
         )
 
         if self.mode == "autonomous":
+            start_tail_bfs: Tensor | None = None
             if use_clip_init:
                 init_cmd_bfs = self._get_clip_command_bfs(0)
             elif self._resolve_init_cmd_mode() == "zero_stand":
                 init_cmd_bfs = self._build_stand_cmd_bfs(st_obs)
             else:
                 init_cmd_bfs = self._build_walk_guide_cmd_bfs(st_obs)
+                if self.start_blend_steps > 0:
+                    start_tail_bfs = self._build_stand_cmd_bfs(st_obs).unsqueeze(1).repeat(1, self.start_blend_steps, 1)
             self._init_cmd_exec_hist(init_cmd_bfs)
             self._fill_generator_obs_buffer(st_obs)
-            self._run_generator_inference()
+            self._run_generator_inference(old_tail_bfs=start_tail_bfs)
             self.gen_plan_step = 0
             self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
             self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
@@ -1044,6 +1061,7 @@ class MuJoCoSim2SimRunner:
         goal_dist = float((st_next["obj_pos_w"] - self.target_pos_w).norm(dim=-1).item())
         qvel_norm = float(st_next["qd"].norm(dim=-1).item())
 
+        self.max_obj_z = max(self.max_obj_z, obj_z)
         if obj_z > self.rest_obj_z + 0.06:
             self.has_lifted_box = True
 
@@ -1065,31 +1083,44 @@ class MuJoCoSim2SimRunner:
             escaped_this_step = False
             unlocked_this_step = False
 
-            # M1.3: Check drag-away unlock when latched
-            if self.is_latched and goal_dist_xy > 0.38:
+            # M1.3: Check drag-away unlock when latched (with hysteresis so relaxed latch threshold cannot chatter)
+            target_moved = (
+                float((self.target_pos_w[0, :2] - self.latched_target_xy).norm().item()) > 0.18
+                if self.is_latched
+                else False
+            )
+            box_pushed_away = goal_dist_xy > max(
+                self.settle_latch_xy_thresh + 0.12, self.latched_goal_dist_xy + 0.18
+            )
+            if self.is_latched and (target_moved or box_pushed_away):
                 self.is_latched = False
                 self.settle_counter = 0
                 self.has_lifted_box = False
+                self.max_obj_z = obj_z
                 self.first_settle_step = -1
                 self._snap_settle_counter = 0
                 unlocked_this_step = True
-                guide_cmd = (
-                    self._build_stand_cmd_bfs(st_next)
-                    if self._resolve_init_cmd_mode() == "zero_stand"
-                    else self._build_walk_guide_cmd_bfs(st_next)
-                )
+                unlock_tail_bfs: Tensor | None = None
+                if self._resolve_init_cmd_mode() == "zero_stand":
+                    guide_cmd = self._build_stand_cmd_bfs(st_next)
+                else:
+                    guide_cmd = self._build_walk_guide_cmd_bfs(st_next)
+                    if self.start_blend_steps > 0:
+                        unlock_tail_bfs = (
+                            self._build_stand_cmd_bfs(st_next).unsqueeze(1).repeat(1, self.start_blend_steps, 1)
+                        )
                 self._init_cmd_exec_hist(guide_cmd)
                 self._fill_generator_obs_buffer(st_next)
-                self._run_generator_inference()
+                self._run_generator_inference(old_tail_bfs=unlock_tail_bfs)
                 self.gen_plan_step = self.step_count
                 self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
                 self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()
 
             if self.is_latched:
-                # Smoothly ramp residual velocity/contact to zero over 10 steps & recover upright stance if bent
+                # Smoothly ramp residual velocity/contact to zero over 12 steps & gently recover upright stance
                 dt_latch = float(self.step_count - self.latch_step)
-                ramp = max(0.0, 1.0 - dt_latch / 10.0)
-                u_posture = min(1.0, max(0.0, dt_latch / 25.0))
+                ramp = max(0.0, 1.0 - dt_latch / 12.0)
+                u_posture = min(1.0, max(0.0, dt_latch / float(self.latch_posture_ramp_steps)))
                 s_posture = 0.5 * (1.0 - math.cos(math.pi * u_posture))
                 q_pol_hold = (1.0 - s_posture) * self.latched_q_pol + s_posture * self.latched_target_q_pol
                 q_bfs_hold = (1.0 - s_posture) * self.latched_q_bfs + s_posture * self.latched_target_q_bfs
@@ -1103,16 +1134,18 @@ class MuJoCoSim2SimRunner:
                     contact_val = float(executed_cmd_36_bfs[0, 35].item())
                     proj_grav_z = float(st_next["project_gravity"][0, 2].item())
                     pel_z = float(st_next["root_pos_w"][0, 2].item())
+                    effective_lift = self.max_obj_z > (self.rest_obj_z + 0.15)
                     cond_box = (
                         self.has_lifted_box
-                        and (obj_z < self.rest_obj_z + 0.03)
-                        and (obj_speed < 0.05)
-                        and (goal_dist_xy < 0.32)
+                        and effective_lift
+                        and (obj_z < self.rest_obj_z + 0.04)
+                        and (obj_speed < 0.06)
+                        and (goal_dist_xy < self.settle_latch_xy_thresh)
                     )
                     cond_rel = contact_val < 0.25
                     cond_rob = (
-                        (pel_z > 0.52)
-                        and (proj_grav_z < -0.45)
+                        (pel_z > 0.50)
+                        and (proj_grav_z < -0.20)
                         and (st_next["max_ankle_z"] <= 0.085)
                     )
                     if cond_box and cond_rel and cond_rob:
@@ -1122,10 +1155,12 @@ class MuJoCoSim2SimRunner:
                     else:
                         self.settle_counter = 0
 
-                    if self.settle_counter >= 15:
+                    if self.settle_counter >= self.settle_latch_frames:
                         self.is_latched = True
                         self.latch_step = self.step_count
-                        # Bumpless transfer at t_latch, smoothly converging over 25 steps to symmetric default stand
+                        self.latched_target_xy = self.target_pos_w[0, :2].clone()
+                        self.latched_goal_dist_xy = float(goal_dist_xy)
+                        # Bumpless transfer at t_latch, smoothly converging to symmetric default stand
                         self.latched_q_pol = self.prev_exec_cmd_36[:, :29].clone()
                         self.latched_q_bfs = executed_cmd_36_bfs[:, :29].clone()
                         q_def_pol = self.tracker.default_joint_pos.unsqueeze(0)
@@ -1147,9 +1182,14 @@ class MuJoCoSim2SimRunner:
                         new_seed = (self.active_seed or 0) + 1009 * self.deadlock_escapes + self.step_count
                         self._set_rng_seed(new_seed)
                         guide_cmd = self._build_walk_guide_cmd_bfs(st_next)
+                        esc_tail_bfs = (
+                            self._build_stand_cmd_bfs(st_next).unsqueeze(1).repeat(1, self.start_blend_steps, 1)
+                            if self.start_blend_steps > 0
+                            else None
+                        )
                         self._init_cmd_exec_hist(guide_cmd)
                         self._fill_generator_obs_buffer(st_next)
-                        self._run_generator_inference(old_tail_bfs=None)
+                        self._run_generator_inference(old_tail_bfs=esc_tail_bfs)
                         self.gen_plan_step = self.step_count
                         self.current_cmd_36 = self.gen_cmd_buffer[:, 0, :].clone()
                         self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, 0, :].clone()

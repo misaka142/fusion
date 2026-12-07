@@ -41,17 +41,26 @@ control:
   cmd_lag_steps: 5
   crossfade_steps: 4
   init_cmd_mode: walk_guide           # Eliminates zero_stand reverse-retreat ambiguity
+  start_blend_steps: 10               # Blend t=0 walk_guide cmd from stand over 0.20s to avoid push-like jump
   walk_guide_speed_mps: 0.50
   walk_guide_yaw_gain: 0.80
   walk_guide_yaw_max_rads: 0.60
   enable_settle_latch: true
-  settle_latch_xy_thresh_m: 0.38      # Slightly relaxed from sim 0.32m for real delay/noise
+  settle_latch_xy_thresh_m: 0.55      # Covers OOD free-start placement median (~0.43~0.47m)
+  settle_latch_min_lift_m: 0.15       # Require genuine lift above rest_obj_z before latching
+  settle_latch_frames: 10             # 0.20s debounce (allows latching while still slightly bent)
+  latch_posture_ramp_steps: 40        # 0.80s gentle cosine recovery to default_joint_pos
   substep_interp: false               # Adds ~10ms group delay; only enable when total link delay < 10ms!
   action_ema_alpha: 1.0               # 1.0 = off; avoid stacking filter lag onto hardware delay
 
 safety:
   max_control_delay_ms: 15.0          # Recommended <=15ms (20ms is edge on OOD free-start; 30~40ms destabilizes!)
-  max_tilt_deg: 40.0                  # Cut to safe damping (kp=0) above 40 deg roll/pitch
+  # Asymmetric tilt guard: normal ground-box pickup bends pelvis forward 70~85 deg!
+  # Never use a symmetric 40 deg pitch cutoff or the guard will kill torque mid-pickup.
+  max_roll_deg: 45.0                  # Cut to safe damping (kp=0) if |roll| > 45 deg
+  max_backward_pitch_deg: 35.0        # Cut to safe damping if backward pitch < -35 deg
+  max_forward_pitch_deg: 95.0         # Allow normal deep bend pickup; pair with min_pelvis_height_m
+  min_pelvis_height_m: 0.45           # Relative to stance foot FK (or mocap world z)
   soft_joint_pos_limit_factor: 0.90
   startup_ramp_s: 2.5
   lowstate_timeout_ms: 40.0

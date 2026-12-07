@@ -35,7 +35,7 @@ sim2real/
 ## 关键部署约束（摘要）
 
 - **控制频率**：`Tracker` **50 Hz**（硬实时，目标推理 `< 2 ms`）+ `Generator` **2.5 Hz**（异步双缓冲，`interval = 20` 步）。
-- **硬延迟红线**：端到端控制延迟（`LowState` → 推理 → `LowCmd`）必须 **`≤ 20 ms`**（`40 ms` 时 MuJoCo 抗摔跌至 `60%` 且 `post_qvel` 升至 `3.86 rad/s`）。
+- **硬延迟红线**：端到端控制延迟（`LowState` → 推理 → `LowCmd`）推荐 **`≤ 15 ms`**（`20 ms` 在自由起步+噪声下已跌至边缘，`30~40 ms` 断崖失稳；默认关闭 `substep_interp` 避免额外 `+10 ms` 群延迟）。
 - **自由起步模式**：必须使用 **`init_cmd_mode = "walk_guide"`**（在 `t = 0` 给 `last_command` 朝向箱子的虚拟初速度先验，消除 `zero_stand` 的退后撤离多模态歧义）。
 - **坐标系对齐**：`base_ang_vel` / `project_gravity` 读 **`pelvis` 主 IMU**；`obj_pos_b` / `obj_ori_b` 位于 **`torso_link`**（须经 3 轴腰部 FK 或直接标定至 `torso_link`）。
 - **关节序置换**：IsaacLab BFS 序与 `unitree_sdk2` `0..28` 序不一致，部署时必须做 `sdk_to_policy` / `policy_to_sdk` 映射。
