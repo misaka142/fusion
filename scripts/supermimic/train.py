@@ -125,6 +125,12 @@ parser.add_argument(
     help="Per-rollout probability of 1-step (20ms) causal action delay in Tracker BPTT (e.g. 0.50 for 0~1 step DR).",
 )
 parser.add_argument(
+    "--action_delay2_prob",
+    type=float,
+    default=0.0,
+    help="Per-rollout probability of 2-step (40ms) causal action delay in Tracker BPTT (must satisfy p1 + p2 <= 1.0).",
+)
+parser.add_argument(
     "--cmd_noise_scale",
     type=float,
     default=1.0,
@@ -307,6 +313,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         stand_still_weight=args_cli.stand_still_weight,
         flat_feet_weight=args_cli.flat_feet_weight,
         action_delay_prob=max(0.0, min(1.0, float(args_cli.action_delay_prob))),
+        action_delay2_prob=max(0.0, min(1.0, float(args_cli.action_delay2_prob))),
         cmd_noise_scale=args_cli.cmd_noise_scale,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,

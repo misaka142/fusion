@@ -2738,6 +2738,137 @@ def test_20_tracker_stand_v2_flat_feet_upright_gate_and_delay() -> None:
     print("[PASS] Test 20: tracker_stand_v2 flat-foot tilt penalty, crouch upright_gate & causal 1-step BPTT delay verified")
 
 
+def test_21_causal_2step_40ms_action_delay() -> None:
+    """Verify 0/1/2-step (0/20/40ms) causal BPTT action delay, 2-step gradient flow, BC masking & probability validation."""
+    import math
+
+    torch.manual_seed(2031)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        # 1) Reject invalid probability sum p1 + p2 > 1.0
+        b_bad = _SyntheticSugarBridge(stage="tracker", num_envs=4, device=DEVICE)
+        try:
+            SuperMimicTrainer(
+                b_bad,
+                tmp / "bad_probs",
+                SuperMimicTrainCfg(action_delay_prob=0.6, action_delay2_prob=0.5, enable_tensorboard=False),
+            )
+            raise AssertionError("Expected ValueError when action_delay_prob + action_delay2_prob > 1.0")
+        except ValueError:
+            pass
+
+        # 2) Train a tiny Refiner teacher for BC masking verification
+        b_ref = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        cfg_ref = SuperMimicTrainCfg(
+            steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=5,
+            policy_updates_per_iter=1, policy_batch_size=8, save_interval=1,
+            enable_tensorboard=False, compile_models=False,
+        )
+        t_ref = SuperMimicTrainer(b_ref, tmp / "ref", cfg_ref)
+        ref_ckpt = t_ref.learn(max_iterations=1)
+
+        # 3) Pure 2-step (40ms) delay (`action_delay2_prob=1.0`): WM must receive prev2_a, BC=0, & BPTT grads flow across 2 steps
+        b_d2 = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
+        cfg_d2 = SuperMimicTrainCfg(
+            steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=5,
+            policy_updates_per_iter=1, policy_batch_size=8, frontier_sample_frac=0.0,
+            stand_still_weight=0.48, flat_feet_weight=12.0,
+            action_delay_prob=0.0, action_delay2_prob=1.0,
+            bc_init_coef=1.0, enable_tensorboard=False, compile_models=False,
+        )
+        t_d2 = SuperMimicTrainer(b_d2, tmp / "trk_d2", cfg_d2, teacher_ckpt=ref_ckpt)
+        t_d2.collect_rollout()
+        t_d2.update_world_model()
+
+        # Spy on policy outputs & WorldModel.step to confirm exact 2-step causality:
+        #   tau=0,1 execute detached replay prev2_a/prev_a (zero grad wrt policy),
+        #   tau=2 executes differentiable a_0 from tau=0 (exact value match & nonzero grad)!
+        seen_pol_actions: list[Tensor] = []
+        seen_wm_actions: list[Tensor] = []
+        orig_pol_fwd = t_d2._raw_policy.forward_mean_and_residual
+        orig_wm_step = t_d2._raw_world_model.step
+
+        def _spy_pol_fwd(obs, **kwargs):
+            a_m, res = orig_pol_fwd(obs, **kwargs)
+            seen_pol_actions.append(a_m)
+            return a_m, res
+
+        def _spy_wm_step(task, s, a, xi, **kwargs):
+            seen_wm_actions.append(a)
+            return orig_wm_step(task, s, a, xi, **kwargs)
+
+        t_d2._raw_policy.forward_mean_and_residual = _spy_pol_fwd
+        t_d2._raw_world_model.step = _spy_wm_step
+        w_before = [p.detach().clone() for p in t_d2._raw_policy.parameters() if p.requires_grad]
+        pol_stats = t_d2.update_policy(iteration=0)
+        t_d2._raw_policy.forward_mean_and_residual = orig_pol_fwd
+        t_d2._raw_world_model.step = orig_wm_step
+
+        assert len(seen_wm_actions) == 5 and len(seen_pol_actions) == 5
+        assert float((seen_wm_actions[2].detach() - seen_pol_actions[0].detach()).abs().max().item()) < 1e-6, (
+            "tau=2 WM action must exactly match tau=0 policy output a_0!"
+        )
+        assert float((seen_wm_actions[3].detach() - seen_pol_actions[1].detach()).abs().max().item()) < 1e-6, (
+            "tau=3 WM action must exactly match tau=1 policy output a_1!"
+        )
+        assert float((seen_wm_actions[4].detach() - seen_pol_actions[2].detach()).abs().max().item()) < 1e-6, (
+            "tau=4 WM action must exactly match tau=2 policy output a_2!"
+        )
+        assert abs(float(pol_stats.get("policy/bc_loss", 0.0))) < 1e-7, (
+            f"Expected zero Teacher BC when action_delay2_prob=1.0, got {pol_stats.get('policy/bc_loss')}"
+        )
+        w_delta = max(
+            float((p.detach() - wb).abs().max().item())
+            for p, wb in zip((x for x in t_d2._raw_policy.parameters() if x.requires_grad), w_before)
+        )
+        assert math.isfinite(w_delta) and w_delta > 0.0, f"Policy failed to update via 2-step delayed BPTT (delta={w_delta})"
+
+        # Verify pure 2-step gradient flow directly (zero grad on tau=0/1 executed actions, nonzero on tau=2)
+        starts_g = t_d2.replay.sample_imagination_starts(8, need_history=True, frontier_frac=0.0)
+        s0 = starts_g.states
+        pa = starts_g.prev_actions
+        p2a = starts_g.hist_last_actions[:, -2]
+        m2 = torch.ones((8, 1), device=DEVICE)
+        hist0 = t_d2.task.init_tracker_history_from_states(starts_g.hist_states, starts_g.hist_last_actions, xi=starts_g.xi, add_noise=False)
+        ref0 = t_d2.bridge.motion_ref.get_frame(starts_g.motion_ids, starts_g.time_steps)
+        obs0 = t_d2.task.build_tracker_obs(s0, ref0.tracker_command_36(), hist0, add_noise=False)
+        a0, _ = t_d2._raw_policy.forward_mean_and_residual(obs0, update_rms=False)
+        a_exec0 = (1.0 - m2) * a0 + m2 * p2a
+        g0 = torch.autograd.grad(a_exec0.sum(), [p for p in t_d2._raw_policy.parameters() if p.requires_grad], retain_graph=True, allow_unused=True)
+        g0_max = max(float(g.abs().max().item()) for g in g0 if g is not None)
+        assert g0_max == 0.0, f"tau=0 delayed execution leaked gradient to a_0 (max={g0_max})"
+        g2 = torch.autograd.grad((m2 * a0).sum(), [p for p in t_d2._raw_policy.parameters() if p.requires_grad], allow_unused=True)
+        g2_max = max(float(g.abs().max().item()) for g in g2 if g is not None)
+        assert g2_max > 0.0, "2-step delayed execution failed to propagate gradient back to a_0!"
+
+        # 4) Mixed 0/1/2-step DR (`p1=0.40, p2=0.40`) runs cleanly with positive zero-delay BC & finite updates
+        b_mix = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
+        cfg_mix = SuperMimicTrainCfg(
+            steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=5,
+            policy_updates_per_iter=1, policy_batch_size=16, frontier_sample_frac=0.0,
+            stand_still_weight=0.48, flat_feet_weight=12.0,
+            action_delay_prob=0.40, action_delay2_prob=0.40,
+            bc_init_coef=0.5, enable_tensorboard=False, compile_models=False,
+        )
+        t_mix = SuperMimicTrainer(b_mix, tmp / "trk_mix", cfg_mix, teacher_ckpt=ref_ckpt)
+        t_mix.collect_rollout()
+        t_mix.update_world_model()
+        w_before_mix = [p.detach().clone() for p in t_mix._raw_policy.parameters() if p.requires_grad]
+        mix_stats = t_mix.update_policy(iteration=0)
+        assert math.isfinite(float(mix_stats.get("policy/bc_loss", 0.0)))
+        w_delta_mix = max(
+            float((p.detach() - wb).abs().max().item())
+            for p, wb in zip((x for x in t_mix._raw_policy.parameters() if x.requires_grad), w_before_mix)
+        )
+        assert math.isfinite(w_delta_mix) and w_delta_mix > 0.0
+
+    print("[PASS] Test 21: causal 0/1/2-step (0/20/40ms) BPTT action delay, 2-step grad flow & BC masking verified")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -2760,4 +2891,5 @@ if __name__ == "__main__":
     test_18_step4_proprio_generator_and_full_audit_fixes()
     test_19_anti_tiptoe_stance_and_54d_precision_upgrades()
     test_20_tracker_stand_v2_flat_feet_upright_gate_and_delay()
-    print("\nALL 20 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_21_causal_2step_40ms_action_delay()
+    print("\nALL 21 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

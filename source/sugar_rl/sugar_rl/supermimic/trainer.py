@@ -81,6 +81,7 @@ class SuperMimicTrainCfg:
     stand_still_weight: float = 0.0                  # Anti-tiptoe foot-grounding & zero-vel stance penalty during static refs
     flat_feet_weight: float = 0.0                    # Stance foot sole roll/pitch alignment penalty against reference
     action_delay_prob: float = 0.0                   # Per-rollout prob of 1-step (20ms) causal action delay in Tracker BPTT
+    action_delay2_prob: float = 0.0                  # Per-rollout prob of 2-step (40ms) causal action delay in Tracker BPTT
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier (e.g. 2.5 for Generator robustness)
     policy_lr: float = 3e-4
     lr_min_scale: float = 0.15                       # Cosine LR decay floor multiplier
@@ -203,6 +204,13 @@ class SuperMimicTrainer:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg or SuperMimicTrainCfg()
+        p_d1 = float(self.cfg.action_delay_prob)
+        p_d2 = float(self.cfg.action_delay2_prob)
+        if p_d1 < 0.0 or p_d2 < 0.0 or (p_d1 + p_d2) > 1.0 + 1e-6:
+            raise ValueError(
+                f"Invalid action delay probabilities: action_delay_prob={p_d1}, action_delay2_prob={p_d2} "
+                "(must satisfy p1 >= 0, p2 >= 0, p1 + p2 <= 1.0)."
+            )
         self.task.torso_sway_weight = float(self.cfg.torso_sway_weight)
         self.task.stand_still_weight = float(self.cfg.stand_still_weight)
         self.task.flat_feet_weight = float(self.cfg.flat_feet_weight)
@@ -709,6 +717,8 @@ class SuperMimicTrainer:
         t_fut_anc_rot: Tensor | None = None,
         t_fut_obj_rot: Tensor | None = None,
         action_delay_mask: Tensor | None = None,
+        prev2_a: Tensor | None = None,
+        action_delay2_mask: Tensor | None = None,
     ) -> tuple[Any, ...]:
         """Single branchless 50Hz imagination step (policy + WM + FK + reward), ready for torch.compile."""
         anc_i = self.fk.anchor_tracked_idx
@@ -811,9 +821,16 @@ class SuperMimicTrainer:
                 step_bc = raw_bc * bc_gate
             else:
                 step_bc = raw_bc
-            if action_delay_mask is not None:
-                # Teacher (Refiner) is zero-delay; mask BC on 1-step-delayed rollouts so BPTT learns lead compensation
-                step_bc = step_bc * (1.0 - action_delay_mask.squeeze(-1))
+            has_d1 = action_delay_mask is not None
+            has_d2 = (action_delay2_mask is not None) and (prev2_a is not None)
+            if has_d1 or has_d2:
+                # Teacher (Refiner) is zero-delay; mask BC on 1/2-step-delayed rollouts so BPTT learns lead compensation
+                zero_delay_mask = (
+                    (1.0 - action_delay_mask - action_delay2_mask).clamp_min(0.0)
+                    if (has_d1 and has_d2)
+                    else (1.0 - (action_delay_mask if has_d1 else action_delay2_mask))
+                )
+                step_bc = step_bc * zero_delay_mask.squeeze(-1)
         else:
             step_bc = self._zero_scalar
 
@@ -822,13 +839,19 @@ class SuperMimicTrainer:
         next_prev2_res = prev_res
         next_prev_res = res_cur * (1.0 - step0_flag) + res_cur.detach() * step0_flag
 
-        # Causal 0/1-step (0/20ms) actuator delay: WM stays strictly Markovian on executed `a_exec`,
-        # while `prev_a` stays differentiable so gradients from `s_{t+2}` train lead compensation on `a_cur`.
-        a_exec = (
-            a_cur
-            if action_delay_mask is None
-            else (1.0 - action_delay_mask) * a_cur + action_delay_mask * prev_a
-        )
+        # Causal 0/1/2-step (0/20/40ms) actuator delay: WM stays strictly Markovian on executed `a_exec`,
+        # while `prev_a` & `prev2_a` stay differentiable so gradients from `s_{t+2}/s_{t+3}` train lead compensation.
+        has_d1_exec = action_delay_mask is not None
+        has_d2_exec = (action_delay2_mask is not None) and (prev2_a is not None)
+        if has_d1_exec and has_d2_exec:
+            w0 = (1.0 - action_delay_mask - action_delay2_mask).clamp_min(0.0)
+            a_exec = w0 * a_cur + action_delay_mask * prev_a + action_delay2_mask * prev2_a
+        elif has_d1_exec:
+            a_exec = (1.0 - action_delay_mask) * a_cur + action_delay_mask * prev_a
+        elif has_d2_exec:
+            a_exec = (1.0 - action_delay2_mask) * a_cur + action_delay2_mask * prev2_a
+        else:
+            a_exec = a_cur
         s_next, c_logits = self._raw_world_model.step(
             self.task, s_cur, a_exec, xi, fk_res=fk_cur, obj_rotmat_w=R_obj_cur, update_rms=False
         )
@@ -930,6 +953,11 @@ class SuperMimicTrainer:
                 B = starts.states.shape[0]
                 s_cur = starts.states
                 prev_a = starts.prev_actions
+                prev2_a = (
+                    starts.hist_last_actions[:, -2]
+                    if (starts.hist_last_actions is not None and starts.hist_last_actions.shape[1] >= 2)
+                    else prev_a
+                )
                 m_ids = starts.motion_ids
                 t_0 = starts.time_steps
                 xi = starts.xi
@@ -1019,11 +1047,17 @@ class SuperMimicTrainer:
                 h_qd = hist_cur.joint_vel_rel if hist_cur is not None else None
                 h_act = hist_cur.actions if hist_cur is not None else None
                 h_grav = hist_cur.project_gravity if hist_cur is not None else None
-                action_delay_mask = (
-                    (torch.rand((B, 1), device=self.device) < float(self.cfg.action_delay_prob)).float()
-                    if (is_tracker and self.cfg.action_delay_prob > 0.0)
-                    else None
-                )
+                p_d1 = float(self.cfg.action_delay_prob) if is_tracker else 0.0
+                p_d2 = float(self.cfg.action_delay2_prob) if is_tracker else 0.0
+                if p_d1 > 0.0 or p_d2 > 0.0:
+                    u_delay = torch.rand((B, 1), device=self.device)
+                    action_delay_mask = (u_delay < p_d1).float() if p_d1 > 0.0 else None
+                    action_delay2_mask = (
+                        ((u_delay >= p_d1) & (u_delay < (p_d1 + p_d2))).float() if p_d2 > 0.0 else None
+                    )
+                else:
+                    action_delay_mask = None
+                    action_delay2_mask = None
 
                 for tau in range(H):
                     t_cur = t_0 + tau
@@ -1102,6 +1136,7 @@ class SuperMimicTrainer:
 
                     step0_flag = self._one_scalar if tau == 0 else self._zero_scalar
                     step_ge2_flag = self._one_scalar if tau >= 2 else self._zero_scalar
+                    prev_a_before = prev_a
                     (
                         s_next_raw,
                         s_cur,
@@ -1188,7 +1223,10 @@ class SuperMimicTrainer:
                         t_fut_anc_rot,
                         t_fut_obj_rot,
                         action_delay_mask,
+                        prev2_a if action_delay2_mask is not None else None,
+                        action_delay2_mask,
                     )
+                    prev2_a = prev_a_before
 
                     if self.teacher_policy is not None:
                         bc_loss_sum = bc_loss_sum + (discount_weight.detach() * step_bc).mean()
