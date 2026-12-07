@@ -7,6 +7,29 @@
 
 ---
 
+## 0. 已冻结 Sim-to-Real 候选模型基线（`sim2real_v1_rubber_hand`）
+
+> **状态**：✅ 已完成 500 Hz MuJoCo Sim-to-Sim 基准与极限压测；🚧 **尚未进行真机实测验证**。  
+> **适用硬件**：**方案 A — `G1edu-U2` (29-DoF) + 宇树官方橡胶假手 (`170 g`/只)**（大权重存放于本地与服务器 `outputs/.../releases/sim2real_v1_rubber_hand/`，不提交至 GitHub）。  
+> **冻结代码基线**：分支 `v2-speed-opt`，commit `af5ea4d`（冻结时间 `2026-12-07`）。
+
+| 角色 | 文件名 | 大小 (Bytes) | SHA256 |
+| :--- | :--- | :---: | :--- |
+| **主推 `Tracker` (510D)** | `tracker_stand_v2.pt` | `49,231,666` | `2ca8c2dab4188079ec8885fe9a8e309a79cbbe5bccd01a62950fc17df59b7acc` |
+| **主推 `Generator` (54D+EMA)** | `generator_54d_v2.ckpt` | `66,455,319` | `1d98d2082c9553ee1c5d44cd17e7c696bdd20605e68bda0eb587184d1a41fbb8` |
+| **参考箱体规格** | `box_spec.json` | `351` | `a5fdba22b2e69ac802f20a6c8a79d049d34e60161850c99c7775259dbafee87d` |
+| *备选 `Generator`（留存 `ckpts/`）* | *`generator_her_ft.ckpt`* | *`33,235,371`* | *`5fd3aecec845d5b63e65332f5996b55b6d7016af7b5e9b9b4192da76daf8f8cf`* |
+
+- **关键推理参数**：`Tracker 50 Hz` / `Generator 2.5 Hz`（`interval=20`）/ `cmd_lag_steps=5` / `crossfade_steps=4` / **自由起步必须设 `init_cmd_mode="walk_guide"`**（消除 `zero_stand` 退后撤离多模态歧义）/ 真机锁存距离门限建议放宽至 `0.38 m` / 推荐开启 `50→500 Hz` 子步线性插值。
+- **核心仿真验收指标**：
+  - `0 ms` 50 clips：`no_fall = 92% (46/50)`、`lift = 100%`、`settle = 96%`、`latch = 84%`、`pre_err` 中位 `15.0 cm`（P25 `8.8 cm`、`≤20 cm` 占 `70%`）、`post_qvel = 0.181 rad/s`（锁存 **`0.143 rad/s`**）；
+  - `20 ms (delay=1)` 20 clips：`no_fall = 85%`、`lift = 95%`、`settle = 90%`、`pre_err = 21.5 cm`、`post_qvel = 0.199 rad/s`（锁存）；
+  - 自由起步 `Oblique`（`d=1.15 m`, `walk_guide`, 18 runs）：**`lift = 100% (18/18)`**、**`settle = 94.4% (17/18)`**、`no_fall = 72.2%`（`0°~90°` 为 **`86.7%`**）、`deadlock = 0%`、`post_qvel = 0.205 rad/s`；
+  - 纯 5 s 零速静站：脚底倾角 **`0.75° / 0.37°`**（彻底平脚）；
+  - 极限压测包络（`tracker_stand_v2 + her`, 10 clips）：`0.3 kg` `100%` 不摔、`1.2 kg` `90%` 不摔（`10.7 cm`）、`20 ms + 噪声` `90%` 不摔；**🔴 `40 ms (delay=2)` 跌至 `60%` 不摔且 `post_qvel = 3.86 rad/s` → 真机端到端控制延迟硬预算必须 `≤ 20 ms`**。
+
+---
+
 ## 1. 实物硬件配置清单
 
 ### 1.1 宇树机器人本体：G1 Edu 进阶版（`G1edu-U2`）
