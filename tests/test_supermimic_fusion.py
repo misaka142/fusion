@@ -3081,7 +3081,7 @@ def test_24_paper_scale_enc_dec_on_manifold_critic_and_wm_warmstart() -> None:
 
     torch.manual_seed(2400)
     default_cfg = SuperMimicTrainCfg()
-    assert default_cfg.wm_hidden_dims == (2048, 2048, 2048)
+    assert default_cfg.wm_hidden_dims == (1024, 1024, 1024)
     assert default_cfg.policy_arch == "enc_dec"
     assert default_cfg.actor_hidden_dims == (2048, 1024, 512, 256)
     assert default_cfg.actor_latent_dim == 32
@@ -3231,6 +3231,181 @@ def test_25_legacy_v2_compat_onnx_export_and_six_stage_metrics() -> None:
     print("[PASS] Test 25: Legacy v2 MLP compatibility, v2/v3 ONNX export parity & 6-stage CarryStageTracker verified")
 
 
+def test_26_partymimic_recipe_and_v4_review_fixes() -> None:
+    """Verify PartyMimic upgrades (0.625 drift, 1024x3 WM+prev_act, MuonAdamW, Policy EMA, spike guards, batched BPTT)
+    and all v4 review fixes (RunningMeanStd NaN filter, detached term_head dynamics grad, hybrid OOD termination).
+    """
+    from sugar_rl.supermimic.hoi_task import SUBSTEP_DRIFT_W
+    from sugar_rl.supermimic.networks import EncDecSuperMimicPolicy, RunningMeanStd
+    from sugar_rl.supermimic.trainer import MuonAdamW
+
+    torch.manual_seed(2600)
+
+    # 1) 4-substep trapezoidal drift weight 0.625 (`0.375*v_0 + 0.625*v_1`) verification
+    assert abs(SUBSTEP_DRIFT_W - 0.625) < 1e-9
+    s0 = torch.zeros(2, SDIM, device=DEVICE)
+    s0[:, 3] = 1.0   # identity robot quat w=1
+    s0[:, 74] = 1.0  # identity obj quat w=1
+    s0[:, 36] = 1.0  # v0_x = 1.0 m/s
+    s0[:, 42] = 2.0  # qd0_0 = 2.0 rad/s
+    delta = torch.zeros(2, DELTA_DIM, device=DEVICE)
+    delta[:, 35] = 0.8  # dv_x = +0.8 -> v1_x = 1.8 m/s => drift = 0.375*1.0 + 0.625*1.8 = 1.5 m/s
+    delta[:, 41] = 1.6  # dqd_0 = +1.6 -> qd1_0 = 3.6 rad/s => drift = 0.375*2.0 + 0.625*3.6 = 3.0 rad/s
+    s1 = SugarHOITask.apply_delta(s0, delta, dt=0.02)
+    assert abs(float(s1[0, 0].item()) - 0.02 * 1.5) < 1e-6, f"Expected 0.625 drift dx=0.03, got {s1[0, 0].item()}"
+    assert abs(float(s1[0, 7].item()) - 0.02 * 3.0) < 1e-6, f"Expected 0.625 drift dq=0.06, got {s1[0, 7].item()}"
+    delta_back = SugarHOITask.compute_state_delta(s0, s1, dt=0.02)
+    assert float((delta_back - delta).abs().max().item()) < 1e-6
+
+    # 2) Review P1-4: RunningMeanStd NaN/Inf row rejection & forward sanitization
+    rms = RunningMeanStd(8).to(DEVICE)
+    clean_x = torch.randn(12, 8, device=DEVICE) * 2.0 + 1.5
+    dirty_x = clean_x.clone()
+    dirty_x[3, 2] = float("nan")
+    dirty_x[9, 5] = float("inf")
+    rms.update(dirty_x)
+    assert torch.isfinite(rms.mean).all() and torch.isfinite(rms.var).all()
+    out_dirty = rms(dirty_x)
+    assert torch.isfinite(out_dirty).all(), "RunningMeanStd.forward leaked NaN/Inf!"
+
+    # 3) Review P1-1 & P1-3 + PartyMimic MuonAdamW, Policy EMA (0.995), prev_act WM & Loss Spike Guards
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        b_trk = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
+        cfg = SuperMimicTrainCfg(
+            steps_per_env=6,
+            replay_capacity=24,
+            wm_hidden_dims=(128, 128, 128),
+            actor_hidden_dims=(128, 128, 64),
+            wm_seq_len=4,
+            wm_updates_per_iter=2,
+            wm_batch_size=8,
+            wm_warmup_iters=0,
+            imagination_horizon=5,
+            policy_updates_per_iter=2,
+            policy_batch_size=8,
+            optimizer="muon",
+            policy_ema_decay=0.90,
+            term_mode="hybrid",
+            wm_loss_guard=3.0,
+            critic_loss_guard=3.0,
+            delay_warmup_iters=10,
+            action_delay_prob=0.40,
+            action_delay2_prob=0.40,
+            enable_tensorboard=False,
+        )
+        tr = SuperMimicTrainer(b_trk, tmp / "pm_trk", cfg)
+        assert isinstance(tr.policy_opt, MuonAdamW) and isinstance(tr.wm_opt, MuonAdamW)
+        assert tr.ema_policy is not None
+        assert tr._raw_world_model.include_prev_action is True
+        # Delay ramp check (P1-5): 0 at iter 0, half at iter 5, full at iter 10
+        assert tr.current_delay_probs(0) == (0.0, 0.0)
+        p1_mid, p2_mid = tr.current_delay_probs(5)
+        assert abs(p1_mid - 0.20) < 1e-6 and abs(p2_mid - 0.20) < 1e-6
+        assert tr.current_delay_probs(12) == (0.40, 0.40)
+
+        c_obs, c_ret, _ = tr.collect_rollout(iteration=1, max_iterations=20)
+
+        # P1-1 check: `term_head` BCE gradient inside `_wm_window_loss_core` MUST NOT leak into `delta_head`!
+        batch_wm = tr.replay.sample_wm_sequences(8, seq_len=4)
+        assert batch_wm is not None and batch_wm.prev_actions is not None
+        rc_f = tr.bridge.motion_ref.get_frame(batch_wm.motion_ids.reshape(-1), batch_wm.time_steps.reshape(-1))
+        B_w, k_w = batch_wm.actions.shape[0], batch_wm.actions.shape[1]
+        # Construct constant-state zero-velocity trajectory so zero-init `delta_head` has exact 0 state MSE & 0 state grad
+        s_const = batch_wm.s_init.clone()
+        s_const[:, 36:71] = 0.0
+        s_const[:, 78:84] = 0.0
+        next_const = s_const.unsqueeze(1).expand(B_w, k_w, SDIM).clone()
+        old_cw = tr.cfg.wm_contact_loss_weight
+        tr.cfg.wm_contact_loss_weight = 0.0
+        tr.wm_opt.zero_grad(set_to_none=True)
+        tot_l, _, _, _, _, _, _ = tr._wm_window_loss_core(
+            s_const,
+            batch_wm.actions,
+            next_const,
+            batch_wm.contacts,
+            batch_wm.xi,
+            batch_wm.mask,
+            torch.ones_like(batch_wm.terminated),
+            rc_f.joint_pos.unflatten(0, (B_w, k_w)),
+            rc_f.joint_vel.unflatten(0, (B_w, k_w)),
+            rc_f.body_pos_w.unflatten(0, (B_w, k_w)),
+            rc_f.body_quat_w.unflatten(0, (B_w, k_w)),
+            None,
+            rc_f.body_lin_vel_w.unflatten(0, (B_w, k_w)),
+            rc_f.body_ang_vel_w.unflatten(0, (B_w, k_w)),
+            rc_f.obj_pos_w.unflatten(0, (B_w, k_w)),
+            rc_f.obj_quat_w.unflatten(0, (B_w, k_w)),
+            None,
+            rc_f.obj_lin_vel_w.unflatten(0, (B_w, k_w)),
+            rc_f.obj_ang_vel_w.unflatten(0, (B_w, k_w)),
+            rc_f.contact_label.unflatten(0, (B_w, k_w)),
+            None,
+            batch_wm.prev_actions,
+        )
+        tr.cfg.wm_contact_loss_weight = old_cw
+        tot_l.backward()
+        assert any(p.grad is not None and p.grad.abs().max().item() > 0.0 for p in tr._raw_world_model.term_head.parameters())
+        assert all(
+            p.grad is None or p.grad.abs().max().item() == 0.0
+            for p in tr._raw_world_model.delta_head.parameters()
+        ), "term_head BCE leaked nonzero gradient into physical dynamics delta_head!"
+        tr.wm_opt.zero_grad(set_to_none=True)
+
+        # Verify WM & Policy updates + EMA tracking + Checkpoint live/EMA split
+        tr.update_world_model()
+        pol_m = tr.update_policy(iteration=2)
+        assert math.isfinite(pol_m["policy/imagined_return"])
+        live_vec = torch.cat([p.detach().reshape(-1) for p in tr._raw_policy.parameters()])
+        ema_vec = torch.cat([p.detach().reshape(-1) for p in tr.ema_policy.parameters()])
+        diff_le = float((live_vec - ema_vec).abs().max().item())
+        assert diff_le > 0.0, "EMA policy should smoothly lag live policy after updates!"
+
+        ckpt_p = tmp / "ema_ckpt.pt"
+        tr.save_checkpoint(ckpt_p, iteration=2)
+        dep_pol = load_supermimic_policy(ckpt_p, device=DEVICE)
+        dep_vec = torch.cat([p.detach().reshape(-1) for p in dep_pol.parameters()])
+        assert float((dep_vec - ema_vec).abs().max().item()) < 1e-6, "Exported policy_state_dict must be EMA weights!"
+
+        tr2 = SuperMimicTrainer(b_trk, tmp / "pm_trk2", cfg)
+        tr2.load_checkpoint(ckpt_p)
+        live_vec2 = torch.cat([p.detach().reshape(-1) for p in tr2._raw_policy.parameters()])
+        ema_vec2 = torch.cat([p.detach().reshape(-1) for p in tr2.ema_policy.parameters()])
+        assert float((live_vec2 - live_vec).abs().max().item()) < 1e-6
+        assert float((ema_vec2 - ema_vec).abs().max().item()) < 1e-6
+
+        # Verify loss spike guards skip outlier steps without mutating weights
+        tr._critic_loss_ema = 0.05
+        tr._critic_guard_steps = 25
+        c_before = [p.detach().clone() for p in tr._raw_critic.parameters()]
+        skipped = not tr._step_critic_with_guard(torch.tensor(10.0, device=DEVICE, requires_grad=True))
+        assert skipped, "Critic loss spike guard failed to skip 200x spike!"
+        assert all(float((p.detach() - cb).abs().max().item()) == 0.0 for p, cb in zip(tr._raw_critic.parameters(), c_before))
+
+        # P1-3 check: `hybrid` termination envelope catches OOD crash even if `term_head` underestimates `p_term`
+        with torch.no_grad():
+            tr._raw_world_model.term_head[-1].weight.zero_()
+            tr._raw_world_model.term_head[-1].bias.fill_(-12.0)  # Force learned p_term ~ 6e-6
+        s_ood = b_trk.get_joint_state()
+        s_ood[:, 2] -= 0.80  # Massive 80cm pelvis collapse (>> 0.30m threshold)
+        fk_ood = tr.task.run_fk(s_ood, with_quat=False, with_anchor_quat=False)
+        m0, t0 = b_trk.get_motion_cursor()
+        r0 = b_trk.motion_ref.get_frame(m0, t0)
+        _, pt_hyb, _ = tr._batch_reward_and_term_core(
+            s_ood, s_ood, b_trk.get_last_action(), b_trk.get_last_action(),
+            torch.zeros(8, CONTACT_DIM, device=DEVICE),
+            fk_ood.tracked_pos_w, fk_ood.tracked_rotmat_w, fk_ood.tracked_lin_vel_w, fk_ood.tracked_ang_vel_w,
+            fk_ood.contact_pos_w, fk_ood.contact_lin_vel_w, fk_ood.root_rotmat_w,
+            torch.zeros(8, 2, device=DEVICE), torch.ones(8, 2, device=DEVICE), t0, b_trk.extract_xi(),
+            r0.joint_pos, r0.joint_vel, r0.body_pos_w, r0.body_quat_w, r0.body_rotmat_w,
+            r0.body_lin_vel_w, r0.body_ang_vel_w, r0.obj_pos_w, r0.obj_quat_w, r0.obj_rotmat_w,
+            r0.obj_lin_vel_w, r0.obj_ang_vel_w, r0.contact_label, r0.o2b_pos_ref, r0.o2b_rotmat_ref, r0.anc_pg_z_ref,
+        )
+        assert float(pt_hyb.min().item()) > 0.99, f"Hybrid OOD termination envelope failed: min p_term={pt_hyb.min().item()}"
+
+    print("[PASS] Test 26: PartyMimic recipe (0.625 drift, 1024x3 WM+prev_act, Muon, EMA, guards, batched BPTT) & v4 review fixes")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -3258,4 +3433,5 @@ if __name__ == "__main__":
     test_23_pre_reset_terminal_capture_and_learned_term_head()
     test_24_paper_scale_enc_dec_on_manifold_critic_and_wm_warmstart()
     test_25_legacy_v2_compat_onnx_export_and_six_stage_metrics()
-    print("\nALL 25 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_26_partymimic_recipe_and_v4_review_fixes()
+    print("\nALL 26 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

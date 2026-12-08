@@ -74,6 +74,9 @@ TRACKER_OBS_DIM = 510
 TRACKER_CMD_DIM = 36
 HISTORY_LEN = 5
 FUTURE_FRAMES = 8
+# 4-substep (200Hz physics / 50Hz control) trapezoidal drift weight `(n + 1) / (2n) = 5/8 = 0.625`:
+# reduces 1-step position integration residual std by ~35% vs pure 1.0*v_next while keeping zero-delta == v_0*dt.
+SUBSTEP_DRIFT_W: float = 0.625
 
 # Exact 18-term layout of SUGAR's 890-D `PrivilegedCfg` / `TeacherCfg` for startup verification
 PRIVILEGED_OBS_SLICES: tuple[tuple[str, int, int], ...] = (
@@ -442,13 +445,15 @@ class SugarHOITask:
         )
 
     @staticmethod
-    def compute_state_delta(s_prev: Tensor, s_next: Tensor, dt: float = 0.02) -> Tensor:
-        """Exact inverse of semi-implicit Euler `apply_delta`: compute 82-D local residual from `(s_prev, s_next)`.
+    def compute_state_delta(
+        s_prev: Tensor, s_next: Tensor, dt: float = 0.02, drift_w: float = SUBSTEP_DRIFT_W
+    ) -> Tensor:
+        """Exact inverse of 4-substep trapezoidal semi-implicit `apply_delta` (`drift_w = 0.625`).
 
         Velocity residuals live in SE(2)/SO(3)-invariant frames (heading frame for linear velocity,
         body-local frame for angular velocity). Position and orientation residuals capture only the
-        post-Euler correction beyond `dt * v_next` / `dt * w_b_next`, so zero output corresponds to
-        first-order constant-velocity rigid-body + joint kinematics extrapolation.
+        post-integration correction beyond `dt * ((1 - w) * v_prev + w * v_next)`, so zero output
+        corresponds to exact first-order constant-velocity rigid-body + joint kinematics extrapolation.
         """
         lead_shape = s_prev.shape[:-1]
         sp = s_prev.reshape(-1, SDIM)
@@ -477,12 +482,19 @@ class SugarHOITask:
         w_o_b1 = mat_t_vec(R_o0, ow1)
         dobj_w_b = w_o_b1 - w_o_b0
 
-        dp_h = mat_vec(R_h_inv, p1 - p0 - dt * v1)
-        dtheta_b = quat_to_axis_angle(quat_mul(quat_conj(q0), q1)) - dt * w_r_b1
-        dq = j1 - j0 - dt * jd1
+        w0_c = 1.0 - drift_w
+        v_drift = w0_c * v0 + drift_w * v1
+        w_r_drift = w0_c * w_r_b0 + drift_w * w_r_b1
+        jd_drift = w0_c * jd0 + drift_w * jd1
+        ov_drift = w0_c * ov0 + drift_w * ov1
+        w_o_drift = w0_c * w_o_b0 + drift_w * w_o_b1
 
-        dobj_p_h = mat_vec(R_h_inv, op1 - op0 - dt * ov1)
-        dobj_theta_b = quat_to_axis_angle(quat_mul(quat_conj(oq0), oq1)) - dt * w_o_b1
+        dp_h = mat_vec(R_h_inv, p1 - p0 - dt * v_drift)
+        dtheta_b = quat_to_axis_angle(quat_mul(quat_conj(q0), q1)) - dt * w_r_drift
+        dq = j1 - j0 - dt * jd_drift
+
+        dobj_p_h = mat_vec(R_h_inv, op1 - op0 - dt * ov_drift)
+        dobj_theta_b = quat_to_axis_angle(quat_mul(quat_conj(oq0), oq1)) - dt * w_o_drift
 
         delta = torch.cat(
             [dp_h, dtheta_b, dq, dv_h, dw_b, dqd, dobj_p_h, dobj_theta_b, dobj_v_h, dobj_w_b],
@@ -491,8 +503,10 @@ class SugarHOITask:
         return delta.reshape(*lead_shape, DELTA_DIM)
 
     @staticmethod
-    def apply_delta(s_flat: Tensor, delta: Tensor, dt: float = 0.02) -> Tensor:
-        """Semi-implicit Euler integration of 82-D local residual into next 84-D joint world state."""
+    def apply_delta(
+        s_flat: Tensor, delta: Tensor, dt: float = 0.02, drift_w: float = SUBSTEP_DRIFT_W
+    ) -> Tensor:
+        """4-substep trapezoidal semi-implicit integration (`0.375*v_0 + 0.625*v_1`) into next 84-D state."""
         lead_shape = s_flat.shape[:-1]
         sf = s_flat.reshape(-1, SDIM)
         df = delta.reshape(-1, DELTA_DIM)
@@ -526,20 +540,29 @@ class SugarHOITask:
         dobj_w_b = df[:, 79:82]
 
         next_root_v = root_v + mat_vec(R_h, dv_h)
-        w_r_b1 = mat_t_vec(R_r0, root_w) + dw_b
+        w_r_b0 = mat_t_vec(R_r0, root_w)
+        w_r_b1 = w_r_b0 + dw_b
         next_root_w = mat_vec(R_r0, w_r_b1)
         next_qd = qd + dqd
 
         next_obj_v = obj_v + mat_vec(R_h, dobj_v_h)
-        w_o_b1 = mat_t_vec(R_o0, obj_w) + dobj_w_b
+        w_o_b0 = mat_t_vec(R_o0, obj_w)
+        w_o_b1 = w_o_b0 + dobj_w_b
         next_obj_w = mat_vec(R_o0, w_o_b1)
 
-        next_root_pos = root_pos + dt * next_root_v + mat_vec(R_h, dp_h)
-        next_root_quat = quat_normalize(quat_mul(root_quat, axis_angle_to_quat(dt * w_r_b1 + dtheta_b)))
-        next_q = q + dt * next_qd + dq
+        w0_c = 1.0 - drift_w
+        v_drift = w0_c * root_v + drift_w * next_root_v
+        w_r_drift = w0_c * w_r_b0 + drift_w * w_r_b1
+        qd_drift = w0_c * qd + drift_w * next_qd
+        ov_drift = w0_c * obj_v + drift_w * next_obj_v
+        w_o_drift = w0_c * w_o_b0 + drift_w * w_o_b1
 
-        next_obj_pos = obj_pos + dt * next_obj_v + mat_vec(R_h, dobj_p_h)
-        next_obj_quat = quat_normalize(quat_mul(obj_quat, axis_angle_to_quat(dt * w_o_b1 + dobj_theta_b)))
+        next_root_pos = root_pos + dt * v_drift + mat_vec(R_h, dp_h)
+        next_root_quat = quat_normalize(quat_mul(root_quat, axis_angle_to_quat(dt * w_r_drift + dtheta_b)))
+        next_q = q + dt * qd_drift + dq
+
+        next_obj_pos = obj_pos + dt * ov_drift + mat_vec(R_h, dobj_p_h)
+        next_obj_quat = quat_normalize(quat_mul(obj_quat, axis_angle_to_quat(dt * w_o_drift + dobj_theta_b)))
 
         out = SugarHOITask.pack_state(
             next_root_pos,
@@ -898,16 +921,31 @@ class SugarHOITask:
             is_noisy=bool(add_noise or hist.is_noisy),
         )
 
-    def build_tracker_obs(
+    def corrupt_tracker_cmd(self, ref_cmd_36: Tensor, add_noise: bool = False) -> Tensor:
+        """Apply Tracker 36-D command observation noise (supports arbitrary `(..., 36)` batch shapes)."""
+        if not add_noise:
+            return ref_cmd_36
+        _u = self._uniform_noise
+        c_scale = self.cmd_noise_scale
+        return torch.cat(
+            [
+                _u(ref_cmd_36[..., 0:29], 0.01 * c_scale),
+                _u(ref_cmd_36[..., 29:32], 0.05 * c_scale),
+                _u(ref_cmd_36[..., 32:35], 0.10 * c_scale),
+                ref_cmd_36[..., 35:36],
+            ],
+            dim=-1,
+        )
+
+    def build_tracker_state_obs(
         self,
         s_flat: Tensor,
-        ref_cmd_36: Tensor,
         hist: TrackerHistoryState,
         fk_res: FKResult | None = None,
         add_noise: bool = False,
         obj_rotmat_w: Tensor | None = None,
     ) -> Tensor:
-        """Construct 510-D `TrackerCfg` observation vector matching SUGAR Tracker & Inference."""
+        """Construct the 474-D state suffix `[proprio_hist(465) || obj_in_anchor(9)]` of `TrackerCfg`."""
         if fk_res is None:
             fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
         B = s_flat.shape[0]
@@ -921,7 +959,6 @@ class SugarHOITask:
         cur_obj_pos_b = mat_t_vec(fk_res.anchor_rotmat_w, obj_pos_w - fk_res.anchor_pos_w)
         cur_obj_ori_b = sugar_rot6d_from_mat(mat_t_mul(fk_res.anchor_rotmat_w, R_obj_w))
 
-        cmd = ref_cmd_36
         b_ang = hist.base_ang_vel.reshape(B, -1)
         j_pos = hist.joint_pos_rel.reshape(B, -1)
         j_vel = hist.joint_vel_rel.reshape(B, -1)
@@ -930,16 +967,6 @@ class SugarHOITask:
 
         if add_noise:
             _u = self._uniform_noise
-            c_scale = self.cmd_noise_scale
-            cmd = torch.cat(
-                [
-                    _u(cmd[:, 0:29], 0.01 * c_scale),
-                    _u(cmd[:, 29:32], 0.05 * c_scale),
-                    _u(cmd[:, 32:35], 0.10 * c_scale),
-                    cmd[:, 35:36],
-                ],
-                dim=-1,
-            )
             if not hist.is_noisy:
                 b_ang = _u(b_ang, 0.20)
                 j_pos = _u(j_pos, 0.01)
@@ -948,7 +975,23 @@ class SugarHOITask:
             cur_obj_pos_b = _u(cur_obj_pos_b, 0.05)
             cur_obj_ori_b = _u(cur_obj_ori_b, 0.10)
 
-        return torch.cat([cmd, b_ang, j_pos, j_vel, acts, p_grav, cur_obj_pos_b, cur_obj_ori_b], dim=-1)
+        return torch.cat([b_ang, j_pos, j_vel, acts, p_grav, cur_obj_pos_b, cur_obj_ori_b], dim=-1)
+
+    def build_tracker_obs(
+        self,
+        s_flat: Tensor,
+        ref_cmd_36: Tensor,
+        hist: TrackerHistoryState,
+        fk_res: FKResult | None = None,
+        add_noise: bool = False,
+        obj_rotmat_w: Tensor | None = None,
+    ) -> Tensor:
+        """Construct 510-D `TrackerCfg` observation vector matching SUGAR Tracker & Inference."""
+        cmd = self.corrupt_tracker_cmd(ref_cmd_36, add_noise=add_noise)
+        state_474 = self.build_tracker_state_obs(
+            s_flat, hist, fk_res=fk_res, add_noise=add_noise, obj_rotmat_w=obj_rotmat_w
+        )
+        return torch.cat([cmd, state_474], dim=-1)
 
     # ------------------------------------------------------------------
     # 4. Differentiable SUGAR Rewards & Soft Terminations
@@ -1165,7 +1208,13 @@ class SugarHOITask:
             )
 
         # ---- E. Regularization rewards (action rate, joint limits, joint acc, PD torque) ----
-        r_act_rate = -0.18 * ((raw_action - prev_raw_action) ** 2).sum(dim=-1)
+        if imagination_shaping:
+            # PartyMimic `rate_ref`: only penalize setpoint changes BEYOND the reference joint velocity!
+            act_scale_safe = self.fk.action_scale.clamp_min(1e-4).unsqueeze(0)
+            ref_da = (ref_target.joint_vel * self.step_dt) / act_scale_safe
+            r_act_rate = -0.18 * (((raw_action - prev_raw_action) - ref_da) ** 2).sum(dim=-1)
+        else:
+            r_act_rate = -0.18 * ((raw_action - prev_raw_action) ** 2).sum(dim=-1)
 
         out_low = (self.fk.soft_joint_lower.unsqueeze(0) - q_next).clamp_min(0.0)
         out_high = (q_next - self.fk.soft_joint_upper.unsqueeze(0)).clamp_min(0.0)
@@ -1251,12 +1300,36 @@ class SugarHOITask:
                     1.2 * pen_lift + pen_flat + 1.5 * pen_fvel + pen_qd
                 )
             if self.profile.hoi_mode == "hands":
-                # Focused inner rubber-palm position & orientation alignment in object frame
+                # PartyMimic pelvis-frame 5cm wrist kernel + 0.30rad orientation kernel (decouples leg/root errors from hands)
+                R_ref_pelvis = (
+                    ref_target.body_rotmat_w[:, 0]
+                    if ref_target.body_rotmat_w is not None
+                    else quat_to_rotmat(ref_target.body_quat_w[:, 0])
+                )
                 R_ref_wrists = (
                     ref_target.body_rotmat_w[:, [10, 13]]
                     if ref_target.body_rotmat_w is not None
                     else quat_to_rotmat(ref_target.body_quat_w[:, [10, 13]])
                 )
+                R_rob_pelvis = fk_next.tracked_rotmat_w[:, 0]
+                wp_rob_pel = mat_t_vec(
+                    R_rob_pelvis.unsqueeze(1),
+                    fk_next.tracked_pos_w[:, [10, 13]] - fk_next.tracked_pos_w[:, 0:1],
+                )
+                wp_ref_pel = mat_t_vec(
+                    R_ref_pelvis.unsqueeze(1),
+                    ref_target.body_pos_w[:, [10, 13]] - ref_target.body_pos_w[:, 0:1],
+                )
+                wR_rob_pel = mat_t_mul(R_rob_pelvis.unsqueeze(1), fk_next.tracked_rotmat_w[:, [10, 13]])
+                wR_ref_pel = mat_t_mul(R_ref_pelvis.unsqueeze(1), R_ref_wrists)
+                err_wrist_pel_p = ((wp_rob_pel - wp_ref_pel) ** 2).sum(dim=-1).mean(dim=-1)
+                err_wrist_pel_q = (rotmat_error_magnitude(wR_rob_pel, wR_ref_pel) ** 2).mean(dim=-1)
+                unscaled_reward = unscaled_reward + (
+                    0.30 * torch.exp(-err_wrist_pel_p / (0.05**2))
+                    + 0.15 * torch.exp(-err_wrist_pel_q / (0.30**2))
+                )
+
+                # Focused inner rubber-palm position & orientation alignment in object frame during contact
                 palm_off = self._palm_local_offset_from_wrist.unsqueeze(0)
                 palm_w = fk_next.tracked_pos_w[:, [10, 13]] + mat_vec(fk_next.tracked_rotmat_w[:, [10, 13]], palm_off)
                 ref_palm_w = ref_target.body_pos_w[:, [10, 13]] + mat_vec(R_ref_wrists, palm_off)

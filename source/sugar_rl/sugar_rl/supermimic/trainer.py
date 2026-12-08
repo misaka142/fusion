@@ -17,12 +17,13 @@ Algorithm per iteration:
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import torch
 import torch.nn as nn
@@ -57,8 +58,8 @@ class SuperMimicTrainCfg:
     replay_capacity: int = 256                       # Ring buffer length per env on GPU (256 * 2048 ~= 524k steps)
     collect_det_frac: float = 0.25                   # First 25% envs run deterministic actions (protects init_pool)
 
-    # World model settings (semi-implicit Euler + zero-init residual + learned term_head)
-    wm_hidden_dims: tuple[int, ...] = (2048, 2048, 2048)
+    # World model settings (4-substep 0.625 trapezoidal integration + zero-init residual + learned term_head)
+    wm_hidden_dims: tuple[int, ...] = (1024, 1024, 1024)
     wm_seq_len: int = 8                              # Autoregressive unroll horizon k for world model training
     wm_updates_per_iter: int = 16
     wm_batch_size: int = 2048
@@ -66,8 +67,10 @@ class SuperMimicTrainCfg:
     wm_contact_loss_weight: float = 0.5
     wm_term_loss_weight: float = 1.0
     wm_obj_loss_weight: float = 1.5                  # Retained for legacy Huber loss helper compatibility
+    wm_loss_guard: float = 5.0                       # Skip WM step if loss > guard * running_ema (<=0 disables)
     freeze_wm_norm_iters: int = 1000                 # Freeze WM running stats after N iterations (<=0 disables freeze)
-    use_learned_termination: bool = True             # Use learned `term_head` probability during BPTT imagination
+    use_learned_termination: bool = True             # Legacy bool toggle (if False, forces `term_mode="analytic"`)
+    term_mode: str = "hybrid"                        # "hybrid" (max(learned, analytic)) | "learned" | "analytic"
     init_wm_from_teacher: bool = True                # Warm-start Stage 3 Tracker WM from Stage 1 Refiner checkpoint
     wm_warmup_iters: int = 8                         # Fit WM & Critic (and pure BC if Tracker) before enabling BPTT
 
@@ -82,26 +85,31 @@ class SuperMimicTrainCfg:
     leg_explore_std_init: float = 0.12
     arm_explore_std_init: float = 0.30
     explore_std_scale: float = 1.0                   # Global multiplier (<1.0 for low-noise fine-tuning)
-    explore_std_final_scale: float = 0.25
+    explore_std_final_scale: float = 0.05            # Anneal collection noise low to avoid late noise-reliance
     imagination_horizon: int = 32                    # H=32 step differentiable imagination rollout
     imag_microbatches: int = 1                       # Split `policy_batch_size` into M microbatches for VRAM budget
     policy_updates_per_iter: int = 8
     policy_batch_size: int = 2048
     frontier_sample_frac: float = 0.40               # 40% imagination starts prioritize highest reached trajectory steps
-    residual_rate_weight: float = 0.05               # Mild 1st-order action smoothness weight
+    residual_rate_weight: float = 0.05               # Mild 1st-order action smoothness weight (reference-velocity exempt)
     residual_jerk_weight: float = 0.05               # Mild 2nd-order action jerk smoothness weight
     torso_sway_weight: float = 0.0                   # Extra local roll/pitch sway penalty in BPTT imagination
     stand_still_weight: float = 0.0                  # Anti-tiptoe foot-grounding & zero-vel stance penalty during static refs
     flat_feet_weight: float = 0.0                    # Stance foot sole roll/pitch alignment penalty against reference
     action_delay_prob: float = 0.0                   # Per-rollout prob of 1-step (20ms) causal action delay in Tracker BPTT
     action_delay2_prob: float = 0.0                  # Per-rollout prob of 2-step (40ms) causal action delay in Tracker BPTT
+    delay_warmup_iters: int = 0                      # Linearly ramp causal delay probs over first N iters (0 = immediate)
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier
+    optimizer: str = "muon"                          # "muon" (Newton-Schulz hidden 2D + AdamW) | "adamw"
+    muon_wd: float = 0.10                            # Decoupled weight decay on orthogonalized hidden 2D matrices
+    policy_ema_decay: float = 0.995                  # Polyak EMA weight averaging for eval/rollout/export (<=0 disables)
     policy_lr: float = 3e-4
     lr_min_scale: float = 0.15                       # Cosine LR decay floor multiplier
     bptt_grad_decay: float = 1.0                     # Full unattenuated gradient flow across H=32 semi-implicit Euler steps
     grad_value_clip: float = 0.10                    # Per-element safety clamp applied AFTER global grad-norm clip
     entropy_coef: float = 0.0
-    value_clip_range: tuple[float, float] = (-50.0, 50.0)  # Wide safety bound against extreme critic spikes
+    value_clip_range: tuple[float, float] = (-25.0, 25.0)  # Safety bound against extreme critic spikes
+    value_clip_raw: bool = True                      # Clip return targets while regressing unclipped Critic output
 
     # On-manifold imagination TD(lambda) Critic settings (SuperMimic Eq. 3)
     on_manifold_critic: bool = True                  # Train Critic on imagined lambda-returns matching Actor manifold
@@ -110,6 +118,7 @@ class SuperMimicTrainCfg:
     critic_epochs: int = 2
     critic_minibatches: int = 4
     critic_lr: float = 5e-4
+    critic_loss_guard: float = 5.0                   # Skip Critic step if loss > guard * running_ema (<=0 disables)
     gamma: float = 0.99
     lam: float = 0.95
 
@@ -136,7 +145,7 @@ def _has_triton() -> bool:
 
 
 def _build_adamw(
-    params, lr: float, weight_decay: float, device: torch.device
+    params: Iterable[nn.Parameter], lr: float, weight_decay: float, device: torch.device
 ) -> torch.optim.AdamW:
     if device.type == "cuda":
         try:
@@ -144,6 +153,162 @@ def _build_adamw(
         except (TypeError, RuntimeError):
             pass
     return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
+
+def _zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
+    """Quintic 5-step Newton-Schulz orthogonalization for 2D hidden matrices (zero extra dependencies)."""
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    use_bf16 = G.is_cuda and torch.cuda.is_bf16_supported()
+    X = G.bfloat16() if use_bf16 else G.float()
+    transposed = G.size(0) > G.size(1)
+    if transposed:
+        X = X.mT
+    X = X / (X.norm() + 1e-7)
+    for _ in range(steps):
+        A = X @ X.mT
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.mT
+    return X.to(dtype=G.dtype)
+
+
+class MuonAdamW(torch.optim.Optimizer):
+    """Hybrid Muon (RMS-matched Newton-Schulz on internal 2D weights) + AdamW (input/output heads, 1D norms/biases)."""
+
+    def __init__(
+        self,
+        muon_params: list[nn.Parameter],
+        adamw_params: list[nn.Parameter],
+        *,
+        lr: float,
+        muon_wd: float = 0.10,
+        adamw_wd: float = 1e-5,
+        momentum: float = 0.95,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+    ) -> None:
+        groups: list[dict[str, Any]] = []
+        if muon_params:
+            groups.append(
+                {
+                    "params": muon_params,
+                    "kind": "muon",
+                    "lr": lr,
+                    "weight_decay": muon_wd,
+                    "momentum": momentum,
+                }
+            )
+        if adamw_params:
+            groups.append(
+                {
+                    "params": adamw_params,
+                    "kind": "adamw",
+                    "lr": lr,
+                    "weight_decay": adamw_wd,
+                    "betas": betas,
+                    "eps": eps,
+                }
+            )
+        super().__init__(groups, dict(lr=lr))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            wd = float(group["weight_decay"])
+            if group.get("kind") == "muon":
+                beta = float(group["momentum"])
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    st = self.state[p]
+                    if "momentum_buffer" not in st:
+                        st["momentum_buffer"] = torch.zeros_like(p)
+                    buf: Tensor = st["momentum_buffer"]
+                    buf.lerp_(g, 1.0 - beta)
+                    g_nest = g.lerp(buf, beta)
+                    u = _zeropower_via_newtonschulz5(g_nest, steps=5)
+                    # Match AdamW per-parameter update RMS (`0.2 * sqrt(max(fan_out, fan_in))`)
+                    rms_scale = 0.2 * math.sqrt(float(max(p.size(0), p.size(1))))
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(u, alpha=-lr * rms_scale)
+            else:
+                beta1, beta2 = group["betas"]
+                eps = float(group["eps"])
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    st = self.state[p]
+                    if "step" not in st:
+                        st["step"] = 0
+                        st["exp_avg"] = torch.zeros_like(p)
+                        st["exp_avg_sq"] = torch.zeros_like(p)
+                    st["step"] += 1
+                    t_s = int(st["step"])
+                    exp_avg: Tensor = st["exp_avg"]
+                    exp_avg_sq: Tensor = st["exp_avg_sq"]
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    exp_avg.lerp_(g, 1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                    bc1 = 1.0 - (beta1 ** t_s)
+                    bc2 = 1.0 - (beta2 ** t_s)
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+                    p.addcdiv_(exp_avg, denom, value=-lr / bc1)
+        return loss
+
+
+def _build_optimizer(
+    module: nn.Module,
+    *,
+    lr: float,
+    adamw_wd: float,
+    device: torch.device,
+    opt_kind: str = "muon",
+    muon_wd: float = 0.10,
+) -> torch.optim.Optimizer:
+    kind = str(opt_kind).lower()
+    if kind != "muon":
+        return _build_adamw(module.parameters(), lr=lr, weight_decay=adamw_wd, device=device)
+
+    # Identify terminal linear output heads so only internal hidden 2D weight matrices use Muon
+    excluded_ids: set[int] = set()
+    for attr in ("delta_head", "contact_head", "term_head"):
+        sub = getattr(module, attr, None)
+        if isinstance(sub, nn.Module):
+            for p in sub.parameters():
+                excluded_ids.add(id(p))
+    for seq_attr in ("backbone", "encoder", "decoder", "trunk"):
+        seq = getattr(module, seq_attr, None)
+        if isinstance(seq, nn.Sequential) and len(seq) > 0:
+            # Exclude first input projection (`seq[0]`) and final linear head if `seq[-1]` is `nn.Linear`
+            for p in seq[0].parameters():
+                excluded_ids.add(id(p))
+            if isinstance(seq[-1], nn.Linear):
+                for p in seq[-1].parameters():
+                    excluded_ids.add(id(p))
+
+    muon_params: list[nn.Parameter] = []
+    adamw_params: list[nn.Parameter] = []
+    for _, p in module.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim == 2 and min(p.shape) >= 64 and id(p) not in excluded_ids:
+            muon_params.append(p)
+        else:
+            adamw_params.append(p)
+
+    if not muon_params:
+        return _build_adamw(adamw_params, lr=lr, weight_decay=adamw_wd, device=device)
+    return MuonAdamW(muon_params, adamw_params, lr=lr, muon_wd=muon_wd, adamw_wd=adamw_wd)
 
 
 def _unwrap_compiled(module: nn.Module) -> nn.Module:
@@ -336,6 +501,29 @@ class SuperMimicTrainer:
         self.policy: nn.Module = self._raw_policy
         self.critic: nn.Module = self._raw_critic
 
+        # Polyak EMA shadow policy (`0.995`) for deterministic eval/rollout/export stability
+        self.ema_policy: SuperMimicPolicy | EncDecSuperMimicPolicy | None = None
+        if 0.0 < float(self.cfg.policy_ema_decay) < 1.0:
+            self.ema_policy = copy.deepcopy(self._raw_policy).to(self.device)
+            self.ema_policy.eval()
+            _freeze_params(self.ema_policy, True)
+
+            def _sync_ema_on_raw_load(module: nn.Module, _incompatible_keys: Any) -> None:
+                if self.ema_policy is not None:
+                    with torch.no_grad():
+                        for p_e, p_l in zip(self.ema_policy.parameters(), module.parameters()):
+                            p_e.copy_(p_l)
+                        for b_e, b_l in zip(self.ema_policy.buffers(), module.buffers()):
+                            b_e.copy_(b_l)
+
+            self._raw_policy.register_load_state_dict_post_hook(_sync_ema_on_raw_load)
+
+        # Running loss spike guards (`wm_loss_guard` & `critic_loss_guard`) against contact outlier explosions
+        self._wm_loss_ema: float | None = None
+        self._wm_guard_steps: int = 0
+        self._critic_loss_ema: float | None = None
+        self._critic_guard_steps: int = 0
+
         # Optional frozen Refiner Teacher (+ optional Stage 1 -> Stage 3 World Model warm-start)
         self.teacher_policy: SuperMimicPolicy | EncDecSuperMimicPolicy | None = None
         self.wm_warm_started_from_teacher: bool = False
@@ -359,6 +547,7 @@ class SuperMimicTrainer:
 
         self._wm_loss_fn = self._wm_window_loss_core
         self._img_step_fn = self._img_step_core
+        self._batch_rew_term_fn = self._batch_reward_and_term_core
         self._zero_scalar = torch.zeros((), dtype=torch.float32, device=self.device)
         self._one_scalar = torch.ones((), dtype=torch.float32, device=self.device)
 
@@ -379,16 +568,27 @@ class SuperMimicTrainer:
                     compile_kwargs["mode"] = self.cfg.compile_mode
                 self._wm_loss_fn = torch.compile(self._wm_window_loss_core, **compile_kwargs)
                 self._img_step_fn = torch.compile(self._img_step_core, **compile_kwargs)
+                self._batch_rew_term_fn = torch.compile(self._batch_reward_and_term_core, **compile_kwargs)
                 print(
                     f"[SuperMimic Trainer] Whole-step torch.compile enabled "
                     f"(backend={self.cfg.compile_backend}, mode={self.cfg.compile_mode})"
                 )
 
-        self.wm_opt = _build_adamw(
-            self._raw_world_model.parameters(), lr=self.cfg.wm_lr, weight_decay=1e-5, device=self.device
+        self.wm_opt = _build_optimizer(
+            self._raw_world_model,
+            lr=self.cfg.wm_lr,
+            adamw_wd=1e-5,
+            device=self.device,
+            opt_kind=self.cfg.optimizer,
+            muon_wd=self.cfg.muon_wd,
         )
-        self.policy_opt = _build_adamw(
-            self._raw_policy.parameters(), lr=self.cfg.policy_lr, weight_decay=1e-5, device=self.device
+        self.policy_opt = _build_optimizer(
+            self._raw_policy,
+            lr=self.cfg.policy_lr,
+            adamw_wd=1e-5,
+            device=self.device,
+            opt_kind=self.cfg.optimizer,
+            muon_wd=self.cfg.muon_wd,
         )
         self.critic_opt = _build_adamw(
             self._raw_critic.parameters(), lr=self.cfg.critic_lr, weight_decay=1e-5, device=self.device
@@ -426,6 +626,45 @@ class SuperMimicTrainer:
                 self.tb_writer = None
 
         self.current_iter: int = 0
+
+    def _effective_term_mode(self) -> str:
+        if not self.cfg.use_learned_termination:
+            return "analytic"
+        mode = str(self.cfg.term_mode).lower()
+        if mode not in ("hybrid", "learned", "analytic"):
+            raise ValueError(f"Unsupported term_mode='{self.cfg.term_mode}' (expected hybrid|learned|analytic).")
+        return mode
+
+    @torch.no_grad()
+    def _sync_ema_buffers(self) -> None:
+        """Copy running normalizer & actuator buffers directly from live policy into `ema_policy`."""
+        if self.ema_policy is None:
+            return
+        raw_pol = _unwrap_compiled(self._raw_policy)
+        for b_ema, b_live in zip(self.ema_policy.buffers(), raw_pol.buffers()):
+            b_ema.copy_(b_live)
+
+    @torch.no_grad()
+    def _update_ema_policy(self, decay: float | None = None) -> None:
+        """Polyak exponential moving average update `theta_ema <- d * theta_ema + (1 - d) * theta_live`."""
+        if self.ema_policy is None:
+            return
+        d = float(self.cfg.policy_ema_decay if decay is None else decay)
+        raw_pol = _unwrap_compiled(self._raw_policy)
+        for p_ema, p_live in zip(self.ema_policy.parameters(), raw_pol.parameters()):
+            p_ema.lerp_(p_live, 1.0 - d)
+        self._sync_ema_buffers()
+
+    def current_delay_probs(self, iteration: int) -> tuple[float, float]:
+        """Return causal 1-step & 2-step delay probs, with optional linear ramp over `delay_warmup_iters`."""
+        if self.stage != "tracker":
+            return 0.0, 0.0
+        p1 = float(self.cfg.action_delay_prob)
+        p2 = float(self.cfg.action_delay2_prob)
+        if self.cfg.delay_warmup_iters > 0 and iteration < self.cfg.delay_warmup_iters:
+            ramp = max(0.0, min(1.0, float(iteration) / float(self.cfg.delay_warmup_iters)))
+            return p1 * ramp, p2 * ramp
+        return p1, p2
 
     def current_bc_coef(self, iteration: int) -> float:
         if self.teacher_policy is None:
@@ -501,21 +740,23 @@ class SuperMimicTrainer:
 
             # Update running normalizers with fresh on-policy simulator observations
             self._raw_policy.update_obs_rms(obs_pol)
+            self._sync_ema_buffers()
             update_crit_here = (not self.cfg.on_manifold_critic) or (iteration < self.cfg.wm_warmup_iters)
             v_pred = self.critic(obs_crit, update_rms=update_crit_here, pessimistic=False)
 
-            # Mixed deterministic (first 25% init_pool protectors) + annealed leg/arm exploration
-            act_det = self._raw_policy.forward_mean(obs_pol, update_rms=False)
-            if self.det_env_count < N:
-                noise = torch.randn_like(act_det[self.det_env_count :]) * explore_std_cur
-                act_stoch = act_det[self.det_env_count :] + noise
-                action = (
-                    torch.cat([act_det[: self.det_env_count], act_stoch], dim=0)
-                    if self.det_env_count > 0
-                    else act_stoch
-                )
+            # Mixed deterministic (first 25% init_pool protectors via smooth EMA policy) + annealed exploration
+            if self.det_env_count >= N:
+                det_pol = self.ema_policy if self.ema_policy is not None else self._raw_policy
+                action = det_pol.forward_mean(obs_pol, update_rms=False)
+            elif self.det_env_count > 0:
+                det_pol = self.ema_policy if self.ema_policy is not None else self._raw_policy
+                act_det_head = det_pol.forward_mean(obs_pol[: self.det_env_count], update_rms=False)
+                act_live_tail = self._raw_policy.forward_mean(obs_pol[self.det_env_count :], update_rms=False)
+                noise = torch.randn_like(act_live_tail) * explore_std_cur
+                action = torch.cat([act_det_head, act_live_tail + noise], dim=0)
             else:
-                action = act_det
+                act_live = self._raw_policy.forward_mean(obs_pol, update_rms=False)
+                action = act_live + torch.randn_like(act_live) * explore_std_cur
 
             _, sim_rew, dones, timeouts, pushed, extras = self.bridge.step(action)
             s_post = get_pre_s_fn() if callable(get_pre_s_fn) else self.bridge.get_joint_state()
@@ -655,8 +896,9 @@ class SuperMimicTrainer:
         ref_ow: Tensor | None = None,
         ref_contact: Tensor | None = None,
         ref_anc_pg_z: Tensor | None = None,
+        prev_actions: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Pure-tensor multi-step semi-implicit Euler world-model loss (0 Dynamo graph breaks)."""
+        """Pure-tensor multi-step 4-substep trapezoidal world-model loss (0 Dynamo graph breaks)."""
         eff_k = int(actions.shape[1])
         s_cur = s_init
         nom_std = self._raw_world_model.nom_std()
@@ -668,12 +910,17 @@ class SuperMimicTrainer:
 
         for t in range(eff_k):
             m_t = mask[:, t] if mask is not None else None
+            if t == 0:
+                prev_a_t = prev_actions[:, 0] if prev_actions is not None else actions[:, 0]
+            else:
+                prev_a_t = actions[:, t - 1]
             s_pred, c_logits = self._raw_world_model.step(
                 self.task,
                 s_cur,
                 actions[:, t],
                 xi,
                 update_rms=False,
+                prev_raw_action=prev_a_t,
             )
             l_s, last_metrics = self.task.world_model_normalized_state_loss(
                 s_pred,
@@ -705,7 +952,10 @@ class SuperMimicTrainer:
                     obj_rotmat_w=ref_orot[:, t] if ref_orot is not None else None,
                     anc_pg_z_ref=ref_anc_pg_z[:, t] if ref_anc_pg_z is not None else None,
                 )
-                s_for_term = torch.where((m_t > 0.5).unsqueeze(-1), s_pred, s_init) if m_t is not None else s_pred
+                # Detach `s_for_term` so binary classification BCE never distorts physical dynamics `delta_head`!
+                s_for_term = (
+                    torch.where((m_t > 0.5).unsqueeze(-1), s_pred, s_init) if m_t is not None else s_pred
+                ).detach()
                 t_logit = self._raw_world_model.predict_termination_logit(self.task, s_for_term, ref_t)
                 t_bce_raw = F.binary_cross_entropy_with_logits(t_logit, terminated[:, t], reduction="none")
                 if m_t is not None:
@@ -808,17 +1058,39 @@ class SuperMimicTrainer:
                 ref_ow,
                 ref_contact,
                 ref_anc_pg_z,
+                batch.prev_actions,
             )
 
-            self.wm_opt.zero_grad(set_to_none=True)
-            total_loss.backward()
-            grad_norm = nn.utils.clip_grad_norm_(self._raw_world_model.parameters(), self.cfg.max_grad_norm)
-            if torch.isfinite(grad_norm):
-                if self.cfg.grad_value_clip > 0.0:
-                    nn.utils.clip_grad_value_(self._raw_world_model.parameters(), self.cfg.grad_value_clip)
-                self.wm_opt.step()
+            loss_val = float(total_loss.detach().item())
+            guard = float(self.cfg.wm_loss_guard)
+            is_spike = (not math.isfinite(loss_val)) or (
+                guard > 0.0
+                and self._wm_loss_ema is not None
+                and self._wm_guard_steps >= 20
+                and loss_val > guard * max(self._wm_loss_ema, 1e-4)
+            )
+            if is_spike:
+                self.wm_opt.zero_grad(set_to_none=True)
+                agg_tensors["wm/spike_skips"] = agg_tensors.get(
+                    "wm/spike_skips", torch.zeros((), device=self.device)
+                ) + 1.0
             else:
                 self.wm_opt.zero_grad(set_to_none=True)
+                total_loss.backward()
+                grad_norm = nn.utils.clip_grad_norm_(self._raw_world_model.parameters(), self.cfg.max_grad_norm)
+                if torch.isfinite(grad_norm):
+                    if self.cfg.grad_value_clip > 0.0:
+                        nn.utils.clip_grad_value_(self._raw_world_model.parameters(), self.cfg.grad_value_clip)
+                    self.wm_opt.step()
+                    self._wm_loss_ema = (
+                        loss_val if self._wm_loss_ema is None else (0.98 * self._wm_loss_ema + 0.02 * loss_val)
+                    )
+                    self._wm_guard_steps += 1
+                else:
+                    self.wm_opt.zero_grad(set_to_none=True)
+                agg_tensors["wm/spike_skips"] = agg_tensors.get(
+                    "wm/spike_skips", torch.zeros((), device=self.device)
+                )
 
             actual_updates += 1
             for key, val in (
@@ -841,34 +1113,65 @@ class SuperMimicTrainer:
     # Phase 3: Ensemble Critic Update
     # ------------------------------------------------------------------
 
+    def _step_critic_with_guard(self, loss_tensor: Tensor) -> bool:
+        """Step `critic_opt` unless `loss_tensor` exceeds `critic_loss_guard * running_ema`."""
+        loss_val = float(loss_tensor.detach().item())
+        guard = float(self.cfg.critic_loss_guard)
+        is_spike = (not math.isfinite(loss_val)) or (
+            guard > 0.0
+            and self._critic_loss_ema is not None
+            and self._critic_guard_steps >= 20
+            and loss_val > guard * max(self._critic_loss_ema, 1e-4)
+        )
+        if is_spike:
+            self.critic_opt.zero_grad(set_to_none=True)
+            return False
+        self.critic_opt.zero_grad(set_to_none=True)
+        loss_tensor.backward()
+        grad_norm = nn.utils.clip_grad_norm_(self._raw_critic.parameters(), self.cfg.max_grad_norm)
+        if torch.isfinite(grad_norm):
+            if self.cfg.grad_value_clip > 0.0:
+                nn.utils.clip_grad_value_(self._raw_critic.parameters(), self.cfg.grad_value_clip)
+            self.critic_opt.step()
+            self._critic_loss_ema = (
+                loss_val if self._critic_loss_ema is None else (0.98 * self._critic_loss_ema + 0.02 * loss_val)
+            )
+            self._critic_guard_steps += 1
+            return True
+        self.critic_opt.zero_grad(set_to_none=True)
+        return False
+
     def update_critic(self, critic_obs_flat: Tensor, returns_flat: Tensor) -> dict[str, float]:
         self.critic.train()
         total_samples = critic_obs_flat.shape[0]
         mb_size = max(64, total_samples // self.cfg.critic_minibatches)
         loss_accum = torch.zeros((), dtype=torch.float32, device=self.device)
         n_steps = 0
+        spike_skips = 0
+        v_min, v_max = self.cfg.value_clip_range
+        ret_targets = returns_flat.clamp(v_min, v_max) if self.cfg.value_clip_raw else returns_flat
 
         for _ in range(self.cfg.critic_epochs):
             perm = torch.randperm(total_samples, device=self.device)
             for start in range(0, total_samples, mb_size):
                 idx = perm[start : start + mb_size]
                 obs_mb = critic_obs_flat[idx]
-                ret_mb = returns_flat[idx]
+                ret_mb = ret_targets[idx]
 
+                # `value_clip_raw`: targets are bounded to [v_min, v_max], raw `preds` stay unclipped for pullback grad
                 preds = self._raw_critic.forward_all(obs_mb, update_rms=False)  # (H_heads, B)
                 target = ret_mb.unsqueeze(0).expand_as(preds)
                 loss = F.smooth_l1_loss(preds, target, beta=1.0)
-
-                self.critic_opt.zero_grad(set_to_none=True)
-                loss.backward()
-                grad_norm = nn.utils.clip_grad_norm_(self._raw_critic.parameters(), self.cfg.max_grad_norm)
-                if torch.isfinite(grad_norm):
-                    self.critic_opt.step()
+                if not self._step_critic_with_guard(loss):
+                    spike_skips += 1
 
                 loss_accum = loss_accum + loss.detach()
                 n_steps += 1
 
-        return {"critic/loss": float((loss_accum / float(max(1, n_steps))).item())}
+        return {
+            "critic/loss": float((loss_accum / float(max(1, n_steps))).item()),
+            "critic/spike_skips": float(spike_skips),
+        }
 
     # ------------------------------------------------------------------
     # Phase 4: 32-Step Differentiable World-Model BPTT (+ Tracker BC)
@@ -937,8 +1240,11 @@ class SuperMimicTrainer:
         action_delay_mask: Tensor | None = None,
         prev2_a: Tensor | None = None,
         action_delay2_mask: Tensor | None = None,
+        prev_exec_a: Tensor | None = None,
+        pre_z: Tensor | None = None,
+        skip_step_reward: bool = False,
     ) -> tuple[Any, ...]:
-        """Single branchless 50Hz imagination step (policy + WM + FK + reward), ready for torch.compile."""
+        """Single branchless 50Hz imagination step (policy + WM + FK + optional reward), ready for torch.compile."""
         anc_i = self.fk.anchor_tracked_idx
         fk_cur = FKResult(
             tracked_pos_w=fk_tpos,
@@ -999,21 +1305,27 @@ class SuperMimicTrainer:
                 project_gravity=hist_grav,
                 is_noisy=True,
             )
-            cmd_36 = ref_cur.tracker_command_36()
-            obs_pol = self.task.build_tracker_obs(
-                s_cur, cmd_36, hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_cur
-            )
             with torch.no_grad():
                 obs_crit_cur = self.task.build_privileged_obs(
                     s_cur.detach(), prev_a.detach(), ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur.detach()
                 )
+            if pre_z is not None and isinstance(self._raw_policy, EncDecSuperMimicPolicy):
+                state_474 = self.task.build_tracker_state_obs(
+                    s_cur, hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_cur
+                )
+                a_mean, res_cur = self._raw_policy.forward_from_latent(pre_z, state_474, q_ref=ref_jpos)
+            else:
+                cmd_36 = ref_cur.tracker_command_36()
+                obs_pol = self.task.build_tracker_obs(
+                    s_cur, cmd_36, hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_cur
+                )
+                a_mean, res_cur = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
         else:
             obs_pol = self.task.build_privileged_obs(
                 s_cur, prev_a, ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur
             )
             obs_crit_cur = obs_pol.detach()
-
-        a_mean, res_cur = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
+            a_mean, res_cur = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
         a_cur = a_mean
 
         if self.teacher_policy is not None:
@@ -1057,7 +1369,13 @@ class SuperMimicTrainer:
         else:
             step_bc = self._zero_scalar
 
-        step_res_rate = ((res_cur - prev_res) ** 2).sum(dim=-1) * (1.0 - step0_flag)
+        if getattr(self._raw_policy, "use_ref_residual", False):
+            rate_diff = res_cur - prev_res
+        else:
+            # PartyMimic `rate_ref`: when policy outputs full action, exempt the reference motion's joint velocity!
+            ref_da = (ref_jvel * self.task.step_dt) / self.fk.action_scale.clamp_min(1e-4).unsqueeze(0)
+            rate_diff = (res_cur - prev_res) - ref_da
+        step_res_rate = (rate_diff ** 2).sum(dim=-1) * (1.0 - step0_flag)
         step_res_jerk = ((res_cur - 2.0 * prev_res + prev2_res) ** 2).sum(dim=-1) * step_ge2_flag
         next_prev2_res = prev_res
         next_prev_res = res_cur * (1.0 - step0_flag) + res_cur.detach() * step0_flag
@@ -1075,32 +1393,52 @@ class SuperMimicTrainer:
             a_exec = (1.0 - action_delay2_mask) * a_cur + action_delay2_mask * prev2_a
         else:
             a_exec = a_cur
+        wm_prev_a = prev_a if prev_exec_a is None else prev_exec_a
         s_next, c_logits = self._raw_world_model.step(
-            self.task, s_cur, a_exec, xi, fk_res=fk_cur, obj_rotmat_w=R_obj_cur, update_rms=False
+            self.task,
+            s_cur,
+            a_exec,
+            xi,
+            fk_res=fk_cur,
+            obj_rotmat_w=R_obj_cur,
+            update_rms=False,
+            prev_raw_action=wm_prev_a,
         )
         fk_next = self.task.run_fk(s_next, with_quat=False, with_anchor_quat=False)
 
-        r_step, p_term_analytic, r_info = self.task.compute_reward_and_termination(
-            s_prev=s_cur,
-            s_next=s_next,
-            raw_action=a_cur,
-            prev_raw_action=prev_a,
-            ref_cur=ref_cur,
-            contact_logits=c_logits,
-            fk_next=fk_next,
-            xi=xi,
-            feet_air_time=feet_air_cur,
-            prev_feet_gnd=prev_feet_gnd,
-            time_steps=t_cur,
-            imagination_shaping=True,
-        )
-        if self.cfg.use_learned_termination:
-            term_logit = self._raw_world_model.predict_termination_logit(
-                self.task, s_next, ref_cur, fk_next=fk_next
-            )
-            p_term = torch.sigmoid(term_logit)
+        if skip_step_reward:
+            curr_feet_gnd = torch.sigmoid(c_logits[:, 2:4])
+            next_feet_air_time = (feet_air_cur + self.task.step_dt) * (1.0 - curr_feet_gnd)
+            r_step = self._zero_scalar
+            p_term = self._zero_scalar
+            step_obj_rew = self._zero_scalar
         else:
-            p_term = p_term_analytic
+            r_step, p_term_analytic, r_info = self.task.compute_reward_and_termination(
+                s_prev=s_cur,
+                s_next=s_next,
+                raw_action=a_cur,
+                prev_raw_action=prev_a,
+                ref_cur=ref_cur,
+                contact_logits=c_logits,
+                fk_next=fk_next,
+                xi=xi,
+                feet_air_time=feet_air_cur,
+                prev_feet_gnd=prev_feet_gnd,
+                time_steps=t_cur,
+                imagination_shaping=True,
+            )
+            t_mode = self._effective_term_mode()
+            if t_mode == "analytic":
+                p_term = p_term_analytic
+            else:
+                term_logit = self._raw_world_model.predict_termination_logit(
+                    self.task, s_next, ref_cur, fk_next=fk_next
+                )
+                p_learned = torch.sigmoid(term_logit)
+                p_term = torch.maximum(p_learned, p_term_analytic) if t_mode == "hybrid" else p_learned
+            next_feet_air_time = r_info["next_feet_air_time"]
+            curr_feet_gnd = r_info["curr_feet_gnd"]
+            step_obj_rew = r_info["rew/tracking_obj"].mean()
 
         if is_tracker:
             hist_next = self.task.advance_tracker_history(
@@ -1135,21 +1473,118 @@ class SuperMimicTrainer:
             a_cur,
             next_prev_res,
             next_prev2_res,
-            r_info["next_feet_air_time"],
-            r_info["curr_feet_gnd"],
+            next_feet_air_time,
+            curr_feet_gnd,
             r_step,
             p_term,
             step_bc,
             step_res_rate,
             step_res_jerk,
-            r_info["rew/tracking_obj"].mean(),
+            step_obj_rew,
             h_ang_n,
             h_q_n,
             h_qd_n,
             h_act_n,
             h_grav_n,
             obs_crit_cur,
+            a_exec,
+            c_logits,
         )
+
+    def _batch_reward_and_term_core(
+        self,
+        s_prev_hb: Tensor,
+        s_next_hb: Tensor,
+        a_cur_hb: Tensor,
+        prev_a_hb: Tensor,
+        c_logits_hb: Tensor,
+        fk_tpos_hb: Tensor,
+        fk_tmat_hb: Tensor,
+        fk_tvel_hb: Tensor,
+        fk_tang_hb: Tensor,
+        fk_cpos_hb: Tensor,
+        fk_cvel_hb: Tensor,
+        fk_rmat_hb: Tensor,
+        air_before_hb: Tensor,
+        pfg_before_hb: Tensor,
+        t_cur_hb: Tensor,
+        xi_hb: Tensor,
+        ref_jpos_hb: Tensor,
+        ref_jvel_hb: Tensor,
+        ref_bpos_hb: Tensor,
+        ref_bquat_hb: Tensor,
+        ref_brot_hb: Tensor | None,
+        ref_bv_hb: Tensor,
+        ref_bw_hb: Tensor,
+        ref_opos_hb: Tensor,
+        ref_oquat_hb: Tensor,
+        ref_orot_hb: Tensor | None,
+        ref_ov_hb: Tensor,
+        ref_ow_hb: Tensor,
+        ref_contact_hb: Tensor,
+        ref_o2b_pos_hb: Tensor | None,
+        ref_o2b_rot_hb: Tensor | None,
+        ref_anc_pg_z_hb: Tensor | None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Evaluate all 20+ SUGAR rewards & termination probabilities across `(H * B)` in ONE vectorized call."""
+        anc_i = self.fk.anchor_tracked_idx
+        fk_hb = FKResult(
+            tracked_pos_w=fk_tpos_hb,
+            tracked_rotmat_w=fk_tmat_hb,
+            tracked_quat_w=None,
+            tracked_lin_vel_w=fk_tvel_hb,
+            tracked_ang_vel_w=fk_tang_hb,
+            contact_pos_w=fk_cpos_hb,
+            contact_lin_vel_w=fk_cvel_hb,
+            anchor_pos_w=fk_tpos_hb[:, anc_i],
+            anchor_quat_w=None,
+            anchor_rotmat_w=fk_tmat_hb[:, anc_i],
+            anchor_lin_vel_w=fk_tvel_hb[:, anc_i],
+            anchor_ang_vel_w=fk_tang_hb[:, anc_i],
+            root_rotmat_w=fk_rmat_hb,
+        )
+        ref_hb = RefFrame(
+            joint_pos=ref_jpos_hb,
+            joint_vel=ref_jvel_hb,
+            body_pos_w=ref_bpos_hb,
+            body_quat_w=ref_bquat_hb,
+            body_lin_vel_w=ref_bv_hb,
+            body_ang_vel_w=ref_bw_hb,
+            obj_pos_w=ref_opos_hb,
+            obj_quat_w=ref_oquat_hb,
+            obj_lin_vel_w=ref_ov_hb,
+            obj_ang_vel_w=ref_ow_hb,
+            contact_label=ref_contact_hb,
+            body_rotmat_w=ref_brot_hb,
+            obj_rotmat_w=ref_orot_hb,
+            o2b_pos_ref=ref_o2b_pos_hb,
+            o2b_rotmat_ref=ref_o2b_rot_hb,
+            anc_pg_z_ref=ref_anc_pg_z_hb,
+        )
+        r_hb, p_term_analytic, r_info = self.task.compute_reward_and_termination(
+            s_prev=s_prev_hb,
+            s_next=s_next_hb,
+            raw_action=a_cur_hb,
+            prev_raw_action=prev_a_hb,
+            ref_cur=ref_hb,
+            contact_logits=c_logits_hb,
+            fk_next=fk_hb,
+            xi=xi_hb,
+            feet_air_time=air_before_hb,
+            prev_feet_gnd=pfg_before_hb,
+            time_steps=t_cur_hb,
+            imagination_shaping=True,
+        )
+        t_mode = self._effective_term_mode()
+        if t_mode == "analytic":
+            p_term_hb = p_term_analytic
+        else:
+            term_logit = self._raw_world_model.predict_termination_logit(
+                self.task, s_next_hb, ref_hb, fk_next=fk_hb
+            )
+            p_learned = torch.sigmoid(term_logit)
+            p_term_hb = torch.maximum(p_learned, p_term_analytic) if t_mode == "hybrid" else p_learned
+        return r_hb, p_term_hb, r_info["rew/tracking_obj"].mean()
 
     def _clip_and_step_opt(self, module: nn.Module, opt: torch.optim.Optimizer) -> Tensor:
         """Direction-preserving gradient clip: global norm clip FIRST, non-finite fuse, value clamp SECOND."""
@@ -1202,7 +1637,9 @@ class SuperMimicTrainer:
                 R_next = R_cur
 
             obs_flat = crit_obs_seq[alive_mask]
-            ret_flat = lam_returns[alive_mask]
+            v_min, v_max = self.cfg.value_clip_range
+            ret_raw = lam_returns[alive_mask]
+            ret_flat = ret_raw.clamp(v_min, v_max) if self.cfg.value_clip_raw else ret_raw
 
         if obs_flat.shape[0] == 0:
             return self._zero_scalar
@@ -1219,9 +1656,7 @@ class SuperMimicTrainer:
                 preds = self._raw_critic.forward_all(obs_flat[idx], update_rms=False)
                 target = ret_flat[idx].unsqueeze(0).expand_as(preds)
                 loss_c = F.smooth_l1_loss(preds, target, beta=1.0)
-                self.critic_opt.zero_grad(set_to_none=True)
-                loss_c.backward()
-                self._clip_and_step_opt(self._raw_critic, self.critic_opt)
+                self._step_critic_with_guard(loss_c)
                 c_loss_sum = c_loss_sum + loss_c.detach()
                 c_steps += 1
         self.critic.eval()
@@ -1300,7 +1735,9 @@ class SuperMimicTrainer:
                         bc_term = raw_bc0.mean()
                     self.policy_opt.zero_grad(set_to_none=True)
                     bc_term.backward()
-                    self._clip_and_step_opt(self._raw_policy, self.policy_opt)
+                    gn_w = self._clip_and_step_opt(self._raw_policy, self.policy_opt)
+                    if torch.isfinite(gn_w):
+                        self._update_ema_policy()
                     bc_accum = bc_accum + bc_term.detach()
                     surv_accum = surv_accum + 1.0
                     continue
@@ -1392,8 +1829,7 @@ class SuperMimicTrainer:
                     h_qd = hist_cur.joint_vel_rel if hist_cur is not None else None
                     h_act = hist_cur.actions if hist_cur is not None else None
                     h_grav = hist_cur.project_gravity if hist_cur is not None else None
-                    p_d1 = float(self.cfg.action_delay_prob) if is_tracker else 0.0
-                    p_d2 = float(self.cfg.action_delay2_prob) if is_tracker else 0.0
+                    p_d1, p_d2 = self.current_delay_probs(iteration)
                     if p_d1 > 0.0 or p_d2 > 0.0:
                         u_delay = torch.rand((B, 1), device=self.device)
                         action_delay_mask = (u_delay < p_d1).float() if p_d1 > 0.0 else None
@@ -1403,6 +1839,102 @@ class SuperMimicTrainer:
                     else:
                         action_delay_mask = None
                         action_delay2_mask = None
+
+                    # Build `(H, B)` -> `(H * B, ...)` flattened reference batch once before the 32-step loop:
+                    # enables (1) loop-external batched `MotionEncoder` in Stage 3 Tracker, and
+                    #         (2) loop-external single-shot `(H * B)` vectorized reward + `term_head` evaluation!
+                    def _bh_to_hb(t_bh: Tensor | None, slice_h: int) -> Tensor | None:
+                        if t_bh is None:
+                            return None
+                        sub = t_bh[:, :slice_h].transpose(0, 1).contiguous()
+                        return sub.reshape(slice_h * B, *sub.shape[2:])
+
+                    if ref_slice is not None:
+                        ref_jpos_hb = _bh_to_hb(ref_slice.fut_joint_pos, H)
+                        ref_jvel_hb = _bh_to_hb(ref_slice.fut_joint_vel, H)
+                        ref_bpos_hb = _bh_to_hb(ref_slice.body_pos_w, H)
+                        ref_bquat_hb = _bh_to_hb(ref_slice.body_quat_w, H)
+                        ref_brot_hb = _bh_to_hb(ref_slice.body_rotmat_w, H)
+                        ref_bv_hb = _bh_to_hb(ref_slice.body_lin_vel_w, H)
+                        ref_bw_hb = _bh_to_hb(ref_slice.body_ang_vel_w, H)
+                        ref_opos_hb = _bh_to_hb(ref_slice.fut_obj_pos_w, H)
+                        ref_oquat_hb = _bh_to_hb(ref_slice.fut_obj_quat_w, H)
+                        ref_orot_hb = _bh_to_hb(ref_slice.fut_obj_rotmat_w, H)
+                        ref_ov_hb = _bh_to_hb(ref_slice.fut_obj_lin_vel_w, H)
+                        ref_ow_hb = _bh_to_hb(ref_slice.fut_obj_ang_vel_w, H)
+                        ref_contact_hb = _bh_to_hb(ref_slice.contact_label, H)
+                        ref_o2b_pos_hb = _bh_to_hb(ref_slice.o2b_pos_ref, H)
+                        ref_o2b_rot_hb = _bh_to_hb(ref_slice.o2b_rotmat_ref, H)
+                        ref_anc_pg_z_hb = _bh_to_hb(ref_slice.anc_pg_z_ref, H)
+                    else:
+                        tau_offs = torch.arange(H, device=self.device, dtype=t_0.dtype).unsqueeze(1)
+                        t_hb_grid = (t_0.unsqueeze(0) + tau_offs).reshape(H * B)
+                        m_hb_grid = m_ids.unsqueeze(0).expand(H, B).reshape(H * B)
+                        rc_hb = self.bridge.motion_ref.get_frame(m_hb_grid, t_hb_grid)
+                        ref_jpos_hb, ref_jvel_hb = rc_hb.joint_pos, rc_hb.joint_vel
+                        ref_bpos_hb, ref_bquat_hb, ref_brot_hb = rc_hb.body_pos_w, rc_hb.body_quat_w, rc_hb.body_rotmat_w
+                        ref_bv_hb, ref_bw_hb = rc_hb.body_lin_vel_w, rc_hb.body_ang_vel_w
+                        ref_opos_hb, ref_oquat_hb, ref_orot_hb = rc_hb.obj_pos_w, rc_hb.obj_quat_w, rc_hb.obj_rotmat_w
+                        ref_ov_hb, ref_ow_hb = rc_hb.obj_lin_vel_w, rc_hb.obj_ang_vel_w
+                        ref_contact_hb = rc_hb.contact_label
+                        ref_o2b_pos_hb, ref_o2b_rot_hb, ref_anc_pg_z_hb = (
+                            rc_hb.o2b_pos_ref,
+                            rc_hb.o2b_rotmat_ref,
+                            rc_hb.anc_pg_z_ref,
+                        )
+
+                    # PartyMimic loop-external `MotionEncoder` pre-computation for Stage 3 Tracker (unless monkeypatched)
+                    _pol_unpatched = (
+                        isinstance(self._raw_policy, EncDecSuperMimicPolicy)
+                        and getattr(self._raw_policy.forward_mean_and_residual, "__func__", None)
+                        is EncDecSuperMimicPolicy.forward_mean_and_residual
+                    )
+                    if is_tracker and _pol_unpatched:
+                        ref_cmd_frame_hb = RefFrame(
+                            joint_pos=ref_jpos_hb,
+                            joint_vel=ref_jvel_hb,
+                            body_pos_w=ref_bpos_hb,
+                            body_quat_w=ref_bquat_hb,
+                            body_lin_vel_w=ref_bv_hb,
+                            body_ang_vel_w=ref_bw_hb,
+                            obj_pos_w=ref_opos_hb,
+                            obj_quat_w=ref_oquat_hb,
+                            obj_lin_vel_w=ref_ov_hb,
+                            obj_ang_vel_w=ref_ow_hb,
+                            contact_label=ref_contact_hb,
+                            body_rotmat_w=ref_brot_hb,
+                        )
+                        noisy_cmd_hb = self.task.corrupt_tracker_cmd(
+                            ref_cmd_frame_hb.tracker_command_36(), add_noise=True
+                        )
+                        z_seq_pre: Tensor | None = self._raw_policy.encode_goal(noisy_cmd_hb).reshape(H, B, -1)
+                    else:
+                        z_seq_pre = None
+
+                    prev_exec_a = prev_a
+                    if action_delay_mask is not None or action_delay2_mask is not None:
+                        prev_exec_a = prev_a if action_delay2_mask is None else (
+                            (1.0 - action_delay2_mask) * prev_a + action_delay2_mask * prev2_a
+                        )
+
+                    s_prev_list: list[Tensor] = []
+                    s_next_list: list[Tensor] = []
+                    a_cur_list: list[Tensor] = []
+                    prev_a_list: list[Tensor] = []
+                    c_logits_list: list[Tensor] = []
+                    air_before_list: list[Tensor] = []
+                    pfg_before_list: list[Tensor] = []
+                    t_cur_list: list[Tensor] = []
+                    fk_tpos_list: list[Tensor] = []
+                    fk_tmat_list: list[Tensor] = []
+                    fk_tvel_list: list[Tensor] = []
+                    fk_tang_list: list[Tensor] = []
+                    fk_cpos_list: list[Tensor] = []
+                    fk_cvel_list: list[Tensor] = []
+                    fk_rmat_list: list[Tensor] = []
+                    step_bc_list: list[Tensor] = []
+                    step_rate_list: list[Tensor] = []
+                    step_jerk_list: list[Tensor] = []
 
                     for tau in range(H):
                         t_cur = t_0 + tau
@@ -1481,7 +2013,11 @@ class SuperMimicTrainer:
 
                         step0_flag = self._one_scalar if tau == 0 else self._zero_scalar
                         step_ge2_flag = self._one_scalar if tau >= 2 else self._zero_scalar
+                        s_cur_before = s_cur
                         prev_a_before = prev_a
+                        air_before = feet_air_cur
+                        pfg_before = prev_feet_gnd
+                        pre_z_tau = z_seq_pre[tau] if z_seq_pre is not None else None
                         (
                             s_next_raw,
                             s_cur,
@@ -1497,18 +2033,20 @@ class SuperMimicTrainer:
                             prev2_res,
                             feet_air_cur,
                             prev_feet_gnd,
-                            r_step,
-                            p_term,
+                            _unused_r,
+                            _unused_pt,
                             step_bc,
                             step_res_rate,
                             step_res_jerk,
-                            step_obj_rew,
+                            _unused_obj_r,
                             h_ang,
                             h_q,
                             h_qd,
                             h_act,
                             h_grav,
                             obs_crit_cur,
+                            a_exec_cur,
+                            c_logits_cur,
                         ) = self._img_step_fn(
                             s_cur,
                             prev_a,
@@ -1571,19 +2109,107 @@ class SuperMimicTrainer:
                             action_delay_mask,
                             prev2_a if action_delay2_mask is not None else None,
                             action_delay2_mask,
+                            prev_exec_a,
+                            pre_z_tau,
+                            True,
                         )
                         prev2_a = prev_a_before
+                        prev_exec_a = a_exec_cur
 
+                        s_prev_list.append(s_cur_before)
+                        s_next_list.append(s_next_raw)
+                        a_cur_list.append(prev_a)
+                        prev_a_list.append(prev_a_before)
+                        c_logits_list.append(c_logits_cur)
+                        air_before_list.append(air_before)
+                        pfg_before_list.append(pfg_before)
+                        t_cur_list.append(t_cur)
+                        fk_tpos_list.append(fk_tpos)
+                        fk_tmat_list.append(fk_tmat)
+                        fk_tvel_list.append(fk_tvel)
+                        fk_tang_list.append(fk_tang)
+                        fk_cpos_list.append(fk_cpos)
+                        fk_cvel_list.append(fk_cvel)
+                        fk_rmat_list.append(fk_rmat)
+                        step_bc_list.append(step_bc)
+                        step_rate_list.append(step_res_rate)
+                        step_jerk_list.append(step_res_jerk)
                         if crit_obs_seq is not None:
                             crit_obs_seq[tau].copy_(obs_crit_cur)
-                            rew_seq[tau].copy_(r_step.detach())
-                            p_term_seq[tau].copy_(p_term.detach())
+
+                    # Single vectorized `(H * B)` reward & termination pass outside the 32-step Python loop!
+                    s_next_hb = torch.cat(s_next_list, dim=0)
+                    if self.cfg.bptt_grad_decay < 1.0 - 1e-6:
+                        fk_unscaled = self.task.run_fk(s_next_hb, with_quat=False, with_anchor_quat=False)
+                        b_tpos, b_tmat = fk_unscaled.tracked_pos_w, fk_unscaled.tracked_rotmat_w
+                        b_tvel, b_tang = fk_unscaled.tracked_lin_vel_w, fk_unscaled.tracked_ang_vel_w
+                        b_cpos, b_cvel, b_rmat = (
+                            fk_unscaled.contact_pos_w,
+                            fk_unscaled.contact_lin_vel_w,
+                            fk_unscaled.root_rotmat_w,
+                        )
+                    else:
+                        b_tpos = torch.cat(fk_tpos_list, dim=0)
+                        b_tmat = torch.cat(fk_tmat_list, dim=0)
+                        b_tvel = torch.cat(fk_tvel_list, dim=0)
+                        b_tang = torch.cat(fk_tang_list, dim=0)
+                        b_cpos = torch.cat(fk_cpos_list, dim=0)
+                        b_cvel = torch.cat(fk_cvel_list, dim=0)
+                        b_rmat = torch.cat(fk_rmat_list, dim=0)
+
+                    xi_hb = xi.unsqueeze(0).expand(H, B, -1).reshape(H * B, -1)
+                    r_hb, p_term_hb, mean_obj_rew = self._batch_rew_term_fn(
+                        torch.cat(s_prev_list, dim=0),
+                        s_next_hb,
+                        torch.cat(a_cur_list, dim=0),
+                        torch.cat(prev_a_list, dim=0),
+                        torch.cat(c_logits_list, dim=0),
+                        b_tpos,
+                        b_tmat,
+                        b_tvel,
+                        b_tang,
+                        b_cpos,
+                        b_cvel,
+                        b_rmat,
+                        torch.cat(air_before_list, dim=0),
+                        torch.cat(pfg_before_list, dim=0),
+                        torch.cat(t_cur_list, dim=0),
+                        xi_hb,
+                        ref_jpos_hb,
+                        ref_jvel_hb,
+                        ref_bpos_hb,
+                        ref_bquat_hb,
+                        ref_brot_hb,
+                        ref_bv_hb,
+                        ref_bw_hb,
+                        ref_opos_hb,
+                        ref_oquat_hb,
+                        ref_orot_hb,
+                        ref_ov_hb,
+                        ref_ow_hb,
+                        ref_contact_hb,
+                        ref_o2b_pos_hb,
+                        ref_o2b_rot_hb,
+                        ref_anc_pg_z_hb,
+                    )
+                    r_seq_grad = r_hb.reshape(H, B)
+                    p_term_seq_grad = p_term_hb.reshape(H, B)
+                    step_obj_rew_sum = mean_obj_rew * float(H)
+                    if rew_seq is not None and p_term_seq is not None:
+                        rew_seq.copy_(r_seq_grad.detach())
+                        p_term_seq.copy_(p_term_seq_grad.detach())
+
+                    for tau in range(H):
+                        r_step = r_seq_grad[tau]
+                        p_term = p_term_seq_grad[tau]
+                        s_next_raw = s_next_list[tau]
+                        a_at_tau = a_cur_list[tau]
+                        t_cur = t_cur_list[tau]
 
                         if self.teacher_policy is not None:
-                            bc_loss_sum = bc_loss_sum + (discount_weight.detach() * step_bc).mean()
-                        res_smooth_sum = res_smooth_sum + (discount_weight.detach() * step_res_rate).mean()
-                        res_jerk_sum = res_jerk_sum + (discount_weight.detach() * step_res_jerk).mean()
-                        step_obj_rew_sum = step_obj_rew_sum + step_obj_rew
+                            bc_loss_sum = bc_loss_sum + (discount_weight.detach() * step_bc_list[tau]).mean()
+                        res_smooth_sum = res_smooth_sum + (discount_weight.detach() * step_rate_list[tau]).mean()
+                        res_jerk_sum = res_jerk_sum + (discount_weight.detach() * step_jerk_list[tau]).mean()
                         imagined_return = imagined_return + discount_weight * r_step
 
                         if ref_slice is not None:
@@ -1611,7 +2237,7 @@ class SuperMimicTrainer:
                                 )
                                 fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
                                 obs_crit_done = self.task.build_privileged_obs(
-                                    s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
+                                    s_next_raw, a_at_tau, ref_fut_done, fk_res=fk_done, xi=xi
                                 )
                                 v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
                                 if traj_done_seq is not None:
@@ -1636,7 +2262,7 @@ class SuperMimicTrainer:
                                 ref_fut_done = self.bridge.motion_ref.get_future_window(m_ids, t_next)
                                 fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
                                 obs_crit_done = self.task.build_privileged_obs(
-                                    s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
+                                    s_next_raw, a_at_tau, ref_fut_done, fk_res=fk_done, xi=xi
                                 )
                                 v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
                                 if traj_done_seq is not None:
@@ -1716,7 +2342,9 @@ class SuperMimicTrainer:
                     mb_obj_sum = mb_obj_sum + (step_obj_rew_sum / denom_h).detach()
                     mb_jerk_sum = mb_jerk_sum + (res_jerk_sum / denom_h).detach()
 
-                self._clip_and_step_opt(self._raw_policy, self.policy_opt)
+                gn_pol = self._clip_and_step_opt(self._raw_policy, self.policy_opt)
+                if torch.isfinite(gn_pol):
+                    self._update_ema_policy()
 
                 if self.cfg.on_manifold_critic and cached_rollouts:
                     _freeze_params(self._raw_critic, False)
@@ -1769,8 +2397,10 @@ class SuperMimicTrainer:
         raw_crit = _unwrap_compiled(self._raw_critic)
         raw_wm = _unwrap_compiled(self._raw_world_model)
 
-        # Sync latest nominal actuator buffers before saving
+        # Sync latest nominal actuator buffers & EMA running stats before saving
         raw_pol.sync_actuator_buffers(self.fk.default_joint_pos, self.fk.action_scale)
+        self._sync_ema_buffers()
+        export_pol = self.ema_policy if self.ema_policy is not None else raw_pol
         is_enc_dec = isinstance(raw_pol, EncDecSuperMimicPolicy)
         payload = {
             "format": "supermimic_sugar_v3" if is_enc_dec else "supermimic_sugar_v2",
@@ -1786,12 +2416,20 @@ class SuperMimicTrainer:
             "use_ref_residual": raw_pol.use_ref_residual,
             "legs_use_residual": raw_pol.legs_use_residual,
             "cfg": asdict(self.cfg),
-            "policy_state_dict": _strip_compiled_prefix(raw_pol.state_dict()),
+            # Export smooth EMA weights in primary `policy_state_dict` so all eval/rollout/ONNX scripts get EMA automatically
+            "policy_state_dict": _strip_compiled_prefix(export_pol.state_dict()),
+            "live_policy_state_dict": _strip_compiled_prefix(raw_pol.state_dict()),
             "critic_state_dict": _strip_compiled_prefix(raw_crit.state_dict()),
             "world_model_state_dict": _strip_compiled_prefix(raw_wm.state_dict()),
             "policy_opt_state_dict": self.policy_opt.state_dict(),
             "critic_opt_state_dict": self.critic_opt.state_dict(),
             "wm_opt_state_dict": self.wm_opt.state_dict(),
+            "guard_state": {
+                "wm_loss_ema": self._wm_loss_ema,
+                "wm_guard_steps": self._wm_guard_steps,
+                "critic_loss_ema": self._critic_loss_ema,
+                "critic_guard_steps": self._critic_guard_steps,
+            },
         }
         if is_enc_dec:
             payload["goal_dim"] = raw_pol.goal_dim
@@ -1830,20 +2468,35 @@ class SuperMimicTrainer:
     ) -> int:
         payload = torch.load(str(path), map_location=self.device, weights_only=False)
         raw_pol = _unwrap_compiled(self._raw_policy)
-        raw_pol.load_state_dict(
-            _compat_policy_state_dict(payload["policy_state_dict"], raw_pol), strict=True
-        )
+        ema_sd = _compat_policy_state_dict(payload["policy_state_dict"], raw_pol)
+        if not reset_iter and "live_policy_state_dict" in payload:
+            live_sd = _compat_policy_state_dict(payload["live_policy_state_dict"], raw_pol)
+            raw_pol.load_state_dict(live_sd, strict=True)
+        else:
+            raw_pol.load_state_dict(ema_sd, strict=True)
+        if self.ema_policy is not None:
+            self.ema_policy.load_state_dict(ema_sd, strict=True)
         _unwrap_compiled(self._raw_critic).load_state_dict(_strip_compiled_prefix(payload["critic_state_dict"]))
         _unwrap_compiled(self._raw_world_model).load_state_dict(
             _strip_compiled_prefix(payload["world_model_state_dict"])
         )
+        if not reset_iter and isinstance(payload.get("guard_state"), dict):
+            gs = payload["guard_state"]
+            self._wm_loss_ema = gs.get("wm_loss_ema")
+            self._wm_guard_steps = int(gs.get("wm_guard_steps", 0))
+            self._critic_loss_ema = gs.get("critic_loss_ema")
+            self._critic_guard_steps = int(gs.get("critic_guard_steps", 0))
         if load_optimizers:
-            if "policy_opt_state_dict" in payload:
-                self.policy_opt.load_state_dict(payload["policy_opt_state_dict"])
-            if "critic_opt_state_dict" in payload:
-                self.critic_opt.load_state_dict(payload["critic_opt_state_dict"])
-            if "wm_opt_state_dict" in payload:
-                self.wm_opt.load_state_dict(payload["wm_opt_state_dict"])
+            for opt, key in (
+                (self.policy_opt, "policy_opt_state_dict"),
+                (self.critic_opt, "critic_opt_state_dict"),
+                (self.wm_opt, "wm_opt_state_dict"),
+            ):
+                if key in payload:
+                    try:
+                        opt.load_state_dict(payload[key])
+                    except (ValueError, KeyError) as exc:
+                        print(f"[SuperMimic] WARNING: Skipping incompatible {key} ({exc}); starting fresh optimizer state.")
 
         if not reset_iter and "motion_cmd_state" in payload:
             mc_state = payload["motion_cmd_state"]
@@ -1928,7 +2581,7 @@ class SuperMimicTrainer:
         min_warmup_steps = max(self.cfg.wm_seq_len, 5)
         if start_iter > 0 and self.replay.size < min_warmup_steps:
             while self.replay.size < min_warmup_steps:
-                self.collect_rollout()
+                self.collect_rollout(iteration=start_iter, max_iterations=max_iterations)
 
         for it in range(start_iter, max_iterations):
             lr_scale = self._apply_lr_schedule(it, max_iterations)

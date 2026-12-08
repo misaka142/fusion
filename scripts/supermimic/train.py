@@ -85,12 +85,50 @@ parser.add_argument(
     help="Actor architecture: 'enc_dec' (paper dual-stream 2048..256 + 32D latent) or 'mlp' (legacy v2).",
 )
 parser.add_argument("--actor_latent_dim", type=int, default=32, help="MotionEncoder tanh latent dimension.")
-parser.add_argument("--wm_hidden", type=str, default="2048,2048,2048", help="World model hidden widths.")
+parser.add_argument(
+    "--wm_hidden",
+    type=str,
+    default="1024,1024,1024",
+    help="World model hidden widths (PartyMimic 1024x3 with 0.625 4-substep trapezoidal integration).",
+)
 parser.add_argument(
     "--policy_hidden",
     type=str,
     default="2048,1024,512,256",
     help="Policy hidden widths (applied to MotionEncoder & Decoder when --policy_arch=enc_dec).",
+)
+parser.add_argument(
+    "--optimizer",
+    type=str,
+    default="muon",
+    choices=["muon", "adamw"],
+    help="Optimizer for WM & Policy ('muon': Newton-Schulz on internal 2D weights + AdamW; or pure 'adamw').",
+)
+parser.add_argument("--muon_wd", type=float, default=0.10, help="Decoupled weight decay for Muon 2D matrices.")
+parser.add_argument(
+    "--policy_ema_decay",
+    type=float,
+    default=0.995,
+    help="Polyak EMA decay for deterministic eval/rollout/exported policy weights (<=0 disables EMA).",
+)
+parser.add_argument(
+    "--term_mode",
+    type=str,
+    default="hybrid",
+    choices=["hybrid", "learned", "analytic"],
+    help="Imagination termination probability mode ('hybrid' = max(learned term_head, analytic OOD envelope)).",
+)
+parser.add_argument(
+    "--wm_loss_guard",
+    type=float,
+    default=5.0,
+    help="Skip single WM step when total loss exceeds guard * running_ema (<=0 disables spike guard).",
+)
+parser.add_argument(
+    "--critic_loss_guard",
+    type=float,
+    default=5.0,
+    help="Skip single Critic minibatch step when loss exceeds guard * running_ema (<=0 disables spike guard).",
 )
 parser.add_argument(
     "--imag_microbatches",
@@ -162,6 +200,12 @@ parser.add_argument(
     help="Per-rollout probability of 2-step (40ms) causal action delay in Tracker BPTT (must satisfy p1 + p2 <= 1.0).",
 )
 parser.add_argument(
+    "--delay_warmup_iters",
+    type=int,
+    default=None,
+    help="Iterations to linearly ramp causal delay probs from 0 (defaults to 400 on long runs >=500 iters, else 0).",
+)
+parser.add_argument(
     "--cmd_noise_scale",
     type=float,
     default=1.0,
@@ -170,8 +214,8 @@ parser.add_argument(
 parser.add_argument(
     "--wm_warmup_iters",
     type=int,
-    default=8,
-    help="Initial iterations before enabling BPTT policy updates (use 2~3 for warm-start fine-tuning).",
+    default=None,
+    help="Initial iterations before enabling BPTT (defaults to 32 for scratch Refiner >=200 iters, else 8).",
 )
 parser.add_argument(
     "--explore_std_scale",
@@ -343,6 +387,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         use_ref_res = not bool(args_cli.no_ref_residual)
         use_legs_res = bool(args_cli.legs_residual and not args_cli.no_legs_residual)
 
+    if args_cli.wm_warmup_iters is not None:
+        wm_warmup_iters = int(args_cli.wm_warmup_iters)
+    elif args_cli.teacher_ckpt is None and args_cli.resume_ckpt is None and args_cli.max_iterations >= 200:
+        wm_warmup_iters = 32  # 512 WM updates before 32-step BPTT when training Stage 1 Refiner from scratch
+    else:
+        wm_warmup_iters = 8
+
+    if args_cli.delay_warmup_iters is not None:
+        delay_warmup_iters = int(args_cli.delay_warmup_iters)
+    elif args_cli.max_iterations >= 500 and (args_cli.action_delay_prob > 0.0 or args_cli.action_delay2_prob > 0.0):
+        delay_warmup_iters = 400  # Let early Teacher BC run unmasked before ramping up 20/40ms causal lag
+    else:
+        delay_warmup_iters = 0
+
     sm_cfg = SuperMimicTrainCfg(
         replay_capacity=args_cli.replay_capacity,
         wm_hidden_dims=_dims(args_cli.wm_hidden),
@@ -350,9 +408,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         wm_updates_per_iter=args_cli.wm_updates,
         wm_batch_size=wm_bs,
         wm_lr=args_cli.wm_lr,
+        wm_loss_guard=args_cli.wm_loss_guard,
         freeze_wm_norm_iters=args_cli.freeze_wm_norm_iters,
+        term_mode=args_cli.term_mode,
+        use_learned_termination=(args_cli.term_mode != "analytic"),
         init_wm_from_teacher=not args_cli.no_init_wm_from_teacher,
-        wm_warmup_iters=args_cli.wm_warmup_iters,
+        wm_warmup_iters=wm_warmup_iters,
         policy_arch=args_cli.policy_arch,
         actor_latent_dim=args_cli.actor_latent_dim,
         actor_hidden_dims=pol_dims,
@@ -377,9 +438,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         flat_feet_weight=args_cli.flat_feet_weight,
         action_delay_prob=max(0.0, min(1.0, float(args_cli.action_delay_prob))),
         action_delay2_prob=max(0.0, min(1.0, float(args_cli.action_delay2_prob))),
+        delay_warmup_iters=delay_warmup_iters,
         cmd_noise_scale=args_cli.cmd_noise_scale,
+        optimizer=args_cli.optimizer,
+        muon_wd=args_cli.muon_wd,
+        policy_ema_decay=args_cli.policy_ema_decay,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,
+        critic_loss_guard=args_cli.critic_loss_guard,
         use_ref_residual=use_ref_res,
         legs_use_residual=use_legs_res,
         bc_init_coef=args_cli.bc_coef,

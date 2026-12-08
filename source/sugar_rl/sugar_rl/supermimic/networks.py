@@ -78,6 +78,11 @@ class RunningMeanStd(nn.Module):
         flat = x.detach().reshape(-1, self.mean.shape[-1]).float()
         if flat.shape[0] < 2:
             return
+        finite_rows = torch.isfinite(flat).all(dim=-1)
+        if not bool(finite_rows.all()):
+            flat = flat[finite_rows]
+            if flat.shape[0] < 2:
+                return
         batch_mean = flat.mean(dim=0)
         batch_var = flat.var(dim=0, unbiased=False)
         batch_count = float(flat.shape[0])
@@ -96,8 +101,9 @@ class RunningMeanStd(nn.Module):
         self.count.copy_(tot_count)
 
     def forward(self, x: Tensor) -> Tensor:
+        x_safe = torch.nan_to_num(x, nan=0.0, posinf=1e4, neginf=-1e4)
         std = torch.sqrt(self.var + self.eps)
-        return ((x - self.mean) / std).clamp(-self.clip, self.clip)
+        return ((x_safe - self.mean) / std).clamp(-self.clip, self.clip)
 
 
 def _build_mlp(
@@ -133,15 +139,19 @@ class JointWorldModel(nn.Module):
         delta_dim: int = DELTA_DIM,
         contact_dim: int = CONTACT_DIM,
         term_feat_dim: int = TERM_FEAT_DIM,
-        hidden_dims: Sequence[int] = (2048, 2048, 2048),
+        hidden_dims: Sequence[int] = (1024, 1024, 1024),
         term_hidden_dims: Sequence[int] = (256, 128),
+        include_prev_action: bool = True,
     ) -> None:
         super().__init__()
         self.state_feat_dim = state_feat_dim
+        self.action_dim = action_dim
         self.term_feat_dim = term_feat_dim
         self.hidden_dims = tuple(hidden_dims)
         self.term_hidden_dims = tuple(term_hidden_dims)
-        self.in_dim = state_feat_dim + action_dim * 2 + xi_dim
+        self.include_prev_action = bool(include_prev_action)
+        act_mult = 3 if self.include_prev_action else 2
+        self.in_dim = state_feat_dim + action_dim * act_mult + xi_dim
 
         self.feat_rms = RunningMeanStd(state_feat_dim)
         self.xi_rms = RunningMeanStd(xi_dim)
@@ -216,9 +226,10 @@ class JointWorldModel(nn.Module):
     def _core_forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
         with _autocast_ctx(x):
             h = self.trunk(x)
-            raw_delta = self.delta_head(h)
-            c_logits = self.contact_head(h)
-        return raw_delta.float(), c_logits.float()
+        h_fp32 = h.float()
+        raw_delta = self.delta_head(h_fp32)
+        c_logits = self.contact_head(h_fp32)
+        return raw_delta, c_logits
 
     def enable_compile(self, **compile_kwargs) -> None:
         """Compile inner tensor MLP + dual heads without wrapping outer `nn.Module` state_dict keys."""
@@ -232,13 +243,20 @@ class JointWorldModel(nn.Module):
         pd_error: Tensor,
         xi: Tensor,
         update_rms: bool = False,
+        prev_raw_action: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         if update_rms and not self.normalizers_frozen:
             self.feat_rms.update(state_feat)
             self.xi_rms.update(xi)
         f_norm = self.feat_rms(state_feat)
         xi_norm = self.xi_rms(xi)
-        x = torch.cat([f_norm, raw_action.clamp(-10.0, 10.0), pd_error.clamp(-5.0, 5.0), xi_norm], dim=-1)
+        a_clamped = raw_action.clamp(-10.0, 10.0)
+        pd_clamped = pd_error.clamp(-5.0, 5.0)
+        if self.include_prev_action:
+            prev_a = a_clamped if prev_raw_action is None else prev_raw_action.clamp(-10.0, 10.0)
+            x = torch.cat([f_norm, a_clamped, prev_a, pd_clamped, xi_norm], dim=-1)
+        else:
+            x = torch.cat([f_norm, a_clamped, pd_clamped, xi_norm], dim=-1)
         raw_delta, contact_logits = self._core_fn(x)
         delta = raw_delta * self.out_std()
         return delta, contact_logits
@@ -271,14 +289,15 @@ class JointWorldModel(nn.Module):
         fk_res: FKResult | None = None,
         obj_rotmat_w: Tensor | None = None,
         update_rms: bool = False,
+        prev_raw_action: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Predict one 50Hz control step `(s_t, a_t, xi) -> (s_{t+1}, contact_logits)`."""
+        """Predict one 50Hz control step `(s_t, a_t, a_{t-1}, xi) -> (s_{t+1}, contact_logits)`."""
         state_feat = task.state_features(s_flat, fk_res=fk_res, obj_rotmat_w=obj_rotmat_w)
         q_cur = s_flat[..., 7:36]
         q_sp = task.raw_action_to_setpoint(raw_action, xi=xi)
         pd_err = q_sp - q_cur
         delta, contact_logits = self.forward_delta(
-            state_feat, raw_action, pd_err, xi, update_rms=update_rms
+            state_feat, raw_action, pd_err, xi, update_rms=update_rms, prev_raw_action=prev_raw_action
         )
         s_next = task.apply_delta(s_flat, delta, dt=task.step_dt)
         return s_next, contact_logits
@@ -337,8 +356,8 @@ class SuperMimicPolicy(nn.Module):
 
     def _core_forward(self, obs_n: Tensor) -> Tensor:
         with _autocast_ctx(obs_n):
-            residual = self.backbone(obs_n)
-        residual = residual.float()
+            h = self.backbone[:-1](obs_n)
+        residual = self.backbone[-1](h.float())
         return self.action_limit * torch.tanh(residual / self.action_limit)
 
     def enable_compile(self, **compile_kwargs) -> None:
@@ -469,11 +488,16 @@ class EncDecSuperMimicPolicy(nn.Module):
         )
         self._core_fn = self._core_forward
 
+    def _decode_normalized(self, z: Tensor, state_n: Tensor) -> Tensor:
+        dec_in = torch.cat([z, state_n], dim=-1)
+        with _autocast_ctx(dec_in):
+            h = self.decoder[:-1](dec_in)
+        return self.decoder[-1](h.float())
+
     def _core_forward(self, goal_n: Tensor, state_n: Tensor) -> Tensor:
         with _autocast_ctx(goal_n):
             z = torch.tanh(self.encoder(goal_n))
-            out = self.decoder(torch.cat([z, state_n], dim=-1))
-        return out.float()
+        return self._decode_normalized(z.float(), state_n)
 
     def enable_compile(self, **compile_kwargs) -> None:
         if hasattr(torch, "compile"):
@@ -491,11 +515,27 @@ class EncDecSuperMimicPolicy(nn.Module):
         self.goal_rms.update(obs_raw[..., : self.goal_dim])
         self.state_rms.update(obs_raw[..., self.goal_dim :])
 
-    def encode_goal(self, obs_raw: Tensor) -> Tensor:
-        """Expose bounded 32-D motion latent `z in (-1, 1)` for diagnostics."""
-        goal_n = self.goal_rms(obs_raw[..., : self.goal_dim])
+    def encode_goal(self, goal_or_obs_raw: Tensor) -> Tensor:
+        """Encode goal prefix `(..., goal_dim)` or full obs `(..., obs_dim)` into `32-D` tanh latent `z`."""
+        goal_raw = (
+            goal_or_obs_raw[..., : self.goal_dim]
+            if goal_or_obs_raw.shape[-1] > self.goal_dim
+            else goal_or_obs_raw
+        )
+        goal_n = self.goal_rms(goal_raw)
         with _autocast_ctx(goal_n):
             return torch.tanh(self.encoder(goal_n)).float()
+
+    def forward_from_latent(
+        self, z: Tensor, state_raw: Tensor, q_ref: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """Decode pre-encoded motion latent `z` + current `state_raw` without re-running `MotionEncoder`."""
+        state_n = self.state_rms(state_raw)
+        raw_out = self._decode_normalized(z, state_n)
+        if self.use_ref_residual and q_ref is not None:
+            ref_bias = (q_ref - self.default_joint_pos) / self.action_scale.clamp_min(1e-6)
+            return ref_bias * self.residual_mask + raw_out, raw_out
+        return raw_out, raw_out
 
     def forward_mean_and_residual(
         self, obs_raw: Tensor, update_rms: bool = False

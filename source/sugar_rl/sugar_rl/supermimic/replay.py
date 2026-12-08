@@ -33,6 +33,7 @@ class WMSequenceBatch:
     time_steps: Tensor          # (B, k) long
     terminated: Tensor          # (B, k) float in {0.0, 1.0}
     mask: Tensor                # (B, k) float in {0.0, 1.0}
+    prev_actions: Tensor | None = None  # (B, k, 29) prior control-step action for substep actuator lag
 
 
 @dataclass
@@ -247,6 +248,7 @@ class HOIReplayBuffer:
 
         s_init = self.states[ring_idx[:, 0], env_ids]
         raw_actions = self.actions[ring_idx, env_exp]
+        raw_prev_actions = self.prev_actions[ring_idx, env_exp]
         raw_next_states = self.next_states[ring_idx, env_exp]
         raw_contacts = self.contacts[ring_idx, env_exp].float()
         motion_ids = self.motion_ids[ring_idx, env_exp].long()
@@ -255,6 +257,7 @@ class HOIReplayBuffer:
 
         m_col = mask_bool.unsqueeze(-1)
         actions = torch.where(m_col, raw_actions, torch.zeros_like(raw_actions))
+        prev_actions = torch.where(m_col, raw_prev_actions, torch.zeros_like(raw_prev_actions))
         next_states = torch.where(m_col, raw_next_states, s_init.unsqueeze(1).expand_as(raw_next_states))
         contacts = torch.where(m_col, raw_contacts, torch.zeros_like(raw_contacts))
         terminated = torch.where(mask_bool, term_seq.float(), torch.zeros_like(mask))
@@ -269,6 +272,7 @@ class HOIReplayBuffer:
             time_steps=time_steps,
             terminated=terminated,
             mask=mask,
+            prev_actions=prev_actions,
         )
 
     @torch.no_grad()

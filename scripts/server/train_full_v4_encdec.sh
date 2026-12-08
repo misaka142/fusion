@@ -4,7 +4,7 @@
 #
 # 自动串联完整 5 阶段（输出至独立目录 outputs/CarryBox_sm_v4_encdec，绝不覆盖既有固定权重）：
 #   - Stage 0: 参考数据集免训练物理可行性快速体检（输出 audit_raw_dataset.json）
-#   - Stage 1: 从头训练论文全尺寸双流 Refiner (890-D -> 656+234, 2048x3 半隐式欧拉 WM + term_head + 同流形 Critic)
+#   - Stage 1: 从头训练论文全尺寸双流 Refiner (890-D -> 656+234, PartyMimic 1024x3 0.625梯形积分 WM + Muon + EMA)
 #   - Stage 2: Refiner Rollout 采样 + 终局落点过滤 (< 0.08m) -> 生成物理可行 rl_dataset
 #   - Stage 3: 热启动继承 Stage 1 World Model + 因果 0/20/40ms 动作延迟 BPTT + BC 退火至 0 训练双流 Tracker
 #   - Stage 4: Tracker Rollout 采样 + 终局物理门禁 + HER 重标定 + 0.999 分位数 normalizer 打包 Zarr 数据集
@@ -28,6 +28,7 @@
 #   ROLLOUT_ENVS=2048              Stage 2 / Stage 4 并行 Rollout 采样环境数
 #   SKIP_GENERATOR=0               设为 1 则仅训完 Refiner + Tracker 后结束，跳过 Stage 4~5 Generator
 #   GEN_FROM_SCRATCH=0             设为 1 则不加载旧 generator.ckpt 底座，从零训练 54D+EMA Generator
+#   REF_EXTRA_ARGS="" / TRK_EXTRA_ARGS=""  向 Stage 1 / Stage 3 train.py 原样追加额外 CLI 参数
 #   FORCE_RETRAIN_REFINER=1 / FORCE_REBUILD_RL=1 / FORCE_RETRAIN_TRACKER=1 / FORCE_REBUILD_IL=1
 # =============================================================================
 set -euo pipefail
@@ -62,19 +63,27 @@ if [[ -z "${RAW_MOTION_DIR:-}" ]]; then
     fi
 fi
 
-# 网络架构与显存微批配置（论文全尺寸：WM 2048x3，双流 Actor 2048-1024-512-256 + 32D 潜空间）
+# 网络架构、优化器与显存微批配置（PartyMimic 1024x3 WM + 0.625 梯形积分，双流 Actor 2048-1024-512-256 + Muon + EMA）
 POLICY_ARCH="${POLICY_ARCH:-enc_dec}"
-WM_HIDDEN="${WM_HIDDEN:-2048,2048,2048}"
+WM_HIDDEN="${WM_HIDDEN:-1024,1024,1024}"
 POLICY_HIDDEN="${POLICY_HIDDEN:-2048,1024,512,256}"
 ACTOR_LATENT_DIM="${ACTOR_LATENT_DIM:-32}"
+OPTIMIZER="${OPTIMIZER:-muon}"
+POLICY_EMA_DECAY="${POLICY_EMA_DECAY:-0.995}"
+TERM_MODE="${TERM_MODE:-hybrid}"
 IMAG_MICROBATCHES="${IMAG_MICROBATCHES:-1}"
 HORIZON="${HORIZON:-32}"
 SAVE_INTERVAL="${SAVE_INTERVAL:-500}"
 
-# Stage 1 Refiner 参数
+# Stage 1 Refiner 参数（支持 REF_EXTRA_ARGS 追加任意 train.py 参数）
 REF_ENVS="${REF_ENVS:-2048}"
 REF_ITERS="${REF_ITERS:-3001}"
 REF_LAST_ITER=$((REF_ITERS - 1))
+REF_EXTRA_ARGS="${REF_EXTRA_ARGS:-}"
+REF_EXTRA_ARR=()
+if [[ -n "${REF_EXTRA_ARGS}" ]]; then
+    read -r -a REF_EXTRA_ARR <<< "${REF_EXTRA_ARGS}"
+fi
 
 # Stage 2 & Stage 4 Rollout 采样参数
 ROLLOUT_ENVS="${ROLLOUT_ENVS:-2048}"
@@ -92,6 +101,11 @@ STAND_STILL_RATIO="${STAND_STILL_RATIO:-0.12}"
 STAND_STILL_WEIGHT="${STAND_STILL_WEIGHT:-0.48}"
 FLAT_FEET_WEIGHT="${FLAT_FEET_WEIGHT:-12.0}"
 CMD_NOISE_SCALE="${CMD_NOISE_SCALE:-2.0}"
+TRK_EXTRA_ARGS="${TRK_EXTRA_ARGS:-}"
+TRK_EXTRA_ARR=()
+if [[ -n "${TRK_EXTRA_ARGS}" ]]; then
+    read -r -a TRK_EXTRA_ARR <<< "${TRK_EXTRA_ARGS}"
+fi
 
 # Stage 4 & Stage 5 Generator 参数
 SKIP_GENERATOR="${SKIP_GENERATOR:-0}"
@@ -161,7 +175,7 @@ echo "[SuperMimic v3 Full Pipeline] GPU=${CUDA_VISIBLE_DEVICES} | python=$(which
 echo "  TASK / EXP        = ${TASK_NAME} / ${EXP_NAME}"
 echo "  OUT_DIR           = ${OUT_DIR} (独立目录，不覆盖任何旧版权重)"
 echo "  RAW_MOTION_DIR    = ${RAW_MOTION_DIR}"
-echo "  ARCH              = ${POLICY_ARCH} (WM=${WM_HIDDEN}, Actor=${POLICY_HIDDEN}, Latent=${ACTOR_LATENT_DIM})"
+echo "  ARCH              = ${POLICY_ARCH} (WM=${WM_HIDDEN}, Actor=${POLICY_HIDDEN}, Opt=${OPTIMIZER}, EMA=${POLICY_EMA_DECAY}, Term=${TERM_MODE})"
 echo "  REFINER           = envs=${REF_ENVS}, iters=${REF_ITERS}"
 echo "  TRACKER           = envs=${TRK_ENVS}, iters=${TRK_ITERS}, delay=(${ACTION_DELAY_PROB}, ${ACTION_DELAY2_PROB}), bc=${BC_COEF}->${BC_MIN_COEF}"
 echo "  ROLLOUT_ENVS      = ${ROLLOUT_ENVS} | SKIP_GENERATOR=${SKIP_GENERATOR}"
@@ -205,12 +219,16 @@ else
         --wm_hidden "${WM_HIDDEN}" \
         --policy_hidden "${POLICY_HIDDEN}" \
         --actor_latent_dim "${ACTOR_LATENT_DIM}" \
+        --optimizer "${OPTIMIZER}" \
+        --policy_ema_decay "${POLICY_EMA_DECAY}" \
+        --term_mode "${TERM_MODE}" \
         --imag_microbatches "${IMAG_MICROBATCHES}" \
         --max_iterations "${REF_ITERS}" \
         --save_interval "${SAVE_INTERVAL}" \
         --log_dir "${REF_LOG}" \
         --auto_resume \
-        --headless 2>&1 | tee -a "${LOG_ROOT}/stage1_refiner.log"
+        --headless \
+        ${REF_EXTRA_ARR[@]+"${REF_EXTRA_ARR[@]}"} 2>&1 | tee -a "${LOG_ROOT}/stage1_refiner.log"
 
     [[ -f "${REF_EXPECTED}" ]] || { echo "[ERROR] Stage 1 未找到 ${REF_EXPECTED}！"; exit 1; }
     cp -f "${REF_EXPECTED}" "${REFINER_OUT}"
@@ -284,6 +302,9 @@ else
         --wm_hidden "${WM_HIDDEN}" \
         --policy_hidden "${POLICY_HIDDEN}" \
         --actor_latent_dim "${ACTOR_LATENT_DIM}" \
+        --optimizer "${OPTIMIZER}" \
+        --policy_ema_decay "${POLICY_EMA_DECAY}" \
+        --term_mode "${TERM_MODE}" \
         --imag_microbatches "${IMAG_MICROBATCHES}" \
         --bc_coef "${BC_COEF}" \
         --bc_min_coef "${BC_MIN_COEF}" \
@@ -297,7 +318,8 @@ else
         --save_interval "${SAVE_INTERVAL}" \
         --log_dir "${TRK_LOG}" \
         --auto_resume \
-        --headless 2>&1 | tee -a "${LOG_ROOT}/stage3_tracker.log"
+        --headless \
+        ${TRK_EXTRA_ARR[@]+"${TRK_EXTRA_ARR[@]}"} 2>&1 | tee -a "${LOG_ROOT}/stage3_tracker.log"
 
     [[ -f "${TRK_EXPECTED}" ]] || { echo "[ERROR] Stage 3 未找到 ${TRK_EXPECTED}！"; exit 1; }
     cp -f "${TRK_EXPECTED}" "${TRACKER_OUT}"
