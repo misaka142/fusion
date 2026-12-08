@@ -14,6 +14,7 @@ Key capabilities:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 import torch
 from torch import Tensor
 
@@ -52,6 +53,23 @@ class ImaginationStartBatch:
 
 class HOIReplayBuffer:
     """Ring buffer of shape `(capacity, num_envs, ...)` on GPU."""
+
+    _RING_TENSOR_ATTRS: tuple[str, ...] = (
+        "states",
+        "next_states",
+        "actions",
+        "prev_actions",
+        "contacts",
+        "feet_air_times",
+        "motion_ids",
+        "time_steps",
+        "ep_ids",
+        "valid_transitions",
+        "terminated_buf",
+        "timeout_buf",
+        "pushed_buf",
+        "supervisable_buf",
+    )
 
     def __init__(
         self,
@@ -373,3 +391,34 @@ class HOIReplayBuffer:
             hist_states=hist_states,
             hist_last_actions=hist_actions,
         )
+
+    @torch.no_grad()
+    def export_recent_slice(self, n_rows: int) -> dict[str, Any]:
+        """Export the `n_rows` most recently written ring rows for 2-GPU Actor -> Learner pipeline sync."""
+        k = min(max(0, int(n_rows)), self.size, self.capacity)
+        if k == 0:
+            return {"k": 0, "ptr": self.ptr, "size": self.size, "tensors": {}}
+        rows = (torch.arange(k, device=self.device, dtype=torch.long) + (self.ptr - k)) % self.capacity
+        tensors = {name: getattr(self, name).index_select(0, rows) for name in self._RING_TENSOR_ATTRS}
+        return {"k": k, "ptr": self.ptr, "size": self.size, "tensors": tensors}
+
+    @torch.no_grad()
+    def import_recent_slice(self, payload: dict[str, Any]) -> None:
+        """Ingest `export_recent_slice` rows onto `self.device` (handles ring wrap-around & cross-GPU transfer)."""
+        k = int(payload.get("k", 0))
+        if k <= 0:
+            return
+        ptr = int(payload["ptr"])
+        size = int(payload["size"])
+        rows = (torch.arange(k, device=self.device, dtype=torch.long) + (ptr - k)) % self.capacity
+        src_tensors: dict[str, Tensor] = payload["tensors"]
+        for name in self._RING_TENSOR_ATTRS:
+            dst_t: Tensor = getattr(self, name)
+            src_t = src_tensors[name]
+            if src_t.device != self.device or src_t.dtype != dst_t.dtype:
+                use_nb = (self.device.type == "cuda") and (src_t.device.type == "cuda")
+                src_t = src_t.to(device=self.device, dtype=dst_t.dtype, non_blocking=use_nb)
+            dst_t.index_copy_(0, rows, src_t)
+        self.ptr = ptr
+        self.size = size
+        self._wm_cache_valid = False

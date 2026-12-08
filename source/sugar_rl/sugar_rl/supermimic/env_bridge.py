@@ -362,6 +362,45 @@ class MotionReferenceAdapter:
             out.traj_done = (t_0.unsqueeze(1) + 1 + offsets[:, :horizon]) >= lens
         return out
 
+    @torch.no_grad()
+    def clone_to(self, target_device: torch.device | str) -> "MotionReferenceAdapter":
+        """Clone pre-cached reference tensors onto `target_device` (e.g. `cuda:1` Learner GPU) without recomputing."""
+        dst = torch.device(target_device)
+        if dst == self.device:
+            return self
+        clone = object.__new__(MotionReferenceAdapter)
+        clone.motion = None
+        clone.anchor_body_idx = self.anchor_body_idx
+        clone.future_frames = self.future_frames
+        clone.anchor_only = self.anchor_only
+        clone.num_motions = self.num_motions
+        clone.device = dst
+        for attr in (
+            "lengths",
+            "joint_pos",
+            "joint_vel",
+            "obj_pos",
+            "obj_quat",
+            "obj_lin_vel",
+            "obj_ang_vel",
+            "contact_label",
+            "body_pos_w",
+            "body_quat_w",
+            "body_lin_vel_w",
+            "body_ang_vel_w",
+            "anchor_pos_w",
+            "anchor_quat_w",
+            "body_rotmat_w",
+            "anchor_rotmat_w",
+            "obj_rotmat",
+            "o2b_pos_ref",
+            "o2b_rotmat_ref",
+            "anc_pg_z_ref",
+        ):
+            val = getattr(self, attr, None)
+            setattr(clone, attr, val.to(dst) if isinstance(val, Tensor) else val)
+        return clone
+
 
 class SugarEnvBridge:
     """Adapter around IsaacLab `ManagerBasedRLEnv` for SuperMimic training & verification."""

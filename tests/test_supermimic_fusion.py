@@ -3406,6 +3406,156 @@ def test_26_partymimic_recipe_and_v4_review_fixes() -> None:
     print("[PASS] Test 26: PartyMimic recipe (0.625 drift, 1024x3 WM+prev_act, Muon, EMA, guards, batched BPTT) & v4 review fixes")
 
 
+def test_27_async_actor_learner_pipeline() -> None:
+    """Verify `--pipeline` 2-GPU async Actor-Learner double-buffering:
+    1) Ring replay incremental slice sync across multiple wrap-arounds + MotionReferenceAdapter.clone_to isolation;
+    2) Missing 2nd GPU guard when `learner_device=None` on single-GPU host;
+    3) True cross-device (`Actor=DEVICE || Learner=cpu`) & CUDA-stream (`Actor=DEVICE || Learner=DEVICE`)
+       concurrent Stage 1 -> Stage 3 training, periodic barrier drain, checkpoint resume & mirror parity.
+    """
+    torch.manual_seed(2700)
+    fk = FastTreeKinematics(device=DEVICE)
+    mock_m = _MockMotionData(fk, device=DEVICE)
+    ref_src = MotionReferenceAdapter(mock_m)
+    ref_cpu = ref_src.clone_to("cpu")
+    m_i = torch.tensor([0, 1], dtype=torch.long)
+    t_i = torch.tensor([2, 5], dtype=torch.long)
+    sl_src = ref_src.get_imagination_slice(m_i.to(DEVICE), t_i.to(DEVICE), horizon=4, need_ref_cur=True)
+    sl_cpu = ref_cpu.get_imagination_slice(m_i, t_i, horizon=4, need_ref_cur=True)
+    assert sl_cpu.fut_joint_pos.device.type == "cpu"
+    assert sl_cpu.fut_joint_pos.data_ptr() != sl_src.fut_joint_pos.data_ptr()
+    assert float((sl_cpu.fut_joint_pos - sl_src.fut_joint_pos.cpu()).abs().max().item()) == 0.0
+
+    # 1) Incremental ring-buffer slice sync across multiple wrap-arounds (capacity=16, total=37 steps)
+    N = 4
+    rb_src = HOIReplayBuffer(capacity=16, num_envs=N, device=DEVICE)
+    rb_dst = HOIReplayBuffer(capacity=16, num_envs=N, device="cpu")
+    ep_cur = torch.arange(N, dtype=torch.int64, device=DEVICE)
+    step_ctr = 0
+    for chunk in (6, 10, 12, 9):
+        for _ in range(chunk):
+            s_a = torch.randn(N, SDIM, device=DEVICE)
+            s_b = torch.randn(N, SDIM, device=DEVICE)
+            act = torch.randn(N, 29, device=DEVICE)
+            pact = torch.randn(N, 29, device=DEVICE)
+            con = (torch.rand(N, CONTACT_DIM, device=DEVICE) > 0.5).float()
+            mid = torch.randint(0, 2, (N,), device=DEVICE)
+            ts = torch.full((N,), step_ctr, dtype=torch.long, device=DEVICE)
+            term = (torch.rand(N, device=DEVICE) < 0.2)
+            rb_src.add(
+                state=s_a,
+                action=act,
+                prev_action=pact,
+                next_state=s_b,
+                contact=con,
+                motion_id=mid,
+                time_step=ts,
+                ep_id=ep_cur,
+                terminated=term,
+                timeout=torch.zeros(N, dtype=torch.bool, device=DEVICE),
+                pushed=torch.zeros(N, dtype=torch.bool, device=DEVICE),
+            )
+            ep_cur = torch.where(term, ep_cur + 100, ep_cur)
+            step_ctr += 1
+        rb_dst.import_recent_slice(rb_src.export_recent_slice(chunk))
+        assert rb_dst.ptr == rb_src.ptr and rb_dst.size == rb_src.size
+        for attr in HOIReplayBuffer._RING_TENSOR_ATTRS:
+            t_s = getattr(rb_src, attr).cpu()
+            t_d = getattr(rb_dst, attr)
+            assert torch.equal(t_s, t_d), f"Replay slice wrap-around mismatch on '{attr}'"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        # 2) On <2 GPU host, `pipeline=True, learner_device=None` must raise a clear RuntimeError
+        if torch.cuda.device_count() < 2:
+            b_guard = _SyntheticSugarBridge(stage="refiner", num_envs=4, device=DEVICE)
+            cfg_guard = SuperMimicTrainCfg(pipeline=True, learner_device=None, enable_tensorboard=False)
+            raised = False
+            try:
+                SuperMimicTrainer(b_guard, tmp / "guard_err", cfg_guard)
+            except RuntimeError as exc:
+                raised = "--pipeline" in str(exc) or "CUDA" in str(exc)
+            assert raised, "Expected RuntimeError when enabling --pipeline without a 2nd CUDA GPU!"
+
+        # 3a) True cross-device pipeline (`Actor=DEVICE || Learner=cpu`) catches any stray tensor-device bug!
+        b_ref_x = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        cfg_ref_x = SuperMimicTrainCfg(
+            steps_per_env=6,
+            replay_capacity=24,
+            wm_hidden_dims=(128, 128),
+            actor_hidden_dims=(128, 64),
+            wm_seq_len=4,
+            wm_updates_per_iter=2,
+            wm_batch_size=8,
+            wm_warmup_iters=1,
+            imagination_horizon=5,
+            imag_microbatches=2,
+            policy_updates_per_iter=2,
+            policy_batch_size=8,
+            save_interval=2,
+            pipeline=True,
+            learner_device="cpu",
+            enable_tensorboard=False,
+        )
+        tr_ref_x = SuperMimicTrainer(b_ref_x, tmp / "pipe_ref_xdev", cfg_ref_x)
+        assert tr_ref_x.pipeline_active is True
+        assert tr_ref_x._actor_live_policy is not tr_ref_x._raw_policy
+        assert tr_ref_x._learner_world_model is not tr_ref_x._raw_world_model
+        ref_ckpt_x = tr_ref_x.learn(max_iterations=4)
+        assert ref_ckpt_x.is_file() and (tmp / "pipe_ref_xdev" / "model_2.pt").is_file()
+
+        # Verify Actor <-> Learner mirrors match identically after final drain barrier
+        for p_act, p_lrn in zip(tr_ref_x._actor_live_policy.parameters(), tr_ref_x._raw_policy.parameters()):
+            assert float((p_act.detach().cpu() - p_lrn.detach().cpu()).abs().max().item()) < 1e-6
+        for p_act_e, p_lrn_e in zip(tr_ref_x._actor_ema_policy.parameters(), tr_ref_x.ema_policy.parameters()):
+            assert float((p_act_e.detach().cpu() - p_lrn_e.detach().cpu()).abs().max().item()) < 1e-6
+
+        # 3b) Stage 3 Tracker async pipeline on `learner_device=str(DEVICE)` (dedicated CUDA stream + Teacher + resume)
+        b_trk_p = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
+        cfg_trk_p = SuperMimicTrainCfg(
+            steps_per_env=6,
+            replay_capacity=24,
+            wm_hidden_dims=(128, 128),
+            actor_hidden_dims=(128, 64),
+            wm_seq_len=4,
+            wm_updates_per_iter=2,
+            wm_batch_size=8,
+            wm_warmup_iters=1,
+            imagination_horizon=5,
+            policy_updates_per_iter=2,
+            policy_batch_size=8,
+            action_delay_prob=0.35,
+            action_delay2_prob=0.35,
+            stand_still_weight=0.48,
+            flat_feet_weight=12.0,
+            save_interval=2,
+            pipeline=True,
+            learner_device=str(DEVICE),
+            enable_tensorboard=False,
+        )
+        tr_trk_p = SuperMimicTrainer(b_trk_p, tmp / "pipe_trk_cuda", cfg_trk_p, teacher_ckpt=ref_ckpt_x)
+        trk_ckpt_p1 = tr_trk_p.learn(max_iterations=3)
+        assert trk_ckpt_p1.is_file() and tr_trk_p.current_iter == 3
+
+        # Resume in pipeline mode from checkpoint -> verify mirror sync & continue to iter 5
+        tr_trk_res = SuperMimicTrainer(b_trk_p, tmp / "pipe_trk_cuda", cfg_trk_p, teacher_ckpt=ref_ckpt_x)
+        res_it = tr_trk_res.auto_resume()
+        assert res_it is not None and tr_trk_res.current_iter == 3
+        for p_a, p_l in zip(tr_trk_res._actor_live_policy.parameters(), tr_trk_res._raw_policy.parameters()):
+            assert float((p_a.detach() - p_l.detach()).abs().max().item()) < 1e-6
+        for b_w_l, b_w_a in zip(tr_trk_res._learner_world_model.buffers(), tr_trk_res._raw_world_model.buffers()):
+            assert torch.equal(b_w_l.detach(), b_w_a.detach())
+
+        trk_ckpt_p2 = tr_trk_res.learn(max_iterations=5)
+        assert trk_ckpt_p2.is_file() and tr_trk_res.current_iter == 5
+        dep_trk = load_supermimic_policy(trk_ckpt_p2, device=DEVICE)
+        act_out = dep_trk.act_inference(b_trk_p.current_obs_dict["policy"])
+        assert act_out.shape == (8, 29) and torch.isfinite(act_out).all()
+
+    print("[PASS] Test 27: 2-GPU async Actor-Learner pipeline (cross-device isolation, ring slice sync, CUDA stream & resume)")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -3434,4 +3584,5 @@ if __name__ == "__main__":
     test_24_paper_scale_enc_dec_on_manifold_critic_and_wm_warmstart()
     test_25_legacy_v2_compat_onnx_export_and_six_stage_metrics()
     test_26_partymimic_recipe_and_v4_review_fixes()
-    print("\nALL 26 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_27_async_actor_learner_pipeline()
+    print("\nALL 27 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

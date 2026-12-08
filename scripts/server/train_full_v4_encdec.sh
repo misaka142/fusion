@@ -13,14 +13,17 @@
 # 支持中途无损断点续接：
 #   - 已完成的阶段产物存在时自动跳过；未完成的阶段通过 --auto_resume / latest.ckpt 自动从最新断点续训。
 #
-# 服务器标准启动方式（在 tmux 会话中先激活环境并绑定空闲 GPU，再经 trainreg 认证启动一次即可跑完全流程）：
+# 服务器标准启动方式（在 tmux 会话中先激活环境并绑定 1 张或 2 张空闲 GPU，再经 trainreg 认证启动一次即可跑完全流程）：
 #   tmux new -s yxm_v4_full
-#   source /home/airsea/YXM/env.sh <空闲GPU号>
+#   source /home/airsea/YXM/env.sh <空闲GPU号>          # 单卡示例: source /home/airsea/YXM/env.sh 2
+#   source /home/airsea/YXM/env.sh <GPU_A>,<GPU_B>      # 双卡流水线示例: source /home/airsea/YXM/env.sh 2,3 (自动开启 Stage 1/3 --pipeline + Stage 5 双卡 DDP)
 #   cd /home/airsea/YXM/fusion
 #   trainreg run -- bash scripts/server/train_full_v4_encdec.sh
 #
 # 常用可选环境变量覆写（配合 trainreg 使用 env 传入）：
 #   trainreg run -- env REF_ITERS=3001 TRK_ITERS=5001 bash scripts/server/train_full_v4_encdec.sh
+#   PIPELINE=0/1                   双卡异步 Actor-Learner 开关（检测到 >=2 张可见 GPU 时默认自动设为 1）
+#   IL_NUM_GPUS=<N>                Stage 5 Generator 并行 GPU 数（默认等于可见 GPU 数，>=2 时自动走 accelerate multi_gpu）
 #   EXP_NAME=sm_v4_encdec          实验名称后缀（输出目录为 outputs/${TASK_NAME}_${EXP_NAME}）
 #   RAW_MOTION_DIR=data/OmniCarryBox  原始参考轨迹目录
 #   REF_ENVS=2048 / TRK_ENVS=2048  Stage 1 / Stage 3 并行环境数（RTX 4090 48GB 推荐 2048~4096）
@@ -39,9 +42,37 @@ cd "${REPO_DIR}"
 
 if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
     echo "[ERROR] 请先指定空闲 GPU 再启动！先运行 nvidia-smi 查看空闲卡，然后执行："
-    echo "        source /home/airsea/YXM/env.sh <空闲GPU号>   # 或 export CUDA_VISIBLE_DEVICES=<空闲GPU号>"
+    echo "        source /home/airsea/YXM/env.sh <空闲GPU号>          # 单卡（如 2）"
+    echo "        source /home/airsea/YXM/env.sh <GPU_A>,<GPU_B>      # 双卡异步流水线（如 2,3）"
     exit 1
 fi
+
+IFS=',' read -r -a _RAW_GPU_ARR <<< "${CUDA_VISIBLE_DEVICES}"
+VISIBLE_GPU_ARR=()
+for _g in "${_RAW_GPU_ARR[@]}"; do
+    _g_trim="${_g//[[:space:]]/}"
+    if [[ -n "${_g_trim}" ]]; then
+        VISIBLE_GPU_ARR+=("${_g_trim}")
+    fi
+done
+NUM_VISIBLE_GPUS="${#VISIBLE_GPU_ARR[@]}"
+if [[ "${NUM_VISIBLE_GPUS}" -eq 0 ]]; then
+    echo "[ERROR] CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}' 未包含有效 GPU 编号！"
+    exit 1
+fi
+PRIMARY_GPU="${VISIBLE_GPU_ARR[0]}"
+if [[ -z "${PIPELINE:-}" ]]; then
+    if [[ "${NUM_VISIBLE_GPUS}" -ge 2 ]]; then
+        PIPELINE="1"
+    else
+        PIPELINE="0"
+    fi
+fi
+PIPELINE_ARGS=()
+if [[ "${PIPELINE}" == "1" ]]; then
+    PIPELINE_ARGS=(--pipeline)
+fi
+IL_NUM_GPUS="${IL_NUM_GPUS:-${NUM_VISIBLE_GPUS}}"
 
 export PYTHONPATH="${REPO_DIR}:${REPO_DIR}/source/sugar_rl:${REPO_DIR}/source/sugar_il${PYTHONPATH:+:${PYTHONPATH}}"
 export HYDRA_FULL_ERROR=1
@@ -171,7 +202,7 @@ run_isaac_stage() {
 }
 
 echo "================================================================"
-echo "[SuperMimic v3 Full Pipeline] GPU=${CUDA_VISIBLE_DEVICES} | python=$(which python)"
+echo "[SuperMimic v3 Full Pipeline] GPUs=${CUDA_VISIBLE_DEVICES} (count=${NUM_VISIBLE_GPUS}, primary=${PRIMARY_GPU}, pipeline=${PIPELINE}, il_gpus=${IL_NUM_GPUS}) | python=$(which python)"
 echo "  TASK / EXP        = ${TASK_NAME} / ${EXP_NAME}"
 echo "  OUT_DIR           = ${OUT_DIR} (独立目录，不覆盖任何旧版权重)"
 echo "  RAW_MOTION_DIR    = ${RAW_MOTION_DIR}"
@@ -228,6 +259,7 @@ else
         --log_dir "${REF_LOG}" \
         --auto_resume \
         --headless \
+        ${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"} \
         ${REF_EXTRA_ARR[@]+"${REF_EXTRA_ARR[@]}"} 2>&1 | tee -a "${LOG_ROOT}/stage1_refiner.log"
 
     [[ -f "${REF_EXPECTED}" ]] || { echo "[ERROR] Stage 1 未找到 ${REF_EXPECTED}！"; exit 1; }
@@ -245,10 +277,10 @@ fi
 if [[ -d "${REF_RL}" ]] && find "${REF_RL}" -name "robot_50hz.npz" -print -quit | grep -q .; then
     echo "[跳过 Stage 2/5] 已存在 ${REF_RL} (如需重采请设 FORCE_REBUILD_RL=1)"
 else
-    echo ">>> [Stage 2/5] 运行 Refiner Rollout 采样 -> ${REF_RAW} ..."
+    echo ">>> [Stage 2/5] 运行 Refiner Rollout 采样 (primary GPU=${PRIMARY_GPU}) -> ${REF_RAW} ..."
     mkdir -p "${REF_RAW}"
     run_isaac_stage "${REF_RAW}" \
-        python -u scripts/supermimic/play.py \
+        env CUDA_VISIBLE_DEVICES="${PRIMARY_GPU}" python -u scripts/supermimic/play.py \
         --task "Sugar-G129dof-${TASK_NAME}-Refiner-Rollout" \
         --num_envs "${ROLLOUT_ENVS}" \
         --checkpoint "${REFINER_OUT}" \
@@ -319,6 +351,7 @@ else
         --log_dir "${TRK_LOG}" \
         --auto_resume \
         --headless \
+        ${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"} \
         ${TRK_EXTRA_ARR[@]+"${TRK_EXTRA_ARR[@]}"} 2>&1 | tee -a "${LOG_ROOT}/stage3_tracker.log"
 
     [[ -f "${TRK_EXPECTED}" ]] || { echo "[ERROR] Stage 3 未找到 ${TRK_EXPECTED}！"; exit 1; }
@@ -352,10 +385,10 @@ fi
 if [[ -d "${TRK_RAW}" ]] && find "${TRK_RAW}" -name "*.npz" -print -quit | grep -q .; then
     echo "[跳过 Stage 4a/5] 已存在 ${TRK_RAW} (如需重采请设 FORCE_REBUILD_IL=1)"
 else
-    echo ">>> [Stage 4a/5] 运行 Tracker Rollout (${TRACKER_OUT}) -> ${TRK_RAW} ..."
+    echo ">>> [Stage 4a/5] 运行 Tracker Rollout (${TRACKER_OUT}, primary GPU=${PRIMARY_GPU}) -> ${TRK_RAW} ..."
     mkdir -p "${TRK_RAW}"
     run_isaac_stage "${TRK_RAW}" \
-        python -u scripts/supermimic/play.py \
+        env CUDA_VISIBLE_DEVICES="${PRIMARY_GPU}" python -u scripts/supermimic/play.py \
         --task "Sugar-G129dof-${TASK_NAME}-Tracker-Rollout" \
         --checkpoint "${TRACKER_OUT}" \
         --num_envs "${ROLLOUT_ENVS}" \
@@ -421,7 +454,15 @@ else
         echo ">>> [Stage 5/5] 启动 54D+EMA Generator 训练 (warm_start=${USE_WARM_GEN}, epochs=${IL_EPOCHS}) ..."
     fi
 
-    python -u scripts/sugar_il/train.py \
+    if [[ "${IL_NUM_GPUS}" -ge 2 ]] && command -v accelerate >/dev/null 2>&1; then
+        IL_MASTER_PORT="${IL_MASTER_PORT:-$((29500 + (${PRIMARY_GPU:-0} * 37) + (RANDOM % 200)))}"
+        IL_LAUNCH_CMD=(accelerate launch --multi_gpu --num_processes "${IL_NUM_GPUS}" --main_process_port "${IL_MASTER_PORT}")
+        echo ">>> [Stage 5/5] 使用 ${IL_NUM_GPUS} 张 GPU (DDP port=${IL_MASTER_PORT}) 并行训练 Generator ..."
+    else
+        IL_LAUNCH_CMD=(python -u)
+    fi
+
+    "${IL_LAUNCH_CMD[@]}" scripts/sugar_il/train.py \
         --config-name train_generator_workspace.yaml \
         "task=${TASK_NAME}" \
         "use_target=${USE_TARGET}" \

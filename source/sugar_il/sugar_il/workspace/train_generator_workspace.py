@@ -294,7 +294,19 @@ class TrainGeneratorWorkspace(BaseWorkspace):
         # training loop
         log_every_n_steps = max(1, int(cfg.training.get('log_every_n_steps', 25)))
         log_path = os.path.join(self.output_dir, 'logs.json.txt')
-        with JsonLogger(log_path) as json_logger:
+
+        class _NullJsonLogger:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def log(self, data):
+                pass
+
+        logger_ctx = JsonLogger(log_path) if accelerator.is_main_process else _NullJsonLogger()
+        with logger_ctx as json_logger:
             while self.epoch < cfg.training.num_epochs:
                 cur_epoch = self.epoch
                 self.model.train()
@@ -522,6 +534,7 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                 print(f"[Generator] Saved checkpoint -> {final_ep_ckpt} (completed_epoch={final_ep})", flush=True)
                 self.model = model_ddp
 
+        accelerator.wait_for_everyone()
         accelerator.end_training()
 
 @hydra.main(

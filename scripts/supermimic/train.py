@@ -282,6 +282,18 @@ parser.add_argument(
     default="default",
     help="torch.compile inductor mode ('default' is safe with IsaacLab; 'reduce-overhead' enables CUDA Graphs).",
 )
+parser.add_argument(
+    "--pipeline",
+    action="store_true",
+    default=False,
+    help="Enable 2-GPU async Actor-Learner pipeline (Actor+WM on cuda:0 || 32-step BPTT+Critic on cuda:1).",
+)
+parser.add_argument(
+    "--learner_device",
+    type=str,
+    default=None,
+    help="Optional explicit PyTorch device for async Learner worker when --pipeline is enabled (defaults to cuda:1).",
+)
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -454,6 +466,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         save_interval=args_cli.save_interval,
         compile_models=args_cli.compile,
         compile_mode=args_cli.compile_mode,
+        pipeline=bool(args_cli.pipeline),
+        learner_device=args_cli.learner_device,
     )
 
     bridge = SugarEnvBridge(
