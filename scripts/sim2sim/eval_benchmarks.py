@@ -26,6 +26,7 @@ _FUSION_ROOT = Path(__file__).resolve().parents[2]
 if str(_FUSION_ROOT) not in sys.path:
     sys.path.insert(0, str(_FUSION_ROOT))
 
+from scripts.sim2sim.carry_stage_metrics import CarryStageTracker, summarize_stage_failures  # noqa: E402
 from scripts.sim2sim.policy_runner import MuJoCoSim2SimRunner, load_single_motion_clip  # noqa: E402
 
 
@@ -178,6 +179,20 @@ def _run_single_autonomous_episode(
     post_qvels: list[float] = []
     qvels_tail: list[float] = []
 
+    if runner.target_mocap_id >= 0:
+        goal_xyz = np.asarray(runner.mj_data.mocap_pos[runner.target_mocap_id], dtype=np.float64)
+    elif custom_target_pos is not None:
+        goal_xyz = np.asarray(custom_target_pos, dtype=np.float64)
+    else:
+        goal_xyz = np.array([DEFAULT_OBLIQUE_TARGET_POS[0], DEFAULT_OBLIQUE_TARGET_POS[1], runner.rest_obj_z], dtype=np.float64)
+    stage_trk = CarryStageTracker(
+        rest_obj_z=runner.rest_obj_z,
+        goal_xy=goal_xyz[:2],
+        goal_z=float(goal_xyz[2]),
+        fall_pelvis_z=FALL_PELVIS_Z_THRESH,
+    )
+    o_adr, ov_adr = runner.obj_qpos_adr, runner.obj_dof_adr
+
     info: dict[str, float] = {}
     fell = False
     for s in range(max_steps):
@@ -185,6 +200,12 @@ def _run_single_autonomous_episode(
         was_escapes = runner.deadlock_escapes
         info = runner.step()
         min_pz = min(min_pz, info["pelvis_z"])
+        stage_trk.update(
+            pelvis_z=info["pelvis_z"],
+            obj_pos=runner.mj_data.qpos[o_adr : o_adr + 3],
+            obj_quat_wxyz=runner.mj_data.qpos[o_adr + 3 : o_adr + 7],
+            obj_lin_vel=runner.mj_data.qvel[ov_adr : ov_adr + 3],
+        )
         if info["pelvis_z"] < FALL_PELVIS_Z_THRESH:
             fell = True
             break
@@ -229,10 +250,11 @@ def _run_single_autonomous_episode(
         "final_xy_err_m": float(info.get("goal_dist_xy_m", float("nan"))),
         "post_qvel_med_rads": post_qvel_med,
         "carry_pitch_rms_rads": float(np.sqrt(np.mean(np.square(carry_pitch_rates)))) if carry_pitch_rates else float("nan"),
+        **stage_trk.finalize(),
     }
 
 
-def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, float]:
+def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     n = max(1, len(episodes))
     non_fall = [e for e in episodes if not e["fell"]]
     b_jump = _nanmean([e["boundary_jump_mean_rad"] for e in non_fall])
@@ -251,6 +273,7 @@ def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, float]:
         "p3_post_qvel_med_rads": _nanmedian([e["post_qvel_med_rads"] for e in non_fall]),
         "p3_deadlock_rate": sum(int(e["deadlocked"]) for e in episodes) / float(n),
         "p5_carry_pitch_rms_rads": _nanmedian([e["carry_pitch_rms_rads"] for e in non_fall]),
+        **summarize_stage_failures(episodes),
     }
 
 

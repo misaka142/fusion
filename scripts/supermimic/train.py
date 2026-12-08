@@ -77,8 +77,39 @@ parser.add_argument("--policy_updates", type=int, default=8, help="Policy BPTT u
 parser.add_argument("--wm_batch_size", type=int, default=2048, help="Minibatch size for world-model updates.")
 parser.add_argument("--policy_batch_size", type=int, default=2048, help="Batch size of 32-step imagination rollouts.")
 parser.add_argument("--replay_capacity", type=int, default=256, help="Ring replay buffer steps per environment.")
-parser.add_argument("--wm_hidden", type=str, default="1024,1024,1024", help="World model hidden widths.")
-parser.add_argument("--policy_hidden", type=str, default="512,256,128", help="Policy hidden widths.")
+parser.add_argument(
+    "--policy_arch",
+    type=str,
+    default="enc_dec",
+    choices=["enc_dec", "mlp"],
+    help="Actor architecture: 'enc_dec' (paper dual-stream 2048..256 + 32D latent) or 'mlp' (legacy v2).",
+)
+parser.add_argument("--actor_latent_dim", type=int, default=32, help="MotionEncoder tanh latent dimension.")
+parser.add_argument("--wm_hidden", type=str, default="2048,2048,2048", help="World model hidden widths.")
+parser.add_argument(
+    "--policy_hidden",
+    type=str,
+    default="2048,1024,512,256",
+    help="Policy hidden widths (applied to MotionEncoder & Decoder when --policy_arch=enc_dec).",
+)
+parser.add_argument(
+    "--imag_microbatches",
+    type=int,
+    default=1,
+    help="Split --policy_batch_size into M gradient-accumulated imagination microbatches to save VRAM.",
+)
+parser.add_argument(
+    "--freeze_wm_norm_iters",
+    type=int,
+    default=1000,
+    help="Freeze World Model running normalizers after N iterations (<=0 keeps updating).",
+)
+parser.add_argument(
+    "--no_init_wm_from_teacher",
+    action="store_true",
+    default=False,
+    help="Disable Stage 1 -> Stage 3 JointWorldModel warm-start from --teacher_ckpt.",
+)
 parser.add_argument("--wm_lr", type=float, default=1e-3, help="World model learning rate.")
 parser.add_argument("--policy_lr", type=float, default=3e-4, help="Policy BPTT learning rate.")
 parser.add_argument("--critic_lr", type=float, default=5e-4, help="Critic learning rate.")
@@ -156,26 +187,44 @@ parser.add_argument(
 )
 parser.add_argument("--bc_coef", type=float, default=1.0, help="Initial Teacher BC weight in Tracker mode.")
 parser.add_argument(
+    "--bc_min_coef",
+    type=float,
+    default=0.0,
+    help="Minimum Teacher BC weight floor after annealing (default 0.0 unshackles physical balance).",
+)
+parser.add_argument(
     "--bc_anneal_iters",
     type=int,
     default=None,
     help="Iterations to anneal Teacher BC weight (defaults to 70%% of --max_iterations, e.g. 3500 for 5001).",
 )
 parser.add_argument("--save_interval", type=int, default=500, help="Checkpoint save interval (iterations).")
+parser.add_argument(
+    "--ref_residual",
+    action="store_true",
+    default=False,
+    help="Enable reference joint feed-forward residual bias (disabled by default for enc_dec).",
+)
 parser.add_argument("--no_ref_residual", action="store_true", default=False, help="Disable reference joint residual bias.")
 parser.add_argument(
     "--legs_residual",
     action="store_true",
     default=False,
-    help="Deprecated compatibility flag (leg reference residual is now enabled by default).",
+    help="Enable reference joint residual bias on leg joints (disabled by default).",
 )
 parser.add_argument(
     "--no_legs_residual",
     action="store_true",
     default=False,
-    help="Disable reference joint residual bias on leg joints (default: False).",
+    help="Disable reference joint residual bias on leg joints.",
 )
 parser.add_argument("--no_verify_obs", action="store_true", default=False, help="Skip startup obs alignment assertion.")
+parser.add_argument(
+    "--no_verify_reward",
+    action="store_true",
+    default=False,
+    help="Skip startup analytical reward & hard termination parity assertion.",
+)
 parser.add_argument(
     "--obs_verify_atol",
     type=float,
@@ -286,6 +335,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         return tuple(int(x) for x in text.split(",") if x.strip())
 
     default_sm_cfg = SuperMimicTrainCfg()
+    pol_dims = _dims(args_cli.policy_hidden)
+    if args_cli.policy_arch == "enc_dec":
+        use_ref_res = bool(args_cli.ref_residual and not args_cli.no_ref_residual)
+        use_legs_res = bool(args_cli.legs_residual and not args_cli.no_legs_residual)
+    else:
+        use_ref_res = not bool(args_cli.no_ref_residual)
+        use_legs_res = bool(args_cli.legs_residual and not args_cli.no_legs_residual)
+
     sm_cfg = SuperMimicTrainCfg(
         replay_capacity=args_cli.replay_capacity,
         wm_hidden_dims=_dims(args_cli.wm_hidden),
@@ -293,10 +350,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         wm_updates_per_iter=args_cli.wm_updates,
         wm_batch_size=wm_bs,
         wm_lr=args_cli.wm_lr,
+        freeze_wm_norm_iters=args_cli.freeze_wm_norm_iters,
+        init_wm_from_teacher=not args_cli.no_init_wm_from_teacher,
         wm_warmup_iters=args_cli.wm_warmup_iters,
-        policy_hidden_dims=_dims(args_cli.policy_hidden),
+        policy_arch=args_cli.policy_arch,
+        actor_latent_dim=args_cli.actor_latent_dim,
+        actor_hidden_dims=pol_dims,
+        policy_hidden_dims=pol_dims,
         explore_std_scale=args_cli.explore_std_scale,
         imagination_horizon=args_cli.horizon,
+        imag_microbatches=max(1, int(args_cli.imag_microbatches)),
         policy_updates_per_iter=args_cli.policy_updates,
         policy_batch_size=pol_bs,
         residual_rate_weight=(
@@ -317,9 +380,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         cmd_noise_scale=args_cli.cmd_noise_scale,
         policy_lr=args_cli.policy_lr,
         critic_lr=args_cli.critic_lr,
-        use_ref_residual=not args_cli.no_ref_residual,
-        legs_use_residual=not args_cli.no_legs_residual,
+        use_ref_residual=use_ref_res,
+        legs_use_residual=use_legs_res,
         bc_init_coef=args_cli.bc_coef,
+        bc_min_coef=args_cli.bc_min_coef,
         bc_anneal_iters=bc_anneal_iters,
         save_interval=args_cli.save_interval,
         compile_models=args_cli.compile,
@@ -331,6 +395,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         task_name_or_id=args_cli.task,
         verify_obs_on_init=not args_cli.no_verify_obs,
         obs_verify_atol=args_cli.obs_verify_atol,
+        verify_reward_on_init=not args_cli.no_verify_reward,
     )
     trainer = SuperMimicTrainer(
         bridge=bridge,

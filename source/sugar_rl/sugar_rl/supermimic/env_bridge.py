@@ -29,6 +29,7 @@ from .hoi_task import (
     PRIVILEGED_OBS_SLICES,
     RefFrame,
     RefFutureWindow,
+    SDIM,
     SugarHOITask,
     TRACKER_OBS_DIM,
     XI_DIM,
@@ -372,6 +373,8 @@ class SugarEnvBridge:
         urdf_path: str | None = None,
         verify_obs_on_init: bool = True,
         obs_verify_atol: float = 5e-3,
+        verify_reward_on_init: bool = True,
+        rew_verify_atol: float = 2.5e-2,
     ) -> None:
         # Unwrap gym wrappers (e.g. RecordVideo) to reach ManagerBasedRLEnv
         self.wrapped_env = env
@@ -429,6 +432,19 @@ class SugarEnvBridge:
         self._setup_contact_indices()
         self._sync_live_reward_params()
 
+        # Pre-reset terminal state & contact capture buffers (eliminates auto-reset survivorship bias)
+        self._capture_pre_reset_enabled: bool = False
+        self._orig_reset_idx: Any = None
+        self._reset_in_step = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._captured_pre_reset_state = torch.zeros((self.num_envs, SDIM), dtype=torch.float32, device=self.device)
+        self._captured_pre_reset_contacts = torch.zeros(
+            (self.num_envs, CONTACT_DIM), dtype=torch.float32, device=self.device
+        )
+        self._pre_reset_state = torch.zeros_like(self._captured_pre_reset_state)
+        self._pre_reset_contacts = torch.zeros_like(self._captured_pre_reset_contacts)
+        self._last_terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._install_reset_hook()
+
         try:
             sensors = self.env.scene.sensors
             obj_nb = int(getattr(self.obj, "num_bodies", 1))
@@ -454,7 +470,15 @@ class SugarEnvBridge:
         self.current_obs_dict: dict[str, Tensor] = obs_dict
 
         if verify_obs_on_init:
-            self._verify_privileged_obs_alignment(atol=obs_verify_atol)
+            self._verify_privileged_obs_alignment(
+                atol=obs_verify_atol,
+                verify_reward=verify_reward_on_init,
+                rew_atol=rew_verify_atol,
+            )
+
+        self._pre_reset_state = self.get_joint_state()
+        self._pre_reset_contacts = self.get_ground_truth_contacts()
+        self._last_terminated.zero_()
 
         # Desynchronize episode timeout counters in training mode (matches RSL-RL `init_at_random_ep_len=True`)
         m_cfg = getattr(self.motion_cmd, "cfg", None)
@@ -462,6 +486,41 @@ class SugarEnvBridge:
         max_ep_len = int(getattr(self.env, "max_episode_length", 0))
         if (not is_eval_or_rollout) and max_ep_len > 1 and hasattr(self.env, "episode_length_buf"):
             self.env.episode_length_buf = torch.randint_like(self.env.episode_length_buf, high=max_ep_len)
+
+    def _install_reset_hook(self) -> None:
+        """Hook `env._reset_idx(env_ids)` to snapshot pre-reset terminal states & contacts before overwrite."""
+        orig_reset_idx = getattr(self.env, "_reset_idx", None)
+        if not callable(orig_reset_idx):
+            return
+        self._orig_reset_idx = orig_reset_idx
+
+        @functools.wraps(orig_reset_idx)
+        def _hooked_reset_idx(env_ids, *args, **kwargs):
+            if self._capture_pre_reset_enabled and env_ids is not None and len(env_ids) > 0:
+                self._captured_pre_reset_state[env_ids] = self._read_joint_state_subset(env_ids)
+                self._captured_pre_reset_contacts[env_ids] = self.get_ground_truth_contacts()[env_ids]
+                self._reset_in_step[env_ids] = True
+            return orig_reset_idx(env_ids, *args, **kwargs)
+
+        self.env._reset_idx = _hooked_reset_idx
+
+    @torch.no_grad()
+    def _read_joint_state_subset(self, env_ids: Any) -> Tensor:
+        origins = self.env.scene.env_origins[env_ids]
+        r_data = self.robot.data
+        o_data = self.obj.data
+        return SugarHOITask.pack_state(
+            root_pos=r_data.root_pos_w[env_ids] - origins,
+            root_quat=r_data.root_quat_w[env_ids],
+            q=r_data.joint_pos[env_ids],
+            root_lin_vel=r_data.root_lin_vel_w[env_ids],
+            root_ang_vel=r_data.root_ang_vel_w[env_ids],
+            qd=r_data.joint_vel[env_ids],
+            obj_pos=o_data.root_pos_w[env_ids] - origins,
+            obj_quat=o_data.root_quat_w[env_ids],
+            obj_lin_vel=o_data.root_lin_vel_w[env_ids],
+            obj_ang_vel=o_data.root_ang_vel_w[env_ids],
+        )
 
     def _install_push_hooks(self) -> None:
         """Wrap interval push event functions so `_pushed_mask` records exact pushed env_ids."""
@@ -684,20 +743,109 @@ class SugarEnvBridge:
         return out
 
     @torch.no_grad()
-    def _verify_privileged_obs_alignment(self, atol: float = 5e-3) -> None:
-        """Step physics to flush derived link poses, assert per-slice alignment, then reset cleanly."""
+    def get_pre_reset_state(self) -> Tensor:
+        """Return true post-physics `s_{t+1}` BEFORE auto-reset overwrote terminated/truncated envs."""
+        return self._pre_reset_state.clone()
+
+    @torch.no_grad()
+    def get_pre_reset_contacts(self) -> Tensor:
+        """Return 5-D contact truth at `s_{t+1}` BEFORE auto-reset."""
+        return self._pre_reset_contacts.clone()
+
+    @torch.no_grad()
+    def get_last_terminated(self) -> Tensor:
+        """Return true failure termination flags (excluding clean episode/trajectory timeouts)."""
+        return self._last_terminated.clone()
+
+    @torch.no_grad()
+    def _verify_privileged_obs_alignment(
+        self,
+        atol: float = 5e-3,
+        verify_reward: bool = True,
+        rew_atol: float = 2.5e-2,
+    ) -> None:
+        """Step physics to flush derived link poses, assert obs + reward/termination parity, then reset cleanly."""
         if "critic" not in self.current_obs_dict:
             return
 
         # Step unwrapped env twice with reference-tracking PD action so `body_pos_w` is freshly synced
         obs_dict = self.current_obs_dict
         valid = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+        s_before = self.get_joint_state()
+        m_before, t_before = self.get_motion_cursor()
+        prev_act_before = self.get_last_action()
+        air_before = self.get_feet_air_time()
+        act_hold = prev_act_before
+        sim_rew = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        sim_terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+
         for _ in range(2):
+            self._pushed_mask.zero_()
+            self._reset_in_step.zero_()
+            s_before = self.get_joint_state()
+            m_before, t_before = self.get_motion_cursor()
+            prev_act_before = self.get_last_action()
+            air_before = self.get_feet_air_time()
             q_ref_now = self.motion_cmd.joint_pos
             q_def_env = self.task.effective_default_joint_pos(self.env_xi)
             act_hold = (q_ref_now - q_def_env) / self.fk.action_scale.clamp_min(1e-6)
-            obs_dict, _, terminated, truncated, _ = self.env.step(act_hold)
+            self._capture_pre_reset_enabled = True
+            try:
+                obs_dict, sim_rew, terminated, truncated, _ = self.env.step(act_hold)
+            finally:
+                self._capture_pre_reset_enabled = False
+            term_mgr = getattr(self.env, "termination_manager", None)
+            if term_mgr is not None and hasattr(term_mgr, "terminated"):
+                sim_terminated = term_mgr.terminated.bool().clone()
+            else:
+                sim_terminated = (terminated.bool() & ~truncated.bool()).clone()
             valid = ~(terminated | truncated)
+
+        # Verify hard termination & analytical reward parity on the captured pre-reset step
+        if verify_reward:
+            post_s = self.get_joint_state()
+            post_c = self.get_ground_truth_contacts()
+            if self._reset_in_step.any():
+                rst_col = self._reset_in_step.unsqueeze(-1)
+                s_step_next = torch.where(rst_col, self._captured_pre_reset_state, post_s)
+                c_step_next = torch.where(rst_col, self._captured_pre_reset_contacts, post_c)
+            else:
+                s_step_next = post_s
+                c_step_next = post_c
+
+            ref_step = self.motion_ref.get_frame(m_before, t_before)
+            fk_step = self.task.run_fk(s_step_next)
+            analytic_term = self.task.compute_hard_termination(s_step_next, ref_step, fk_next=fk_step)
+            term_mismatch = int((analytic_term != sim_terminated).sum().item())
+            if term_mismatch > 0:
+                raise AssertionError(
+                    f"[parity] Analytical hard termination disagrees with simulator on {term_mismatch}/{self.num_envs} envs!"
+                )
+
+            unpushed = ~self._pushed_mask
+            if unpushed.any() and getattr(self.env, "reward_manager", None) is not None:
+                c_logits_gt = torch.logit(c_step_next.clamp(1e-6, 1.0 - 1e-6))
+                analytic_rew, _, _ = self.task.compute_reward_and_termination(
+                    s_before,
+                    s_step_next,
+                    act_hold,
+                    prev_act_before,
+                    ref_cur=ref_step,
+                    contact_logits=c_logits_gt,
+                    fk_next=fk_step,
+                    xi=self.env_xi,
+                    feet_air_time=air_before,
+                    imagination_shaping=False,
+                )
+                rew_diff = float((analytic_rew[unpushed] - sim_rew.float()[unpushed]).abs().max().item())
+                if rew_diff > rew_atol:
+                    raise AssertionError(
+                        f"[parity] Analytical step reward diverges from simulator: max_diff={rew_diff:.6f} > {rew_atol:.3f}"
+                    )
+                print(
+                    f"[SuperMimic Bridge] Reward & termination parity verified "
+                    f"(term_mismatch=0, max_rew_diff={rew_diff:.6f})"
+                )
 
         if not valid.any():
             valid = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
@@ -751,14 +899,42 @@ class SugarEnvBridge:
 
     @torch.no_grad()
     def step(self, raw_action: Tensor) -> tuple[dict[str, Tensor], Tensor, Tensor, Tensor, Tensor, dict[str, Any]]:
-        """Step IsaacLab environment and return `(obs_dict, sim_reward, dones, timeouts, pushed, info)`."""
+        """Step IsaacLab environment, capture pre-reset terminal states, and separate `terminated` vs `timeouts`."""
         self._pushed_mask.zero_()
-        obs_dict, rew, terminated, truncated, extras = self.wrapped_env.step(raw_action)
+        self._reset_in_step.zero_()
+        self._capture_pre_reset_enabled = True
+        try:
+            obs_dict, rew, terminated, truncated, extras = self.wrapped_env.step(raw_action)
+        finally:
+            self._capture_pre_reset_enabled = False
         self.current_obs_dict = obs_dict
-        dones = (terminated | truncated).bool()
-        timeouts = extras.get("time_outs", truncated).bool()
+
+        term_mgr = getattr(self.env, "termination_manager", None)
+        raw_timeouts = extras.get("time_outs", truncated).bool()
+        if term_mgr is not None and hasattr(term_mgr, "terminated"):
+            true_terminated = term_mgr.terminated.bool().clone()
+        else:
+            true_terminated = (terminated.bool() & ~raw_timeouts).clone()
+
+        clean_timeouts = (raw_timeouts & ~true_terminated).clone()
+        dones = (true_terminated | clean_timeouts).bool()
         pushed = self._pushed_mask.clone()
-        return obs_dict, rew.float(), dones, timeouts, pushed, extras
+
+        post_state = self.get_joint_state()
+        post_contacts = self.get_ground_truth_contacts()
+        if self._reset_in_step.any():
+            rst_col = self._reset_in_step.unsqueeze(-1)
+            self._pre_reset_state = torch.where(rst_col, self._captured_pre_reset_state, post_state)
+            self._pre_reset_contacts = torch.where(rst_col, self._captured_pre_reset_contacts, post_contacts)
+        else:
+            self._pre_reset_state = post_state
+            self._pre_reset_contacts = post_contacts
+        self._last_terminated = true_terminated
+
+        return obs_dict, rew.float(), dones, clean_timeouts, pushed, extras
 
     def close(self) -> None:
+        if self._orig_reset_idx is not None and hasattr(self, "env"):
+            self.env._reset_idx = self._orig_reset_idx
+            self._orig_reset_idx = None
         self.wrapped_env.close()

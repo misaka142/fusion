@@ -57,11 +57,12 @@ ROBOT_SDIM = 71        # pos(3) + quat(4) + q(29) + lin_vel(3) + ang_vel(3) + qd
 OBJ_SDIM = 13          # obj_pos(3) + obj_quat(4) + obj_lin_vel(3) + obj_ang_vel(3)
 SDIM = ROBOT_SDIM + OBJ_SDIM  # 84
 
-ROBOT_DELTA_DIM = 70   # dp_h(3) + dtheta_local(3) + dq(29) + dv_h(3) + dw_h(3) + dqd(29)
-OBJ_DELTA_DIM = 12     # dobj_p_h(3) + dobj_theta_local(3) + dobj_v_h(3) + dobj_w_h(3)
+ROBOT_DELTA_DIM = 70   # dp_h_res(3) + dtheta_b_res(3) + dq_res(29) + dv_h(3) + dw_b(3) + dqd(29)
+OBJ_DELTA_DIM = 12     # dobj_p_h_res(3) + dobj_theta_b_res(3) + dobj_v_h(3) + dobj_w_b(3)
 DELTA_DIM = ROBOT_DELTA_DIM + OBJ_DELTA_DIM  # 82
 
 WM_STATE_FEAT_DIM = 123  # robot(71) + obj_rel(16) + contact_pts_in_obj(21) + anticol_pts_in_obj(15)
+TERM_FEAT_DIM = 9        # [d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]
 CONTACT_DIM = 5          # [hoi_obj, feet_obj, left_foot_gnd, right_foot_gnd, undesired]
 
 # Indices inside `SUGAR_TRACKED_BODY_NAMES` for key anti-collision links:
@@ -441,8 +442,14 @@ class SugarHOITask:
         )
 
     @staticmethod
-    def compute_state_delta(s_prev: Tensor, s_next: Tensor) -> Tensor:
-        """Exact inverse of `apply_delta`: compute 82-D local-frame state delta from `(s_prev, s_next)`."""
+    def compute_state_delta(s_prev: Tensor, s_next: Tensor, dt: float = 0.02) -> Tensor:
+        """Exact inverse of semi-implicit Euler `apply_delta`: compute 82-D local residual from `(s_prev, s_next)`.
+
+        Velocity residuals live in SE(2)/SO(3)-invariant frames (heading frame for linear velocity,
+        body-local frame for angular velocity). Position and orientation residuals capture only the
+        post-Euler correction beyond `dt * v_next` / `dt * w_b_next`, so zero output corresponds to
+        first-order constant-velocity rigid-body + joint kinematics extrapolation.
+        """
         lead_shape = s_prev.shape[:-1]
         sp = s_prev.reshape(-1, SDIM)
         sn = s_next.reshape(-1, SDIM)
@@ -456,27 +463,39 @@ class SugarHOITask:
         ) = SugarHOITask.unpack_state(sn)
 
         R_h_inv = heading_inv_rotmat(q0)
-        dp_h = mat_vec(R_h_inv, p1 - p0)
-        dtheta = quat_to_axis_angle(quat_mul(quat_conj(q0), q1))
-        dq = j1 - j0
+        R_r0 = quat_to_rotmat(q0)
+        R_o0 = quat_to_rotmat(oq0)
+
         dv_h = mat_vec(R_h_inv, v1 - v0)
-        dw_h = mat_vec(R_h_inv, w1 - w0)
+        w_r_b0 = mat_t_vec(R_r0, w0)
+        w_r_b1 = mat_t_vec(R_r0, w1)
+        dw_b = w_r_b1 - w_r_b0
         dqd = jd1 - jd0
 
-        dobj_p_h = mat_vec(R_h_inv, op1 - op0)
-        dobj_theta = quat_to_axis_angle(quat_mul(quat_conj(oq0), oq1))
         dobj_v_h = mat_vec(R_h_inv, ov1 - ov0)
-        dobj_w_h = mat_vec(R_h_inv, ow1 - ow0)
+        w_o_b0 = mat_t_vec(R_o0, ow0)
+        w_o_b1 = mat_t_vec(R_o0, ow1)
+        dobj_w_b = w_o_b1 - w_o_b0
+
+        dp_h = mat_vec(R_h_inv, p1 - p0 - dt * v1)
+        dtheta_b = quat_to_axis_angle(quat_mul(quat_conj(q0), q1)) - dt * w_r_b1
+        dq = j1 - j0 - dt * jd1
+
+        dobj_p_h = mat_vec(R_h_inv, op1 - op0 - dt * ov1)
+        dobj_theta_b = quat_to_axis_angle(quat_mul(quat_conj(oq0), oq1)) - dt * w_o_b1
 
         delta = torch.cat(
-            [dp_h, dtheta, dq, dv_h, dw_h, dqd, dobj_p_h, dobj_theta, dobj_v_h, dobj_w_h],
+            [dp_h, dtheta_b, dq, dv_h, dw_b, dqd, dobj_p_h, dobj_theta_b, dobj_v_h, dobj_w_b],
             dim=-1,
         )
         return delta.reshape(*lead_shape, DELTA_DIM)
 
     @staticmethod
-    def apply_delta(s_flat: Tensor, delta: Tensor) -> Tensor:
-        """Integrate 82-D local state delta into next 84-D joint world state."""
+    def apply_delta(s_flat: Tensor, delta: Tensor, dt: float = 0.02) -> Tensor:
+        """Semi-implicit Euler integration of 82-D local residual into next 84-D joint world state."""
+        lead_shape = s_flat.shape[:-1]
+        sf = s_flat.reshape(-1, SDIM)
+        df = delta.reshape(-1, DELTA_DIM)
         (
             root_pos,
             root_quat,
@@ -488,35 +507,41 @@ class SugarHOITask:
             obj_quat,
             obj_v,
             obj_w,
-        ) = SugarHOITask.unpack_state(s_flat)
+        ) = SugarHOITask.unpack_state(sf)
 
         R_h = heading_rotmat(root_quat)
+        R_r0 = quat_to_rotmat(root_quat)
+        R_o0 = quat_to_rotmat(obj_quat)
 
-        dp_h = delta[..., 0:3]
-        dtheta = delta[..., 3:6]
-        dq = delta[..., 6:35]
-        dv_h = delta[..., 35:38]
-        dw_h = delta[..., 38:41]
-        dqd = delta[..., 41:70]
+        dp_h = df[:, 0:3]
+        dtheta_b = df[:, 3:6]
+        dq = df[:, 6:35]
+        dv_h = df[:, 35:38]
+        dw_b = df[:, 38:41]
+        dqd = df[:, 41:70]
 
-        dobj_p_h = delta[..., 70:73]
-        dobj_theta = delta[..., 73:76]
-        dobj_v_h = delta[..., 76:79]
-        dobj_w_h = delta[..., 79:82]
+        dobj_p_h = df[:, 70:73]
+        dobj_theta_b = df[:, 73:76]
+        dobj_v_h = df[:, 76:79]
+        dobj_w_b = df[:, 79:82]
 
-        next_root_pos = root_pos + mat_vec(R_h, dp_h)
-        next_root_quat = quat_normalize(quat_mul(root_quat, axis_angle_to_quat(dtheta)))
-        next_q = q + dq
         next_root_v = root_v + mat_vec(R_h, dv_h)
-        next_root_w = root_w + mat_vec(R_h, dw_h)
+        w_r_b1 = mat_t_vec(R_r0, root_w) + dw_b
+        next_root_w = mat_vec(R_r0, w_r_b1)
         next_qd = qd + dqd
 
-        next_obj_pos = obj_pos + mat_vec(R_h, dobj_p_h)
-        next_obj_quat = quat_normalize(quat_mul(obj_quat, axis_angle_to_quat(dobj_theta)))
         next_obj_v = obj_v + mat_vec(R_h, dobj_v_h)
-        next_obj_w = obj_w + mat_vec(R_h, dobj_w_h)
+        w_o_b1 = mat_t_vec(R_o0, obj_w) + dobj_w_b
+        next_obj_w = mat_vec(R_o0, w_o_b1)
 
-        return SugarHOITask.pack_state(
+        next_root_pos = root_pos + dt * next_root_v + mat_vec(R_h, dp_h)
+        next_root_quat = quat_normalize(quat_mul(root_quat, axis_angle_to_quat(dt * w_r_b1 + dtheta_b)))
+        next_q = q + dt * next_qd + dq
+
+        next_obj_pos = obj_pos + dt * next_obj_v + mat_vec(R_h, dobj_p_h)
+        next_obj_quat = quat_normalize(quat_mul(obj_quat, axis_angle_to_quat(dt * w_o_b1 + dobj_theta_b)))
+
+        out = SugarHOITask.pack_state(
             next_root_pos,
             next_root_quat,
             next_q,
@@ -528,6 +553,97 @@ class SugarHOITask:
             next_obj_v,
             next_obj_w,
         )
+        return out.reshape(*lead_shape, SDIM)
+
+    @staticmethod
+    def compute_state_error(s_pred: Tensor, s_true: Tensor) -> Tensor:
+        """Compute 82-D SE(2)-invariant local-frame state error `e(s_pred, s_true)`.
+
+        When evaluated as `compute_state_error(s_next, s_prev)` on real rollouts, this yields the
+        nominal per-step change vector whose per-dimension standard deviation `sigma_nom` normalizes
+        the dimensionless world-model state MSE loss.
+        """
+        lead_shape = s_true.shape[:-1]
+        sp = s_pred.reshape(-1, SDIM)
+        st = s_true.reshape(-1, SDIM)
+        (
+            p_hat, q_hat_rot, j_hat, v_hat, w_hat, jd_hat,
+            op_hat, oq_hat, ov_hat, ow_hat,
+        ) = SugarHOITask.unpack_state(sp)
+        (
+            p_gt, q_gt_rot, j_gt, v_gt, w_gt, jd_gt,
+            op_gt, oq_gt, ov_gt, ow_gt,
+        ) = SugarHOITask.unpack_state(st)
+
+        R_h_inv = heading_inv_rotmat(q_gt_rot)
+        R_r_gt = quat_to_rotmat(q_gt_rot)
+        R_o_gt = quat_to_rotmat(oq_gt)
+
+        err_p = mat_vec(R_h_inv, p_hat - p_gt)
+        err_rot = quat_to_axis_angle(quat_mul(quat_conj(q_gt_rot), q_hat_rot))
+        err_j = j_hat - j_gt
+        err_v = mat_vec(R_h_inv, v_hat - v_gt)
+        err_w = mat_t_vec(R_r_gt, w_hat - w_gt)
+        err_jd = jd_hat - jd_gt
+
+        err_op = mat_vec(R_h_inv, op_hat - op_gt)
+        err_orot = quat_to_axis_angle(quat_mul(quat_conj(oq_gt), oq_hat))
+        err_ov = mat_vec(R_h_inv, ov_hat - ov_gt)
+        err_ow = mat_t_vec(R_o_gt, ow_hat - ow_gt)
+
+        err = torch.cat(
+            [err_p, err_rot, err_j, err_v, err_w, err_jd, err_op, err_orot, err_ov, err_ow],
+            dim=-1,
+        )
+        return err.reshape(*lead_shape, DELTA_DIM)
+
+    @staticmethod
+    def world_model_normalized_state_loss(
+        s_pred: Tensor,
+        s_true: Tensor,
+        nom_std: Tensor,
+        mask: Tensor | None = None,
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Dimensionless MSE state loss `mean((e(s_pred, s_true) / sigma_nom)^2)` with mask isolation."""
+        if mask is not None:
+            valid = (mask > 0.5).unsqueeze(-1)
+            s_pred_safe = torch.where(valid, s_pred, s_true.detach())
+        else:
+            s_pred_safe = s_pred
+
+        err = SugarHOITask.compute_state_error(s_pred_safe, s_true)
+        scale = nom_std.detach().clamp_min(1e-3).view(*([1] * (err.ndim - 1)), DELTA_DIM)
+        sq = (err / scale) ** 2
+
+        per_sample_rob = sq[..., :ROBOT_DELTA_DIM].mean(dim=-1)
+        per_sample_obj = sq[..., ROBOT_DELTA_DIM:].mean(dim=-1)
+        per_sample_all = sq.mean(dim=-1)
+
+        p_err = (s_pred_safe[..., 0:3] - s_true[..., 0:3]).detach().norm(dim=-1) * 1000.0
+        op_err = (s_pred_safe[..., 71:74] - s_true[..., 71:74]).detach().norm(dim=-1) * 1000.0
+
+        if mask is not None:
+            m_f = mask.to(dtype=sq.dtype)
+            denom = m_f.sum().clamp_min(1.0)
+            total = (per_sample_all * m_f).sum() / denom
+            loss_rob = (per_sample_rob.detach() * m_f).sum() / denom
+            loss_obj = (per_sample_obj.detach() * m_f).sum() / denom
+            pos_mm = (p_err * m_f).sum() / denom
+            obj_mm = (op_err * m_f).sum() / denom
+        else:
+            total = per_sample_all.mean()
+            loss_rob = per_sample_rob.detach().mean()
+            loss_obj = per_sample_obj.detach().mean()
+            pos_mm = p_err.mean()
+            obj_mm = op_err.mean()
+
+        metrics = {
+            "wm/loss_robot": loss_rob,
+            "wm/loss_obj": loss_obj,
+            "wm/pos_err_mm": pos_mm,
+            "wm/obj_err_mm": obj_mm,
+        }
+        return total, metrics
 
     @staticmethod
     def world_model_state_loss(
@@ -1199,3 +1315,69 @@ class SugarHOITask:
             "curr_feet_gnd": curr_feet_gnd,
         }
         return step_reward, p_term, info
+
+    def compute_termination_features(
+        self,
+        s_next: Tensor,
+        ref_cur: RefFrame,
+        fk_next: FKResult | None = None,
+        obj_rotmat_w: Tensor | None = None,
+    ) -> Tensor:
+        """Compute 9-D analytical geometric termination features for `JointWorldModel.term_head`.
+
+        Layout: `[d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]`,
+        matching all 5 criteria in SUGAR's `BaseTerminationsCfg`.
+        """
+        if fk_next is None:
+            fk_next = self.run_fk(s_next, with_quat=False, with_anchor_quat=False)
+        obj_pos_w = s_next[:, 71:74]
+        R_obj_w = (
+            obj_rotmat_w
+            if obj_rotmat_w is not None
+            else quat_to_rotmat(quat_normalize(s_next[:, 74:78]))
+        )
+
+        ref_anc_pos = ref_cur.body_pos_w[:, self.anchor_idx]
+        ref_anc_quat = ref_cur.body_quat_w[:, self.anchor_idx]
+        R_ref_obj_w = (
+            ref_cur.obj_rotmat_w
+            if ref_cur.obj_rotmat_w is not None
+            else quat_to_rotmat(ref_cur.obj_quat_w)
+        )
+        body_pos_rel_w, _ = self._compute_relative_ref_bodies_mat(fk_next, ref_cur)
+
+        d_anc_pos = torch.sqrt(((ref_anc_pos - fk_next.anchor_pos_w) ** 2).sum(dim=-1, keepdim=True) + 1e-10)
+        if ref_cur.anc_pg_z_ref is not None:
+            pg_ref_z = ref_cur.anc_pg_z_ref
+        else:
+            q_anc_n = quat_normalize(ref_anc_quat)
+            pg_ref_z = 2.0 * (q_anc_n[:, 1] ** 2 + q_anc_n[:, 2] ** 2) - 1.0
+        pg_rob_z = -fk_next.anchor_rotmat_w[:, 2, 2]
+        d_anc_ori = torch.sqrt((pg_ref_z - pg_rob_z) ** 2 + 1e-10).unsqueeze(-1)
+
+        ee_err = torch.sqrt(
+            ((body_pos_rel_w[:, self.ee_indices] - fk_next.tracked_pos_w[:, self.ee_indices]) ** 2).sum(dim=-1)
+            + 1e-10
+        )  # (B, 4)
+
+        d_obj_pos = torch.sqrt(((ref_cur.obj_pos_w - obj_pos_w) ** 2).sum(dim=-1, keepdim=True) + 1e-10)
+        d_obj_ori = rotmat_error_magnitude(R_ref_obj_w, R_obj_w).unsqueeze(-1)
+        ref_anc_z = ref_anc_pos[:, 2:3]
+
+        return torch.cat([d_anc_pos, d_anc_ori, ee_err, d_obj_pos, d_obj_ori, ref_anc_z], dim=-1)
+
+    def compute_hard_termination(
+        self,
+        s_next: Tensor,
+        ref_cur: RefFrame,
+        fk_next: FKResult | None = None,
+        obj_rotmat_w: Tensor | None = None,
+    ) -> Tensor:
+        """Exact boolean reproduction of SUGAR's 5 `BaseTerminationsCfg` failure checks."""
+        tf = self.compute_termination_features(s_next, ref_cur, fk_next=fk_next, obj_rotmat_w=obj_rotmat_w)
+        bad_anc_pos = tf[:, 0] > 0.30
+        bad_anc_ori = tf[:, 1] > 0.80
+        bad_ee = (tf[:, 2:6] > 0.30).any(dim=-1)
+        bad_obj_pos = tf[:, 6] > 0.30
+        bad_obj_ori = tf[:, 7] > 0.80
+        return bad_anc_pos | bad_anc_ori | bad_ee | bad_obj_pos | bad_obj_ori

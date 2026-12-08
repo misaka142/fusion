@@ -22,13 +22,17 @@ from .hoi_task import CONTACT_DIM, HISTORY_LEN, SDIM, XI_DIM
 
 @dataclass
 class WMSequenceBatch:
-    """Contiguous unbroken transition windows of length `k <= seq_len` for `JointWorldModel` training."""
+    """Transition windows of length `k <= seq_len` with terminal-step inclusion & post-reset masking."""
 
     s_init: Tensor              # (B, 84)
     actions: Tensor             # (B, k, 29)
-    next_states: Tensor         # (B, k, 84)
+    next_states: Tensor         # (B, k, 84)  (pre-reset state on terminal steps; masked slots sanitized)
     contacts: Tensor            # (B, k, 5) float in [0, 1]
     xi: Tensor                  # (B, 37)
+    motion_ids: Tensor          # (B, k) long
+    time_steps: Tensor          # (B, k) long
+    terminated: Tensor          # (B, k) float in {0.0, 1.0}
+    mask: Tensor                # (B, k) float in {0.0, 1.0}
 
 
 @dataclass
@@ -77,6 +81,10 @@ class HOIReplayBuffer:
         self.time_steps = torch.zeros((capacity, num_envs), dtype=torch.int32, device=self.device)
         self.ep_ids = torch.full((capacity, num_envs), -1, dtype=torch.int64, device=self.device)
         self.valid_transitions = torch.zeros((capacity, num_envs), dtype=torch.bool, device=self.device)
+        self.terminated_buf = torch.zeros((capacity, num_envs), dtype=torch.bool, device=self.device)
+        self.timeout_buf = torch.zeros((capacity, num_envs), dtype=torch.bool, device=self.device)
+        self.pushed_buf = torch.zeros((capacity, num_envs), dtype=torch.bool, device=self.device)
+        self.supervisable_buf = torch.zeros((capacity, num_envs), dtype=torch.bool, device=self.device)
 
         self.env_xi = torch.zeros((num_envs, xi_dim), dtype=torch.float32, device=self.device)
 
@@ -105,13 +113,39 @@ class HOIReplayBuffer:
         ep_id: Tensor,
         valid_transition: Tensor | None = None,
         feet_air_time: Tensor | None = None,
+        terminated: Tensor | None = None,
+        timeout: Tensor | None = None,
+        pushed: Tensor | None = None,
     ) -> None:
         idx = self.ptr
         ep_i64 = ep_id.to(torch.int64)
-        if valid_transition is None:
-            valid_t = ep_i64 >= 0
+        ep_ok = ep_i64 >= 0
+
+        term_b = (
+            terminated.bool()
+            if terminated is not None
+            else torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        )
+        trunc_b = (
+            (timeout.bool() & ~term_b)
+            if timeout is not None
+            else torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        )
+        if pushed is not None:
+            push_b = pushed.bool()
+        elif valid_transition is not None and terminated is None and timeout is None:
+            # Backward compatibility: legacy `valid_transition=False` without term/timeout flags denotes a push/corrupt step
+            push_b = ~valid_transition.bool()
         else:
-            valid_t = valid_transition.bool() & (ep_i64 >= 0)
+            push_b = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+
+        finite_ok = torch.isfinite(state).all(dim=-1) & torch.isfinite(next_state).all(dim=-1)
+        # Terminal/timeout steps with pre-reset `next_state` ARE physically valid 1-step transitions for WM & term_head!
+        supervisable = ep_ok & (~push_b) & finite_ok
+        if valid_transition is not None and terminated is None and timeout is None:
+            supervisable = supervisable & valid_transition.bool()
+
+        continues = supervisable & (~(term_b | trunc_b))
 
         self.states[idx].copy_(state)
         self.actions[idx].copy_(action)
@@ -125,7 +159,11 @@ class HOIReplayBuffer:
         self.motion_ids[idx].copy_(motion_id.to(torch.int32))
         self.time_steps[idx].copy_(time_step.to(torch.int32))
         self.ep_ids[idx].copy_(ep_i64)
-        self.valid_transitions[idx].copy_(valid_t)
+        self.valid_transitions[idx].copy_(continues)
+        self.terminated_buf[idx].copy_(term_b)
+        self.timeout_buf[idx].copy_(trunc_b)
+        self.pushed_buf[idx].copy_(push_b)
+        self.supervisable_buf[idx].copy_(supervisable)
 
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
@@ -139,10 +177,13 @@ class HOIReplayBuffer:
 
     @torch.no_grad()
     def sample_wm_sequences(self, batch_size: int, seq_len: int = 8) -> WMSequenceBatch | None:
-        """Sample contiguous transitions without episode resets or push discontinuities.
+        """Sample transition windows that RETAIN terminal crash steps (eliminating survivorship bias).
 
-        If no full `seq_len` unbroken window exists yet, safely shrinks window length `eff_k >= 1`
-        rather than ever sampling across reset/push boundaries; returns `None` if zero valid steps exist.
+        A window may start at any supervisable step `t_0`. Within the `eff_k`-step window:
+        - A terminal (`terminated` or `timeout`) step `j` keeps `mask[:, j] = 1.0` so its pre-reset
+          `next_state` and `terminated` label supervise the world model and `term_head`.
+        - Post-termination / post-reset steps `j' > j` and any pushed steps receive `mask = 0.0`
+          and have their masked `next_states` sanitized to `s_init`.
         """
         if self.size < 1:
             return None
@@ -159,24 +200,14 @@ class HOIReplayBuffer:
             valid_pairs = self._cached_valid_pairs
             eff_k = self._cached_eff_k
         else:
-            ep_chrono = self.ep_ids[chrono]                     # (S, N)
-            vt_chrono = self.valid_transitions[chrono]          # (S, N)
-
+            sup_chrono = self.supervisable_buf[chrono]          # (S, N)
             max_k = min(seq_len, self.size)
             valid_pairs: Tensor | None = None
             eff_k = max_k
 
             for cand_k in range(max_k, 0, -1):
                 num_starts = self.size - cand_k + 1
-                ep_first = ep_chrono[:num_starts]
-                valid = (ep_first >= 0) & vt_chrono[:num_starts]
-                for offset in range(1, cand_k):
-                    valid = (
-                        valid
-                        & vt_chrono[offset : offset + num_starts]
-                        & (ep_chrono[offset : offset + num_starts] == ep_first)
-                    )
-                pairs = valid.nonzero(as_tuple=False)
+                pairs = sup_chrono[:num_starts].nonzero(as_tuple=False)
                 if pairs.shape[0] > 0:
                     valid_pairs = pairs
                     eff_k = cand_k
@@ -201,11 +232,32 @@ class HOIReplayBuffer:
         ring_idx = chrono[start_pos.unsqueeze(1) + offsets]     # (B, eff_k)
         env_exp = env_ids.unsqueeze(1).expand(-1, eff_k)        # (B, eff_k)
 
+        ep_seq = self.ep_ids[ring_idx, env_exp]                 # (B, eff_k)
+        sup_seq = self.supervisable_buf[ring_idx, env_exp]      # (B, eff_k)
+        cont_seq = self.valid_transitions[ring_idx, env_exp]    # (B, eff_k) = sup & ~(term | trunc)
+        term_seq = self.terminated_buf[ring_idx, env_exp]       # (B, eff_k)
+
+        mask_list = [sup_seq[:, 0]]
+        alive = sup_seq[:, 0]
+        for j in range(1, eff_k):
+            alive = alive & cont_seq[:, j - 1] & sup_seq[:, j] & (ep_seq[:, j] == ep_seq[:, 0])
+            mask_list.append(alive)
+        mask_bool = torch.stack(mask_list, dim=1)               # (B, eff_k)
+        mask = mask_bool.float()
+
         s_init = self.states[ring_idx[:, 0], env_ids]
-        actions = self.actions[ring_idx, env_exp]
-        next_states = self.next_states[ring_idx, env_exp]
-        contacts = self.contacts[ring_idx, env_exp].float()
+        raw_actions = self.actions[ring_idx, env_exp]
+        raw_next_states = self.next_states[ring_idx, env_exp]
+        raw_contacts = self.contacts[ring_idx, env_exp].float()
+        motion_ids = self.motion_ids[ring_idx, env_exp].long()
+        time_steps = self.time_steps[ring_idx, env_exp].long()
         xi = self.env_xi[env_ids]
+
+        m_col = mask_bool.unsqueeze(-1)
+        actions = torch.where(m_col, raw_actions, torch.zeros_like(raw_actions))
+        next_states = torch.where(m_col, raw_next_states, s_init.unsqueeze(1).expand_as(raw_next_states))
+        contacts = torch.where(m_col, raw_contacts, torch.zeros_like(raw_contacts))
+        terminated = torch.where(mask_bool, term_seq.float(), torch.zeros_like(mask))
 
         return WMSequenceBatch(
             s_init=s_init,
@@ -213,32 +265,45 @@ class HOIReplayBuffer:
             next_states=next_states,
             contacts=contacts,
             xi=xi,
+            motion_ids=motion_ids,
+            time_steps=time_steps,
+            terminated=terminated,
+            mask=mask,
         )
 
     @torch.no_grad()
     def sample_imagination_starts(
         self, batch_size: int, need_history: bool = False, frontier_frac: float = 0.0
     ) -> ImaginationStartBatch:
-        """Sample valid starting states (plus 5-frame history for Tracker) for 32-step imagination."""
+        """Sample valid non-terminal starting states (plus 5-frame history for Tracker) for 32-step imagination."""
         if self.size < 1:
             raise RuntimeError("Replay buffer is empty.")
 
         chrono = self._chronological_indices()                  # (S,)
         S = chrono.shape[0]
-        if 0.0 < frontier_frac < 1.0 and batch_size >= 4:
-            b_front = max(1, min(batch_size - 1, int(round(batch_size * frontier_frac))))
-            b_uni = batch_size - b_front
-            pos_u = torch.randint(0, S, (b_uni,), device=self.device)
-            env_u = torch.randint(0, self.num_envs, (b_uni,), device=self.device)
+        valid_grid = (
+            (self.ep_ids[chrono] >= 0)
+            & (~self.terminated_buf[chrono])
+            & torch.isfinite(self.states[chrono]).all(dim=-1)
+        )
+        valid_Starts = valid_grid.nonzero(as_tuple=False)
 
-            cand_n = max(b_front * 4, 64)
-            cand_pos = torch.randint(0, S, (cand_n,), device=self.device)
-            cand_env = torch.randint(0, self.num_envs, (cand_n,), device=self.device)
-            cand_ts = self.time_steps[chrono[cand_pos], cand_env]
-            _, top_idx = torch.topk(cand_ts, k=b_front)
+        if valid_Starts.shape[0] > 0:
+            n_val = valid_Starts.shape[0]
+            if 0.0 < frontier_frac < 1.0 and batch_size >= 4:
+                b_front = max(1, min(batch_size - 1, int(round(batch_size * frontier_frac))))
+                b_uni = batch_size - b_front
+                pick_u = valid_Starts[torch.randint(0, n_val, (b_uni,), device=self.device)]
 
-            pos_idx = torch.cat([pos_u, cand_pos[top_idx]], dim=0)
-            env_ids = torch.cat([env_u, cand_env[top_idx]], dim=0)
+                cand_n = max(b_front * 4, 64)
+                cand_pairs = valid_Starts[torch.randint(0, n_val, (cand_n,), device=self.device)]
+                cand_ts = self.time_steps[chrono[cand_pairs[:, 0]], cand_pairs[:, 1]]
+                _, top_idx = torch.topk(cand_ts, k=b_front)
+                chosen = torch.cat([pick_u, cand_pairs[top_idx]], dim=0)
+            else:
+                chosen = valid_Starts[torch.randint(0, n_val, (batch_size,), device=self.device)]
+            pos_idx = chosen[:, 0]
+            env_ids = chosen[:, 1]
         else:
             pos_idx = torch.randint(0, S, (batch_size,), device=self.device)
             env_ids = torch.randint(0, self.num_envs, (batch_size,), device=self.device)

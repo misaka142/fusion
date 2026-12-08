@@ -37,7 +37,12 @@ from .hoi_task import (
     TrackerHistoryState,
     resolve_task_profile,
 )
-from .networks import JointWorldModel, SuperMimicCritic, SuperMimicPolicy
+from .networks import (
+    EncDecSuperMimicPolicy,
+    JointWorldModel,
+    SuperMimicCritic,
+    SuperMimicPolicy,
+)
 from .replay import HOIReplayBuffer
 from .rotations import quat_to_rotmat
 from .urdf_kinematics import FKResult
@@ -45,64 +50,73 @@ from .urdf_kinematics import FKResult
 
 @dataclass
 class SuperMimicTrainCfg:
-    """Hyperparameters for SuperMimic x SUGAR training (PyTorch 2.7 compatible)."""
+    """Hyperparameters for SuperMimic x SUGAR v3 training (PyTorch 2.7 compatible)."""
 
     stage: str = "auto"                              # "auto" | "refiner" | "tracker"
     steps_per_env: int = 24                          # Matches SUGAR num_steps_per_env=24 for 1:1 iteration parity
     replay_capacity: int = 256                       # Ring buffer length per env on GPU (256 * 2048 ~= 524k steps)
     collect_det_frac: float = 0.25                   # First 25% envs run deterministic actions (protects init_pool)
 
-    # World model settings
-    wm_hidden_dims: tuple[int, ...] = (1024, 1024, 1024)
+    # World model settings (semi-implicit Euler + zero-init residual + learned term_head)
+    wm_hidden_dims: tuple[int, ...] = (2048, 2048, 2048)
     wm_seq_len: int = 8                              # Autoregressive unroll horizon k for world model training
     wm_updates_per_iter: int = 16
     wm_batch_size: int = 2048
     wm_lr: float = 1e-3
     wm_contact_loss_weight: float = 0.5
-    wm_obj_loss_weight: float = 1.5
+    wm_term_loss_weight: float = 1.0
+    wm_obj_loss_weight: float = 1.5                  # Retained for legacy Huber loss helper compatibility
+    freeze_wm_norm_iters: int = 1000                 # Freeze WM running stats after N iterations (<=0 disables freeze)
+    use_learned_termination: bool = True             # Use learned `term_head` probability during BPTT imagination
+    init_wm_from_teacher: bool = True                # Warm-start Stage 3 Tracker WM from Stage 1 Refiner checkpoint
     wm_warmup_iters: int = 8                         # Fit WM & Critic (and pure BC if Tracker) before enabling BPTT
 
-    # Policy BPTT & decoupled exploration settings
-    policy_hidden_dims: tuple[int, ...] = (512, 256, 128)
-    use_ref_residual: bool = True
-    legs_use_residual: bool = True                   # Apply smooth q_ref feed-forward baseline across all 29 joints
+    # Policy BPTT & paper-scale dual-stream (`MotionEncoder + Decoder`) settings
+    policy_arch: str = "enc_dec"                     # "enc_dec" (paper dual-stream) | "mlp" (legacy v2 single-trunk)
+    actor_latent_dim: int = 32
+    actor_hidden_dims: tuple[int, ...] = (2048, 1024, 512, 256)
+    policy_hidden_dims: tuple[int, ...] = (512, 256, 128)  # Used when `policy_arch == "mlp"`
+    use_ref_residual: bool = False                   # Unshackle policy from q_ref feed-forward residual by default
+    legs_use_residual: bool = False                  # Keep leg balance completely free of reference joint bias
     init_noise_std: float = 0.20
     leg_explore_std_init: float = 0.12
     arm_explore_std_init: float = 0.30
     explore_std_scale: float = 1.0                   # Global multiplier (<1.0 for low-noise fine-tuning)
     explore_std_final_scale: float = 0.25
     imagination_horizon: int = 32                    # H=32 step differentiable imagination rollout
+    imag_microbatches: int = 1                       # Split `policy_batch_size` into M microbatches for VRAM budget
     policy_updates_per_iter: int = 8
     policy_batch_size: int = 2048
     frontier_sample_frac: float = 0.40               # 40% imagination starts prioritize highest reached trajectory steps
-    residual_rate_weight: float = 0.22               # Smoothness penalty on 1st-order residual rate (dampens oscillation)
-    residual_jerk_weight: float = 0.25               # 2nd-order residual jerk penalty (suppresses high-freq chatter)
+    residual_rate_weight: float = 0.05               # Mild 1st-order action smoothness weight
+    residual_jerk_weight: float = 0.05               # Mild 2nd-order action jerk smoothness weight
     torso_sway_weight: float = 0.0                   # Extra local roll/pitch sway penalty in BPTT imagination
     stand_still_weight: float = 0.0                  # Anti-tiptoe foot-grounding & zero-vel stance penalty during static refs
     flat_feet_weight: float = 0.0                    # Stance foot sole roll/pitch alignment penalty against reference
     action_delay_prob: float = 0.0                   # Per-rollout prob of 1-step (20ms) causal action delay in Tracker BPTT
     action_delay2_prob: float = 0.0                  # Per-rollout prob of 2-step (40ms) causal action delay in Tracker BPTT
-    cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier (e.g. 2.5 for Generator robustness)
+    cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier
     policy_lr: float = 3e-4
     lr_min_scale: float = 0.15                       # Cosine LR decay floor multiplier
-    bptt_grad_decay: float = 0.98                    # Mild state Jacobian damping across 32 steps for stability
-    grad_value_clip: float = 0.10                    # Per-element BPTT gradient clamp before global norm clip
+    bptt_grad_decay: float = 1.0                     # Full unattenuated gradient flow across H=32 semi-implicit Euler steps
+    grad_value_clip: float = 0.10                    # Per-element safety clamp applied AFTER global grad-norm clip
     entropy_coef: float = 0.0
-    value_clip_range: tuple[float, float] = (-25.0, 15.0)  # Protects long BPTT runs from OOD critic spikes
+    value_clip_range: tuple[float, float] = (-50.0, 50.0)  # Wide safety bound against extreme critic spikes
 
-    # Critic TD(lambda) settings
+    # On-manifold imagination TD(lambda) Critic settings (SuperMimic Eq. 3)
+    on_manifold_critic: bool = True                  # Train Critic on imagined lambda-returns matching Actor manifold
     critic_hidden_dims: tuple[int, ...] = (512, 256, 128)
     critic_heads: int = 2
-    critic_epochs: int = 4
+    critic_epochs: int = 2
     critic_minibatches: int = 4
     critic_lr: float = 5e-4
     gamma: float = 0.99
     lam: float = 0.95
 
-    # Stage 2 Tracker Teacher-BC distillation settings (replaces BCPPO)
+    # Stage 3 Tracker Teacher-BC distillation settings (anneals completely to 0.0)
     bc_init_coef: float = 1.0
-    bc_min_coef: float = 0.05
-    bc_anneal_iters: int = 3500                      # Reaches bc_min_coef at 70% of standard 5001-iter run
+    bc_min_coef: float = 0.0
+    bc_anneal_iters: int = 3500                      # Reaches bc_min_coef=0.0 at 70% of standard 5001-iter run
 
     # Checkpointing & logging
     max_grad_norm: float = 1.0
@@ -143,7 +157,7 @@ def _strip_compiled_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
 
 
 def _compat_policy_state_dict(
-    state_dict: dict[str, Any], policy: SuperMimicPolicy | None = None
+    state_dict: dict[str, Any], policy: nn.Module | None = None
 ) -> dict[str, Any]:
     """Normalize policy checkpoint keys while preserving or backfilling `residual_mask`."""
     sd = _strip_compiled_prefix(state_dict)
@@ -154,25 +168,44 @@ def _compat_policy_state_dict(
 
 def load_supermimic_policy(
     ckpt_path: str | Path, device: torch.device | str = "cuda"
-) -> SuperMimicPolicy:
-    """Load a self-contained `SuperMimicPolicy` from a saved `.pt` checkpoint for inference or Teacher BC."""
+) -> SuperMimicPolicy | EncDecSuperMimicPolicy:
+    """Load a self-contained v2 (`SuperMimicPolicy`) or v3 (`EncDecSuperMimicPolicy`) checkpoint."""
     payload = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     if not isinstance(payload, dict) or "policy_state_dict" not in payload:
         raise ValueError(
             f"Checkpoint '{ckpt_path}' is not a SuperMimic checkpoint (missing 'policy_state_dict')."
         )
-    raw_sd = payload["policy_state_dict"]
-    has_mask = any(k.endswith("residual_mask") for k in raw_sd)
+    clean_sd = _strip_compiled_prefix(payload["policy_state_dict"])
+    inferred_arch = "enc_dec" if any(k.startswith("encoder.") for k in clean_sd) else "mlp"
+    arch = str(payload.get("policy_arch", inferred_arch)).lower()
+    has_mask = any(k.endswith("residual_mask") for k in clean_sd)
     legs_res = bool(payload.get("legs_use_residual", not has_mask))
-    policy = SuperMimicPolicy(
-        obs_dim=int(payload["obs_dim"]),
-        action_dim=int(payload.get("action_dim", 29)),
-        hidden_dims=tuple(payload.get("hidden_dims", (512, 256, 128))),
-        use_ref_residual=bool(payload.get("use_ref_residual", True)),
-        joint_names=payload.get("joint_names"),
-        legs_use_residual=legs_res,
-    ).to(device)
-    policy.load_state_dict(_compat_policy_state_dict(raw_sd, policy), strict=True)
+
+    if arch == "enc_dec":
+        enc_dims = tuple(payload.get("enc_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256))))
+        dec_dims = tuple(payload.get("dec_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256))))
+        policy: SuperMimicPolicy | EncDecSuperMimicPolicy = EncDecSuperMimicPolicy(
+            obs_dim=int(payload["obs_dim"]),
+            action_dim=int(payload.get("action_dim", 29)),
+            goal_dim=payload.get("goal_dim"),
+            latent_dim=int(payload.get("latent_dim", 32)),
+            enc_hidden_dims=enc_dims,
+            dec_hidden_dims=dec_dims,
+            use_ref_residual=bool(payload.get("use_ref_residual", False)),
+            joint_names=payload.get("joint_names"),
+            legs_use_residual=legs_res,
+        ).to(device)
+    else:
+        policy = SuperMimicPolicy(
+            obs_dim=int(payload["obs_dim"]),
+            action_dim=int(payload.get("action_dim", 29)),
+            hidden_dims=tuple(payload.get("hidden_dims", (512, 256, 128))),
+            use_ref_residual=bool(payload.get("use_ref_residual", True)),
+            joint_names=payload.get("joint_names"),
+            legs_use_residual=legs_res,
+        ).to(device)
+
+    policy.load_state_dict(_compat_policy_state_dict(clean_sd, policy), strict=True)
     if "joint_names" in payload and payload["joint_names"] is not None:
         policy.joint_names = list(payload["joint_names"])
     policy.eval()
@@ -253,17 +286,35 @@ class SuperMimicTrainer:
 
         # Build World Model, Actor, Critic (retaining uncompiled references for clean attribute/checkpoint access)
         self._raw_world_model = JointWorldModel(hidden_dims=self.cfg.wm_hidden_dims).to(self.device)
-        self._raw_policy = SuperMimicPolicy(
-            obs_dim=policy_obs_dim,
-            action_dim=29,
-            hidden_dims=self.cfg.policy_hidden_dims,
-            default_joint_pos=self.fk.default_joint_pos,
-            action_scale=self.fk.action_scale,
-            use_ref_residual=self.cfg.use_ref_residual,
-            joint_names=self.fk.env_joint_names,
-            legs_use_residual=self.cfg.legs_use_residual,
-            init_std=self.cfg.init_noise_std,
-        ).to(self.device)
+        pol_arch = str(self.cfg.policy_arch).lower()
+        if pol_arch == "enc_dec":
+            self._raw_policy: SuperMimicPolicy | EncDecSuperMimicPolicy = EncDecSuperMimicPolicy(
+                obs_dim=policy_obs_dim,
+                action_dim=29,
+                latent_dim=self.cfg.actor_latent_dim,
+                enc_hidden_dims=self.cfg.actor_hidden_dims,
+                dec_hidden_dims=self.cfg.actor_hidden_dims,
+                default_joint_pos=self.fk.default_joint_pos,
+                action_scale=self.fk.action_scale,
+                use_ref_residual=self.cfg.use_ref_residual,
+                joint_names=self.fk.env_joint_names,
+                legs_use_residual=self.cfg.legs_use_residual,
+                init_std=self.cfg.init_noise_std,
+            ).to(self.device)
+        elif pol_arch == "mlp":
+            self._raw_policy = SuperMimicPolicy(
+                obs_dim=policy_obs_dim,
+                action_dim=29,
+                hidden_dims=self.cfg.policy_hidden_dims,
+                default_joint_pos=self.fk.default_joint_pos,
+                action_scale=self.fk.action_scale,
+                use_ref_residual=self.cfg.use_ref_residual,
+                joint_names=self.fk.env_joint_names,
+                legs_use_residual=self.cfg.legs_use_residual,
+                init_std=self.cfg.init_noise_std,
+            ).to(self.device)
+        else:
+            raise ValueError(f"Unsupported policy_arch='{self.cfg.policy_arch}' (expected 'enc_dec' or 'mlp').")
         self._raw_critic = SuperMimicCritic(
             obs_dim=critic_obs_dim,
             hidden_dims=self.cfg.critic_hidden_dims,
@@ -285,11 +336,26 @@ class SuperMimicTrainer:
         self.policy: nn.Module = self._raw_policy
         self.critic: nn.Module = self._raw_critic
 
-        # Optional frozen Refiner Teacher for Stage 2 Tracker distillation
-        self.teacher_policy: SuperMimicPolicy | None = None
+        # Optional frozen Refiner Teacher (+ optional Stage 1 -> Stage 3 World Model warm-start)
+        self.teacher_policy: SuperMimicPolicy | EncDecSuperMimicPolicy | None = None
+        self.wm_warm_started_from_teacher: bool = False
         if self.stage == "tracker" and teacher_ckpt is not None:
             print(f"[SuperMimic Trainer] Loading frozen Refiner Teacher from: {teacher_ckpt}")
             self.teacher_policy = load_supermimic_policy(teacher_ckpt, device=self.device)
+            if self.cfg.init_wm_from_teacher:
+                try:
+                    t_payload = torch.load(str(teacher_ckpt), map_location=self.device, weights_only=False)
+                    if isinstance(t_payload, dict) and "world_model_state_dict" in t_payload:
+                        wm_sd = _strip_compiled_prefix(t_payload["world_model_state_dict"])
+                        self._raw_world_model.load_state_dict(wm_sd, strict=True)
+                        self._raw_world_model.set_normalizers_frozen(False)
+                        self.wm_warm_started_from_teacher = True
+                        print(f"[SuperMimic Trainer] Warm-started Stage 3 JointWorldModel from Teacher: {teacher_ckpt}")
+                except Exception as exc:
+                    print(
+                        f"[SuperMimic Trainer] INFO: Skipping Teacher WM warm-start (architecture mismatch vs legacy teacher: {exc}); "
+                        "training fresh v3 JointWorldModel."
+                    )
 
         self._wm_loss_fn = self._wm_window_loss_core
         self._img_step_fn = self._img_step_core
@@ -401,8 +467,15 @@ class SuperMimicTrainer:
         T = self.cfg.steps_per_env
         N = self.num_envs
         get_air_fn = getattr(self.bridge, "get_feet_air_time", None)
+        get_pre_s_fn = getattr(self.bridge, "get_pre_reset_state", None)
+        get_pre_c_fn = getattr(self.bridge, "get_pre_reset_contacts", None)
+        get_term_fn = getattr(self.bridge, "get_last_terminated", None)
         lengths = self.bridge.motion_ref.lengths
         explore_std_cur = self.current_explore_std(iteration, max_iterations)
+
+        if self.cfg.freeze_wm_norm_iters > 0 and iteration >= self.cfg.freeze_wm_norm_iters:
+            if not self._raw_world_model.normalizers_frozen:
+                self._raw_world_model.set_normalizers_frozen(True)
 
         critic_obs_buf = torch.empty((T, N, PRIVILEGED_OBS_DIM), dtype=torch.float32, device=self.device)
         rewards_buf = torch.empty((T, N), dtype=torch.float32, device=self.device)
@@ -427,8 +500,9 @@ class SuperMimicTrainer:
             feet_air = get_air_fn() if callable(get_air_fn) else None
 
             # Update running normalizers with fresh on-policy simulator observations
-            self._raw_policy.obs_rms.update(obs_pol)
-            v_pred = self.critic(obs_crit, update_rms=True, pessimistic=False)
+            self._raw_policy.update_obs_rms(obs_pol)
+            update_crit_here = (not self.cfg.on_manifold_critic) or (iteration < self.cfg.wm_warmup_iters)
+            v_pred = self.critic(obs_crit, update_rms=update_crit_here, pessimistic=False)
 
             # Mixed deterministic (first 25% init_pool protectors) + annealed leg/arm exploration
             act_det = self._raw_policy.forward_mean(obs_pol, update_rms=False)
@@ -444,28 +518,62 @@ class SuperMimicTrainer:
                 action = act_det
 
             _, sim_rew, dones, timeouts, pushed, extras = self.bridge.step(action)
-            s_post = self.bridge.get_joint_state()
-            contacts = self.bridge.get_ground_truth_contacts()
+            s_post = get_pre_s_fn() if callable(get_pre_s_fn) else self.bridge.get_joint_state()
+            contacts = get_pre_c_fn() if callable(get_pre_c_fn) else self.bridge.get_ground_truth_contacts()
+            if callable(get_term_fn):
+                terminated = get_term_fn()
+            else:
+                terminated = dones.bool() & (~timeouts.bool())
+
+            # Update WM input, residual (`sigma_out`) & nominal change (`sigma_nom`) stats ONCE per real step
+            if not self._raw_world_model.normalizers_frozen:
+                if callable(get_pre_s_fn):
+                    wm_norm_mask = ~pushed.bool()
+                else:
+                    # Fallback for legacy synthetic bridges without pre-reset capture
+                    wm_norm_mask = ~(dones.bool() | pushed.bool())
+                if int(wm_norm_mask.sum().item()) >= 2:
+                    self._raw_world_model.update_normalizers(
+                        self.task,
+                        s_pre[wm_norm_mask],
+                        s_post[wm_norm_mask],
+                        self.replay.env_xi[wm_norm_mask],
+                    )
 
             # Bootstrap timeout terminations using CURRENT step value `v_pred` (matching RSL-RL;
             # `next_obs_dict` for reset envs already belongs to the newly reset episode!)
             if timeouts.any():
                 sim_rew = sim_rew + self.cfg.gamma * v_pred * timeouts.float()
 
-            # Preserve true episode ID of `s_pre` for 5-frame history, while marking broken transitions
-            valid_trans = ~(dones | pushed)
-            self.replay.add(
-                state=s_pre,
-                action=action,
-                prev_action=prev_act,
-                next_state=s_post,
-                contact=contacts,
-                motion_id=m_id,
-                time_step=t_step,
-                ep_id=self.env_ep_ids,
-                valid_transition=valid_trans,
-                feet_air_time=feet_air,
-            )
+            if callable(get_pre_s_fn):
+                self.replay.add(
+                    state=s_pre,
+                    action=action,
+                    prev_action=prev_act,
+                    next_state=s_post,
+                    contact=contacts,
+                    motion_id=m_id,
+                    time_step=t_step,
+                    ep_id=self.env_ep_ids,
+                    feet_air_time=feet_air,
+                    terminated=terminated,
+                    timeout=timeouts,
+                    pushed=pushed,
+                )
+            else:
+                valid_trans = ~(dones | pushed)
+                self.replay.add(
+                    state=s_pre,
+                    action=action,
+                    prev_action=prev_act,
+                    next_state=s_post,
+                    contact=contacts,
+                    motion_id=m_id,
+                    time_step=t_step,
+                    ep_id=self.env_ep_ids,
+                    valid_transition=valid_trans,
+                    feet_air_time=feet_air,
+                )
 
             # Advance episode IDs ONLY for environments that actually reset (`dones`), with zero GPU-CPU sync
             self._ep_step_counter += N
@@ -531,38 +639,100 @@ class SuperMimicTrainer:
         next_states: Tensor,
         contacts: Tensor,
         xi: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Pure-tensor multi-step world-model autoregressive rollout loss (compilable)."""
+        mask: Tensor | None = None,
+        terminated: Tensor | None = None,
+        ref_jpos: Tensor | None = None,
+        ref_jvel: Tensor | None = None,
+        ref_bpos: Tensor | None = None,
+        ref_bquat: Tensor | None = None,
+        ref_brot: Tensor | None = None,
+        ref_bv: Tensor | None = None,
+        ref_bw: Tensor | None = None,
+        ref_opos: Tensor | None = None,
+        ref_oquat: Tensor | None = None,
+        ref_orot: Tensor | None = None,
+        ref_ov: Tensor | None = None,
+        ref_ow: Tensor | None = None,
+        ref_contact: Tensor | None = None,
+        ref_anc_pg_z: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Pure-tensor multi-step semi-implicit Euler world-model loss (0 Dynamo graph breaks)."""
         eff_k = int(actions.shape[1])
         s_cur = s_init
+        nom_std = self._raw_world_model.nom_std()
         loss_state_sum = torch.zeros((), dtype=torch.float32, device=self.device)
         loss_contact_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        loss_term_sum = torch.zeros((), dtype=torch.float32, device=self.device)
         last_metrics: dict[str, Tensor] = {}
+        has_term_sup = (terminated is not None) and (ref_bpos is not None)
 
         for t in range(eff_k):
-            s_cur, c_logits = self._raw_world_model.step(
+            m_t = mask[:, t] if mask is not None else None
+            s_pred, c_logits = self._raw_world_model.step(
                 self.task,
                 s_cur,
                 actions[:, t],
                 xi,
                 update_rms=False,
             )
-            l_s, last_metrics = self.task.world_model_state_loss(
-                s_cur,
+            l_s, last_metrics = self.task.world_model_normalized_state_loss(
+                s_pred,
                 next_states[:, t],
-                self.joint_weights,
-                obj_loss_weight=self.cfg.wm_obj_loss_weight,
+                nom_std,
+                mask=m_t,
             )
-            l_c = F.binary_cross_entropy_with_logits(c_logits, contacts[:, t])
+            c_bce_raw = F.binary_cross_entropy_with_logits(c_logits, contacts[:, t], reduction="none").mean(dim=-1)
+            if m_t is not None:
+                m_denom = m_t.sum().clamp_min(1.0)
+                l_c = (c_bce_raw * m_t).sum() / m_denom
+            else:
+                l_c = c_bce_raw.mean()
+
+            if has_term_sup:
+                ref_t = RefFrame(
+                    joint_pos=ref_jpos[:, t],
+                    joint_vel=ref_jvel[:, t],
+                    body_pos_w=ref_bpos[:, t],
+                    body_quat_w=ref_bquat[:, t],
+                    body_lin_vel_w=ref_bv[:, t],
+                    body_ang_vel_w=ref_bw[:, t],
+                    obj_pos_w=ref_opos[:, t],
+                    obj_quat_w=ref_oquat[:, t],
+                    obj_lin_vel_w=ref_ov[:, t],
+                    obj_ang_vel_w=ref_ow[:, t],
+                    contact_label=ref_contact[:, t],
+                    body_rotmat_w=ref_brot[:, t] if ref_brot is not None else None,
+                    obj_rotmat_w=ref_orot[:, t] if ref_orot is not None else None,
+                    anc_pg_z_ref=ref_anc_pg_z[:, t] if ref_anc_pg_z is not None else None,
+                )
+                s_for_term = torch.where((m_t > 0.5).unsqueeze(-1), s_pred, s_init) if m_t is not None else s_pred
+                t_logit = self._raw_world_model.predict_termination_logit(self.task, s_for_term, ref_t)
+                t_bce_raw = F.binary_cross_entropy_with_logits(t_logit, terminated[:, t], reduction="none")
+                if m_t is not None:
+                    l_t = (t_bce_raw * m_t).sum() / m_t.sum().clamp_min(1.0)
+                else:
+                    l_t = t_bce_raw.mean()
+                loss_term_sum = loss_term_sum + l_t
+
             loss_state_sum = loss_state_sum + l_s
             loss_contact_sum = loss_contact_sum + l_c
+            if m_t is not None:
+                s_cur = torch.where((m_t > 0.5).unsqueeze(-1), s_pred, s_init)
+            else:
+                s_cur = s_pred
 
         denom_k = float(eff_k)
-        total_loss = (loss_state_sum + self.cfg.wm_contact_loss_weight * loss_contact_sum) / denom_k
+        total_loss = (
+            loss_state_sum
+            + self.cfg.wm_term_loss_weight * loss_term_sum
+            + self.cfg.wm_contact_loss_weight * loss_contact_sum
+        ) / denom_k
         c_avg = (loss_contact_sum / denom_k).detach()
+        t_avg = (loss_term_sum / denom_k).detach()
         return (
             total_loss,
             c_avg,
+            t_avg,
             last_metrics["wm/loss_robot"],
             last_metrics["wm/loss_obj"],
             last_metrics["wm/pos_err_mm"],
@@ -582,31 +752,79 @@ class SuperMimicTrainer:
             batch = self.replay.sample_wm_sequences(self.cfg.wm_batch_size, seq_len=k_req)
             if batch is None:
                 continue
-            eff_k = int(batch.actions.shape[1])
+            B_w, eff_k = int(batch.actions.shape[0]), int(batch.actions.shape[1])
+
             with torch.no_grad():
-                s_prev_seq = torch.cat([batch.s_init.unsqueeze(1), batch.next_states[:, :-1]], dim=1)
-                true_deltas = self.task.compute_state_delta(s_prev_seq, batch.next_states)
-                self._raw_world_model.delta_rms.update(true_deltas)
-                fk_init = self.task.run_fk(batch.s_init, with_quat=False, with_anchor_quat=False)
-                sf_init = self.task.state_features(batch.s_init, fk_res=fk_init)
-                self._raw_world_model.feat_rms.update(sf_init)
-                self._raw_world_model.xi_rms.update(batch.xi)
+                rc_flat = self.bridge.motion_ref.get_frame(
+                    batch.motion_ids.reshape(-1), batch.time_steps.reshape(-1)
+                )
+                ref_jpos = rc_flat.joint_pos.unflatten(0, (B_w, eff_k))
+                ref_jvel = rc_flat.joint_vel.unflatten(0, (B_w, eff_k))
+                ref_bpos = rc_flat.body_pos_w.unflatten(0, (B_w, eff_k))
+                ref_bquat = rc_flat.body_quat_w.unflatten(0, (B_w, eff_k))
+                ref_brot = (
+                    rc_flat.body_rotmat_w.unflatten(0, (B_w, eff_k))
+                    if rc_flat.body_rotmat_w is not None
+                    else None
+                )
+                ref_bv = rc_flat.body_lin_vel_w.unflatten(0, (B_w, eff_k))
+                ref_bw = rc_flat.body_ang_vel_w.unflatten(0, (B_w, eff_k))
+                ref_opos = rc_flat.obj_pos_w.unflatten(0, (B_w, eff_k))
+                ref_oquat = rc_flat.obj_quat_w.unflatten(0, (B_w, eff_k))
+                ref_orot = (
+                    rc_flat.obj_rotmat_w.unflatten(0, (B_w, eff_k))
+                    if rc_flat.obj_rotmat_w is not None
+                    else None
+                )
+                ref_ov = rc_flat.obj_lin_vel_w.unflatten(0, (B_w, eff_k))
+                ref_ow = rc_flat.obj_ang_vel_w.unflatten(0, (B_w, eff_k))
+                ref_contact = rc_flat.contact_label.unflatten(0, (B_w, eff_k))
+                ref_anc_pg_z = (
+                    rc_flat.anc_pg_z_ref.unflatten(0, (B_w, eff_k))
+                    if rc_flat.anc_pg_z_ref is not None
+                    else None
+                )
 
             loss_fn = self._wm_loss_fn if eff_k == k_req else self._wm_window_loss_core
-            total_loss, c_avg, l_rob, l_obj, pos_mm, obj_mm = loss_fn(
-                batch.s_init, batch.actions, batch.next_states, batch.contacts, batch.xi
+            total_loss, c_avg, t_avg, l_rob, l_obj, pos_mm, obj_mm = loss_fn(
+                batch.s_init,
+                batch.actions,
+                batch.next_states,
+                batch.contacts,
+                batch.xi,
+                batch.mask,
+                batch.terminated,
+                ref_jpos,
+                ref_jvel,
+                ref_bpos,
+                ref_bquat,
+                ref_brot,
+                ref_bv,
+                ref_bw,
+                ref_opos,
+                ref_oquat,
+                ref_orot,
+                ref_ov,
+                ref_ow,
+                ref_contact,
+                ref_anc_pg_z,
             )
 
             self.wm_opt.zero_grad(set_to_none=True)
             total_loss.backward()
             grad_norm = nn.utils.clip_grad_norm_(self._raw_world_model.parameters(), self.cfg.max_grad_norm)
             if torch.isfinite(grad_norm):
+                if self.cfg.grad_value_clip > 0.0:
+                    nn.utils.clip_grad_value_(self._raw_world_model.parameters(), self.cfg.grad_value_clip)
                 self.wm_opt.step()
+            else:
+                self.wm_opt.zero_grad(set_to_none=True)
 
             actual_updates += 1
             for key, val in (
                 ("wm/total_loss", total_loss.detach()),
                 ("wm/contact_bce", c_avg),
+                ("wm/term_bce", t_avg),
                 ("wm/loss_robot", l_rob),
                 ("wm/loss_obj", l_obj),
                 ("wm/pos_err_mm", pos_mm),
@@ -785,10 +1003,15 @@ class SuperMimicTrainer:
             obs_pol = self.task.build_tracker_obs(
                 s_cur, cmd_36, hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_cur
             )
+            with torch.no_grad():
+                obs_crit_cur = self.task.build_privileged_obs(
+                    s_cur.detach(), prev_a.detach(), ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur.detach()
+                )
         else:
             obs_pol = self.task.build_privileged_obs(
                 s_cur, prev_a, ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur
             )
+            obs_crit_cur = obs_pol.detach()
 
         a_mean, res_cur = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
         a_cur = a_mean
@@ -857,7 +1080,7 @@ class SuperMimicTrainer:
         )
         fk_next = self.task.run_fk(s_next, with_quat=False, with_anchor_quat=False)
 
-        r_step, p_term, r_info = self.task.compute_reward_and_termination(
+        r_step, p_term_analytic, r_info = self.task.compute_reward_and_termination(
             s_prev=s_cur,
             s_next=s_next,
             raw_action=a_cur,
@@ -871,6 +1094,13 @@ class SuperMimicTrainer:
             time_steps=t_cur,
             imagination_shaping=True,
         )
+        if self.cfg.use_learned_termination:
+            term_logit = self._raw_world_model.predict_termination_logit(
+                self.task, s_next, ref_cur, fk_next=fk_next
+            )
+            p_term = torch.sigmoid(term_logit)
+        else:
+            p_term = p_term_analytic
 
         if is_tracker:
             hist_next = self.task.advance_tracker_history(
@@ -885,8 +1115,12 @@ class SuperMimicTrainer:
             h_ang_n = h_q_n = h_qd_n = h_act_n = h_grav_n = None
 
         alpha = self.cfg.bptt_grad_decay
-        s_next_scaled = s_next * alpha + s_next.detach() * (1.0 - alpha)
-        fk_next_scaled = fk_next.scale_grad(alpha, anc_i)
+        if alpha < 1.0 - 1e-6:
+            s_next_scaled = s_next * alpha + s_next.detach() * (1.0 - alpha)
+            fk_next_scaled = fk_next.scale_grad(alpha, anc_i)
+        else:
+            s_next_scaled = s_next
+            fk_next_scaled = fk_next
 
         return (
             s_next,
@@ -914,7 +1148,84 @@ class SuperMimicTrainer:
             h_qd_n,
             h_act_n,
             h_grav_n,
+            obs_crit_cur,
         )
+
+    def _clip_and_step_opt(self, module: nn.Module, opt: torch.optim.Optimizer) -> Tensor:
+        """Direction-preserving gradient clip: global norm clip FIRST, non-finite fuse, value clamp SECOND."""
+        grad_norm = nn.utils.clip_grad_norm_(module.parameters(), self.cfg.max_grad_norm)
+        if torch.isfinite(grad_norm):
+            if self.cfg.grad_value_clip > 0.0:
+                nn.utils.clip_grad_value_(module.parameters(), self.cfg.grad_value_clip)
+            opt.step()
+        else:
+            opt.zero_grad(set_to_none=True)
+        return grad_norm
+
+    def _fit_critic_on_imagined_rollout(
+        self,
+        crit_obs_seq: Tensor,
+        obs_tail: Tensor,
+        rew_seq: Tensor,
+        p_term_seq: Tensor,
+        traj_done_seq: Tensor,
+        done_v_seq: Tensor,
+    ) -> Tensor:
+        """Train Critic on detached H-step imagined trajectory via SuperMimic Eq. 3 lambda-returns."""
+        H_steps, B_mb, _ = crit_obs_seq.shape
+        with torch.no_grad():
+            alive_mask = torch.ones((H_steps, B_mb), dtype=torch.bool, device=self.device)
+            cur_alive = torch.ones(B_mb, dtype=torch.bool, device=self.device)
+            for tau in range(H_steps):
+                alive_mask[tau] = cur_alive
+                cur_alive = cur_alive & (~traj_done_seq[tau])
+
+            valid_obs_for_rms = crit_obs_seq[alive_mask]
+            if valid_obs_for_rms.shape[0] >= 2:
+                self._raw_critic.obs_rms.update(valid_obs_for_rms)
+
+            v_all = self.critic(
+                crit_obs_seq.reshape(H_steps * B_mb, -1), update_rms=False, pessimistic=False
+            ).reshape(H_steps, B_mb)
+            v_tail = self.critic(obs_tail, update_rms=False, pessimistic=False)
+
+            lam_returns = torch.empty((H_steps, B_mb), dtype=torch.float32, device=self.device)
+            R_next = v_tail
+            gamma = self.cfg.gamma
+            lam = self.cfg.lam
+            for tau in range(H_steps - 1, -1, -1):
+                v_next = v_tail if tau == H_steps - 1 else v_all[tau + 1]
+                cont_target = (1.0 - lam) * v_next + lam * R_next
+                boot_target = torch.where(traj_done_seq[tau], done_v_seq[tau], cont_target)
+                R_cur = rew_seq[tau] + gamma * (1.0 - p_term_seq[tau]) * boot_target
+                lam_returns[tau] = R_cur
+                R_next = R_cur
+
+            obs_flat = crit_obs_seq[alive_mask]
+            ret_flat = lam_returns[alive_mask]
+
+        if obs_flat.shape[0] == 0:
+            return self._zero_scalar
+
+        self.critic.train()
+        total_n = obs_flat.shape[0]
+        mb_sz = max(64, total_n // max(1, self.cfg.critic_minibatches))
+        c_loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+        c_steps = 0
+        for _ in range(max(1, self.cfg.critic_epochs)):
+            perm = torch.randperm(total_n, device=self.device)
+            for s_i in range(0, total_n, mb_sz):
+                idx = perm[s_i : s_i + mb_sz]
+                preds = self._raw_critic.forward_all(obs_flat[idx], update_rms=False)
+                target = ret_flat[idx].unsqueeze(0).expand_as(preds)
+                loss_c = F.smooth_l1_loss(preds, target, beta=1.0)
+                self.critic_opt.zero_grad(set_to_none=True)
+                loss_c.backward()
+                self._clip_and_step_opt(self._raw_critic, self.critic_opt)
+                c_loss_sum = c_loss_sum + loss_c.detach()
+                c_steps += 1
+        self.critic.eval()
+        return c_loss_sum / float(max(1, c_steps))
 
     def update_policy(self, iteration: int) -> dict[str, float]:
         if self.replay.size < 2:
@@ -936,45 +1247,38 @@ class SuperMimicTrainer:
         K = self.bridge.motion_ref.future_frames
         v_min, v_max = self.cfg.value_clip_range
         has_slice_api = hasattr(self.bridge.motion_ref, "get_imagination_slice")
+        num_mb = max(1, int(self.cfg.imag_microbatches))
+        mb_batch_size = max(1, self.cfg.policy_batch_size // num_mb)
 
         ret_accum = torch.zeros((), dtype=torch.float32, device=self.device)
         bc_accum = torch.zeros((), dtype=torch.float32, device=self.device)
         surv_accum = torch.zeros((), dtype=torch.float32, device=self.device)
         obj_rew_accum = torch.zeros((), dtype=torch.float32, device=self.device)
         res_jerk_accum = torch.zeros((), dtype=torch.float32, device=self.device)
+        img_crit_loss_accum = torch.zeros((), dtype=torch.float32, device=self.device)
+        img_crit_updates = 0
 
         try:
             for _ in range(self.cfg.policy_updates_per_iter):
-                starts = self.replay.sample_imagination_starts(
-                    self.cfg.policy_batch_size,
-                    need_history=is_tracker,
-                    frontier_frac=self.cfg.frontier_sample_frac,
-                )
-                B = starts.states.shape[0]
-                s_cur = starts.states
-                prev_a = starts.prev_actions
-                prev2_a = (
-                    starts.hist_last_actions[:, -2]
-                    if (starts.hist_last_actions is not None and starts.hist_last_actions.shape[1] >= 2)
-                    else prev_a
-                )
-                m_ids = starts.motion_ids
-                t_0 = starts.time_steps
-                xi = starts.xi
-                feet_air_cur = starts.feet_air_time
-                prev_feet_gnd = (feet_air_cur <= 1e-4).float()
-
-                hist_cur = (
-                    self.task.init_tracker_history_from_states(
-                        starts.hist_states, starts.hist_last_actions, xi=xi, add_noise=True
-                    )
-                    if is_tracker
-                    else None
-                )
-                fk_cur = self.task.run_fk(s_cur, with_quat=False, with_anchor_quat=False)
-
                 if warmup_only:
-                    # Pure 1-step Teacher BC during early WM warmup iterations
+                    starts = self.replay.sample_imagination_starts(
+                        self.cfg.policy_batch_size,
+                        need_history=is_tracker,
+                        frontier_frac=self.cfg.frontier_sample_frac,
+                    )
+                    s_cur = starts.states
+                    prev_a = starts.prev_actions
+                    m_ids = starts.motion_ids
+                    t_0 = starts.time_steps
+                    xi = starts.xi
+                    hist_cur = (
+                        self.task.init_tracker_history_from_states(
+                            starts.hist_states, starts.hist_last_actions, xi=xi, add_noise=True
+                        )
+                        if is_tracker
+                        else None
+                    )
+                    fk_cur = self.task.run_fk(s_cur, with_quat=False, with_anchor_quat=False)
                     R_obj_w0 = quat_to_rotmat(s_cur[..., 74:78])
                     ref0 = self.bridge.motion_ref.get_frame(m_ids, t_0)
                     obs_pol = self.task.build_tracker_obs(
@@ -994,370 +1298,449 @@ class SuperMimicTrainer:
                         bc_term = (raw_bc0 * bc_gate0).mean()
                     else:
                         bc_term = raw_bc0.mean()
-                    policy_loss = bc_term
                     self.policy_opt.zero_grad(set_to_none=True)
-                    policy_loss.backward()
-                    if self.cfg.grad_value_clip > 0.0:
-                        nn.utils.clip_grad_value_(self._raw_policy.parameters(), self.cfg.grad_value_clip)
-                    grad_norm = nn.utils.clip_grad_norm_(self._raw_policy.parameters(), self.cfg.max_grad_norm)
-                    if torch.isfinite(grad_norm):
-                        self.policy_opt.step()
+                    bc_term.backward()
+                    self._clip_and_step_opt(self._raw_policy, self.policy_opt)
                     bc_accum = bc_accum + bc_term.detach()
                     surv_accum = surv_accum + 1.0
                     continue
 
-                if has_slice_api:
-                    ref_slice = self.bridge.motion_ref.get_imagination_slice(
-                        m_ids, t_0, H, need_ref_cur=True
+                self.policy_opt.zero_grad(set_to_none=True)
+                cached_rollouts: list[tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]] = []
+                mb_ret_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                mb_bc_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                mb_surv_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                mb_obj_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                mb_jerk_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+
+                for _mb_i in range(num_mb):
+                    starts = self.replay.sample_imagination_starts(
+                        mb_batch_size,
+                        need_history=is_tracker,
+                        frontier_frac=self.cfg.frontier_sample_frac,
                     )
-                    done_taus = set(
-                        torch.nonzero(ref_slice.traj_done.any(dim=0), as_tuple=False).flatten().tolist()
+                    B = starts.states.shape[0]
+                    s_cur = starts.states
+                    prev_a = starts.prev_actions
+                    prev2_a = (
+                        starts.hist_last_actions[:, -2]
+                        if (starts.hist_last_actions is not None and starts.hist_last_actions.shape[1] >= 2)
+                        else prev_a
                     )
-                    t_slice = None
-                    if self.teacher_policy is not None:
-                        t_ref_adapter = self.bridge.teacher_motion_ref or self.bridge.motion_ref
-                        if t_ref_adapter is not self.bridge.motion_ref:
-                            t_slice = t_ref_adapter.get_imagination_slice(
-                                m_ids, t_0, H, need_ref_cur=False
-                            )
-                else:
-                    ref_slice = None
-                    t_slice = None
-                    done_taus = set()
+                    m_ids = starts.motion_ids
+                    t_0 = starts.time_steps
+                    xi = starts.xi
+                    feet_air_cur = starts.feet_air_time
+                    prev_feet_gnd = (feet_air_cur <= 1e-4).float()
 
-                imagined_return = torch.zeros(B, dtype=torch.float32, device=self.device)
-                bc_loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
-                res_smooth_sum = torch.zeros((), dtype=torch.float32, device=self.device)
-                res_jerk_sum = torch.zeros((), dtype=torch.float32, device=self.device)
-                discount_weight = torch.ones(B, dtype=torch.float32, device=self.device)
-                step_obj_rew_sum = torch.zeros((), dtype=torch.float32, device=self.device)
-                prev_res = torch.zeros_like(prev_a)
-                prev2_res = torch.zeros_like(prev_a)
-
-                fk_tpos = fk_cur.tracked_pos_w
-                fk_tmat = fk_cur.tracked_rotmat_w
-                fk_tvel = fk_cur.tracked_lin_vel_w
-                fk_tang = fk_cur.tracked_ang_vel_w
-                fk_cpos = fk_cur.contact_pos_w
-                fk_cvel = fk_cur.contact_lin_vel_w
-                fk_rmat = fk_cur.root_rotmat_w
-
-                h_ang = hist_cur.base_ang_vel if hist_cur is not None else None
-                h_q = hist_cur.joint_pos_rel if hist_cur is not None else None
-                h_qd = hist_cur.joint_vel_rel if hist_cur is not None else None
-                h_act = hist_cur.actions if hist_cur is not None else None
-                h_grav = hist_cur.project_gravity if hist_cur is not None else None
-                p_d1 = float(self.cfg.action_delay_prob) if is_tracker else 0.0
-                p_d2 = float(self.cfg.action_delay2_prob) if is_tracker else 0.0
-                if p_d1 > 0.0 or p_d2 > 0.0:
-                    u_delay = torch.rand((B, 1), device=self.device)
-                    action_delay_mask = (u_delay < p_d1).float() if p_d1 > 0.0 else None
-                    action_delay2_mask = (
-                        ((u_delay >= p_d1) & (u_delay < (p_d1 + p_d2))).float() if p_d2 > 0.0 else None
-                    )
-                else:
-                    action_delay_mask = None
-                    action_delay2_mask = None
-
-                for tau in range(H):
-                    t_cur = t_0 + tau
-                    if ref_slice is not None:
-                        ref_jpos = ref_slice.fut_joint_pos[:, tau]
-                        ref_jvel = ref_slice.fut_joint_vel[:, tau]
-                        ref_bpos = ref_slice.body_pos_w[:, tau]
-                        ref_bquat = ref_slice.body_quat_w[:, tau]
-                        ref_brot = ref_slice.body_rotmat_w[:, tau] if ref_slice.body_rotmat_w is not None else None
-                        ref_bv = ref_slice.body_lin_vel_w[:, tau]
-                        ref_bw = ref_slice.body_ang_vel_w[:, tau]
-                        ref_opos = ref_slice.fut_obj_pos_w[:, tau]
-                        ref_oquat = ref_slice.fut_obj_quat_w[:, tau]
-                        ref_orot = ref_slice.fut_obj_rotmat_w[:, tau] if ref_slice.fut_obj_rotmat_w is not None else None
-                        ref_ov = ref_slice.fut_obj_lin_vel_w[:, tau]
-                        ref_ow = ref_slice.fut_obj_ang_vel_w[:, tau]
-                        ref_contact = ref_slice.contact_label[:, tau]
-                        ref_o2b_pos = ref_slice.o2b_pos_ref[:, tau] if ref_slice.o2b_pos_ref is not None else None
-                        ref_o2b_rot = ref_slice.o2b_rotmat_ref[:, tau] if ref_slice.o2b_rotmat_ref is not None else None
-                        ref_anc_pg_z = ref_slice.anc_pg_z_ref[:, tau] if ref_slice.anc_pg_z_ref is not None else None
-                        fut_jpos = ref_slice.fut_joint_pos[:, tau : tau + K]
-                        fut_jvel = ref_slice.fut_joint_vel[:, tau : tau + K]
-                        fut_anc_pos = ref_slice.fut_anchor_pos_w[:, tau : tau + K]
-                        fut_anc_quat = ref_slice.fut_anchor_quat_w[:, tau : tau + K]
-                        fut_anc_rot = (
-                            ref_slice.fut_anchor_rotmat_w[:, tau : tau + K]
-                            if ref_slice.fut_anchor_rotmat_w is not None
-                            else None
+                    hist_cur = (
+                        self.task.init_tracker_history_from_states(
+                            starts.hist_states, starts.hist_last_actions, xi=xi, add_noise=True
                         )
-                        fut_obj_pos = ref_slice.fut_obj_pos_w[:, tau : tau + K]
-                        fut_obj_quat = ref_slice.fut_obj_quat_w[:, tau : tau + K]
-                        fut_obj_rot = (
-                            ref_slice.fut_obj_rotmat_w[:, tau : tau + K]
-                            if ref_slice.fut_obj_rotmat_w is not None
-                            else None
+                        if is_tracker
+                        else None
+                    )
+                    fk_cur = self.task.run_fk(s_cur, with_quat=False, with_anchor_quat=False)
+
+                    if has_slice_api:
+                        ref_slice = self.bridge.motion_ref.get_imagination_slice(
+                            m_ids, t_0, H, need_ref_cur=True
                         )
-                        fut_obj_v = ref_slice.fut_obj_lin_vel_w[:, tau : tau + K]
-                        fut_obj_w = ref_slice.fut_obj_ang_vel_w[:, tau : tau + K]
+                        done_taus = set(
+                            torch.nonzero(ref_slice.traj_done.any(dim=0), as_tuple=False).flatten().tolist()
+                        )
+                        t_slice = None
+                        if self.teacher_policy is not None:
+                            t_ref_adapter = self.bridge.teacher_motion_ref or self.bridge.motion_ref
+                            if t_ref_adapter is not self.bridge.motion_ref:
+                                t_slice = t_ref_adapter.get_imagination_slice(
+                                    m_ids, t_0, H, need_ref_cur=False
+                                )
                     else:
-                        rc = self.bridge.motion_ref.get_frame(m_ids, t_cur)
-                        rf = self.bridge.motion_ref.get_future_window(m_ids, t_cur)
-                        ref_jpos, ref_jvel = rc.joint_pos, rc.joint_vel
-                        ref_bpos, ref_bquat, ref_brot = rc.body_pos_w, rc.body_quat_w, rc.body_rotmat_w
-                        ref_bv, ref_bw = rc.body_lin_vel_w, rc.body_ang_vel_w
-                        ref_opos, ref_oquat, ref_ov, ref_ow = rc.obj_pos_w, rc.obj_quat_w, rc.obj_lin_vel_w, rc.obj_ang_vel_w
-                        ref_orot = rc.obj_rotmat_w
-                        ref_contact = rc.contact_label
-                        ref_o2b_pos, ref_o2b_rot, ref_anc_pg_z = rc.o2b_pos_ref, rc.o2b_rotmat_ref, rc.anc_pg_z_ref
-                        fut_jpos, fut_jvel = rf.joint_pos, rf.joint_vel
-                        fut_anc_pos, fut_anc_quat, fut_anc_rot = rf.anchor_pos_w, rf.anchor_quat_w, rf.anchor_rotmat_w
-                        fut_obj_pos, fut_obj_quat, fut_obj_rot = rf.obj_pos_w, rf.obj_quat_w, rf.obj_rotmat_w
-                        fut_obj_v, fut_obj_w = rf.obj_lin_vel_w, rf.obj_ang_vel_w
+                        ref_slice = None
+                        t_slice = None
+                        done_taus = set()
 
-                    if t_slice is not None:
-                        t_fut_jpos = t_slice.fut_joint_pos[:, tau : tau + K]
-                        t_fut_jvel = t_slice.fut_joint_vel[:, tau : tau + K]
-                        t_fut_anc_pos = t_slice.fut_anchor_pos_w[:, tau : tau + K]
-                        t_fut_anc_quat = t_slice.fut_anchor_quat_w[:, tau : tau + K]
-                        t_fut_anc_rot = (
-                            t_slice.fut_anchor_rotmat_w[:, tau : tau + K]
-                            if t_slice.fut_anchor_rotmat_w is not None
-                            else None
-                        )
-                        t_fut_obj_pos = t_slice.fut_obj_pos_w[:, tau : tau + K]
-                        t_fut_obj_quat = t_slice.fut_obj_quat_w[:, tau : tau + K]
-                        t_fut_obj_rot = (
-                            t_slice.fut_obj_rotmat_w[:, tau : tau + K]
-                            if t_slice.fut_obj_rotmat_w is not None
-                            else None
-                        )
-                        t_fut_obj_v = t_slice.fut_obj_lin_vel_w[:, tau : tau + K]
-                        t_fut_obj_w = t_slice.fut_obj_ang_vel_w[:, tau : tau + K]
+                    imagined_return = torch.zeros(B, dtype=torch.float32, device=self.device)
+                    bc_loss_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                    res_smooth_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                    res_jerk_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                    discount_weight = torch.ones(B, dtype=torch.float32, device=self.device)
+                    step_obj_rew_sum = torch.zeros((), dtype=torch.float32, device=self.device)
+                    prev_res = torch.zeros_like(prev_a)
+                    prev2_res = torch.zeros_like(prev_a)
+
+                    if self.cfg.on_manifold_critic:
+                        crit_obs_seq = torch.empty((H, B, PRIVILEGED_OBS_DIM), dtype=torch.float32, device=self.device)
+                        rew_seq = torch.empty((H, B), dtype=torch.float32, device=self.device)
+                        p_term_seq = torch.empty((H, B), dtype=torch.float32, device=self.device)
+                        traj_done_seq = torch.zeros((H, B), dtype=torch.bool, device=self.device)
+                        done_v_seq = torch.zeros((H, B), dtype=torch.float32, device=self.device)
                     else:
-                        t_fut_jpos = t_fut_jvel = t_fut_anc_pos = t_fut_anc_quat = t_fut_anc_rot = None
-                        t_fut_obj_pos = t_fut_obj_quat = t_fut_obj_rot = t_fut_obj_v = t_fut_obj_w = None
+                        crit_obs_seq = rew_seq = p_term_seq = traj_done_seq = done_v_seq = None
 
-                    step0_flag = self._one_scalar if tau == 0 else self._zero_scalar
-                    step_ge2_flag = self._one_scalar if tau >= 2 else self._zero_scalar
-                    prev_a_before = prev_a
-                    (
-                        s_next_raw,
-                        s_cur,
-                        fk_tpos,
-                        fk_tmat,
-                        fk_tvel,
-                        fk_tang,
-                        fk_cpos,
-                        fk_cvel,
-                        fk_rmat,
-                        prev_a,
-                        prev_res,
-                        prev2_res,
-                        feet_air_cur,
-                        prev_feet_gnd,
-                        r_step,
-                        p_term,
-                        step_bc,
-                        step_res_rate,
-                        step_res_jerk,
-                        step_obj_rew,
-                        h_ang,
-                        h_q,
-                        h_qd,
-                        h_act,
-                        h_grav,
-                    ) = self._img_step_fn(
-                        s_cur,
-                        prev_a,
-                        fk_tpos,
-                        fk_tmat,
-                        fk_tvel,
-                        fk_tang,
-                        fk_cpos,
-                        fk_cvel,
-                        fk_rmat,
-                        prev_res,
-                        prev2_res,
-                        step0_flag,
-                        step_ge2_flag,
-                        feet_air_cur,
-                        prev_feet_gnd,
-                        t_cur,
-                        xi,
-                        ref_jpos,
-                        ref_jvel,
-                        ref_bpos,
-                        ref_bquat,
-                        ref_brot,
-                        ref_bv,
-                        ref_bw,
-                        ref_opos,
-                        ref_oquat,
-                        ref_ov,
-                        ref_ow,
-                        ref_contact,
-                        ref_o2b_pos,
-                        ref_o2b_rot,
-                        ref_anc_pg_z,
-                        fut_jpos,
-                        fut_jvel,
-                        fut_anc_pos,
-                        fut_anc_quat,
-                        fut_obj_pos,
-                        fut_obj_quat,
-                        fut_obj_v,
-                        fut_obj_w,
-                        h_ang,
-                        h_q,
-                        h_qd,
-                        h_act,
-                        h_grav,
-                        t_fut_jpos,
-                        t_fut_jvel,
-                        t_fut_anc_pos,
-                        t_fut_anc_quat,
-                        t_fut_obj_pos,
-                        t_fut_obj_quat,
-                        t_fut_obj_v,
-                        t_fut_obj_w,
-                        ref_orot,
-                        fut_anc_rot,
-                        fut_obj_rot,
-                        t_fut_anc_rot,
-                        t_fut_obj_rot,
-                        action_delay_mask,
-                        prev2_a if action_delay2_mask is not None else None,
-                        action_delay2_mask,
-                    )
-                    prev2_a = prev_a_before
+                    fk_tpos = fk_cur.tracked_pos_w
+                    fk_tmat = fk_cur.tracked_rotmat_w
+                    fk_tvel = fk_cur.tracked_lin_vel_w
+                    fk_tang = fk_cur.tracked_ang_vel_w
+                    fk_cpos = fk_cur.contact_pos_w
+                    fk_cvel = fk_cur.contact_lin_vel_w
+                    fk_rmat = fk_cur.root_rotmat_w
 
-                    if self.teacher_policy is not None:
-                        bc_loss_sum = bc_loss_sum + (discount_weight.detach() * step_bc).mean()
-                    res_smooth_sum = res_smooth_sum + (discount_weight.detach() * step_res_rate).mean()
-                    res_jerk_sum = res_jerk_sum + (discount_weight.detach() * step_res_jerk).mean()
-                    step_obj_rew_sum = step_obj_rew_sum + step_obj_rew
-                    imagined_return = imagined_return + discount_weight * r_step
+                    h_ang = hist_cur.base_ang_vel if hist_cur is not None else None
+                    h_q = hist_cur.joint_pos_rel if hist_cur is not None else None
+                    h_qd = hist_cur.joint_vel_rel if hist_cur is not None else None
+                    h_act = hist_cur.actions if hist_cur is not None else None
+                    h_grav = hist_cur.project_gravity if hist_cur is not None else None
+                    p_d1 = float(self.cfg.action_delay_prob) if is_tracker else 0.0
+                    p_d2 = float(self.cfg.action_delay2_prob) if is_tracker else 0.0
+                    if p_d1 > 0.0 or p_d2 > 0.0:
+                        u_delay = torch.rand((B, 1), device=self.device)
+                        action_delay_mask = (u_delay < p_d1).float() if p_d1 > 0.0 else None
+                        action_delay2_mask = (
+                            ((u_delay >= p_d1) & (u_delay < (p_d1 + p_d2))).float() if p_d2 > 0.0 else None
+                        )
+                    else:
+                        action_delay_mask = None
+                        action_delay2_mask = None
 
-                    if ref_slice is not None:
-                        if tau in done_taus:
-                            traj_done = ref_slice.traj_done[:, tau]
-                            ref_fut_done = RefFutureWindow(
-                                joint_pos=ref_slice.fut_joint_pos[:, tau + 1 : tau + 1 + K],
-                                joint_vel=ref_slice.fut_joint_vel[:, tau + 1 : tau + 1 + K],
-                                anchor_pos_w=ref_slice.fut_anchor_pos_w[:, tau + 1 : tau + 1 + K],
-                                anchor_quat_w=ref_slice.fut_anchor_quat_w[:, tau + 1 : tau + 1 + K],
-                                obj_pos_w=ref_slice.fut_obj_pos_w[:, tau + 1 : tau + 1 + K],
-                                obj_quat_w=ref_slice.fut_obj_quat_w[:, tau + 1 : tau + 1 + K],
-                                obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, tau + 1 : tau + 1 + K],
-                                obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, tau + 1 : tau + 1 + K],
-                                anchor_rotmat_w=(
-                                    ref_slice.fut_anchor_rotmat_w[:, tau + 1 : tau + 1 + K]
-                                    if ref_slice.fut_anchor_rotmat_w is not None
-                                    else None
-                                ),
-                                obj_rotmat_w=(
-                                    ref_slice.fut_obj_rotmat_w[:, tau + 1 : tau + 1 + K]
-                                    if ref_slice.fut_obj_rotmat_w is not None
-                                    else None
-                                ),
+                    for tau in range(H):
+                        t_cur = t_0 + tau
+                        if ref_slice is not None:
+                            ref_jpos = ref_slice.fut_joint_pos[:, tau]
+                            ref_jvel = ref_slice.fut_joint_vel[:, tau]
+                            ref_bpos = ref_slice.body_pos_w[:, tau]
+                            ref_bquat = ref_slice.body_quat_w[:, tau]
+                            ref_brot = ref_slice.body_rotmat_w[:, tau] if ref_slice.body_rotmat_w is not None else None
+                            ref_bv = ref_slice.body_lin_vel_w[:, tau]
+                            ref_bw = ref_slice.body_ang_vel_w[:, tau]
+                            ref_opos = ref_slice.fut_obj_pos_w[:, tau]
+                            ref_oquat = ref_slice.fut_obj_quat_w[:, tau]
+                            ref_orot = ref_slice.fut_obj_rotmat_w[:, tau] if ref_slice.fut_obj_rotmat_w is not None else None
+                            ref_ov = ref_slice.fut_obj_lin_vel_w[:, tau]
+                            ref_ow = ref_slice.fut_obj_ang_vel_w[:, tau]
+                            ref_contact = ref_slice.contact_label[:, tau]
+                            ref_o2b_pos = ref_slice.o2b_pos_ref[:, tau] if ref_slice.o2b_pos_ref is not None else None
+                            ref_o2b_rot = ref_slice.o2b_rotmat_ref[:, tau] if ref_slice.o2b_rotmat_ref is not None else None
+                            ref_anc_pg_z = ref_slice.anc_pg_z_ref[:, tau] if ref_slice.anc_pg_z_ref is not None else None
+                            fut_jpos = ref_slice.fut_joint_pos[:, tau : tau + K]
+                            fut_jvel = ref_slice.fut_joint_vel[:, tau : tau + K]
+                            fut_anc_pos = ref_slice.fut_anchor_pos_w[:, tau : tau + K]
+                            fut_anc_quat = ref_slice.fut_anchor_quat_w[:, tau : tau + K]
+                            fut_anc_rot = (
+                                ref_slice.fut_anchor_rotmat_w[:, tau : tau + K]
+                                if ref_slice.fut_anchor_rotmat_w is not None
+                                else None
                             )
-                            fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
-                            obs_crit_done = self.task.build_privileged_obs(
-                                s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
+                            fut_obj_pos = ref_slice.fut_obj_pos_w[:, tau : tau + K]
+                            fut_obj_quat = ref_slice.fut_obj_quat_w[:, tau : tau + K]
+                            fut_obj_rot = (
+                                ref_slice.fut_obj_rotmat_w[:, tau : tau + K]
+                                if ref_slice.fut_obj_rotmat_w is not None
+                                else None
                             )
-                            v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
-                            imagined_return = (
-                                imagined_return
-                                + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
+                            fut_obj_v = ref_slice.fut_obj_lin_vel_w[:, tau : tau + K]
+                            fut_obj_w = ref_slice.fut_obj_ang_vel_w[:, tau : tau + K]
+                        else:
+                            rc = self.bridge.motion_ref.get_frame(m_ids, t_cur)
+                            rf = self.bridge.motion_ref.get_future_window(m_ids, t_cur)
+                            ref_jpos, ref_jvel = rc.joint_pos, rc.joint_vel
+                            ref_bpos, ref_bquat, ref_brot = rc.body_pos_w, rc.body_quat_w, rc.body_rotmat_w
+                            ref_bv, ref_bw = rc.body_lin_vel_w, rc.body_ang_vel_w
+                            ref_opos, ref_oquat, ref_ov, ref_ow = rc.obj_pos_w, rc.obj_quat_w, rc.obj_lin_vel_w, rc.obj_ang_vel_w
+                            ref_orot = rc.obj_rotmat_w
+                            ref_contact = rc.contact_label
+                            ref_o2b_pos, ref_o2b_rot, ref_anc_pg_z = rc.o2b_pos_ref, rc.o2b_rotmat_ref, rc.anc_pg_z_ref
+                            fut_jpos, fut_jvel = rf.joint_pos, rf.joint_vel
+                            fut_anc_pos, fut_anc_quat, fut_anc_rot = rf.anchor_pos_w, rf.anchor_quat_w, rf.anchor_rotmat_w
+                            fut_obj_pos, fut_obj_quat, fut_obj_rot = rf.obj_pos_w, rf.obj_quat_w, rf.obj_rotmat_w
+                            fut_obj_v, fut_obj_w = rf.obj_lin_vel_w, rf.obj_ang_vel_w
+
+                        if t_slice is not None:
+                            t_fut_jpos = t_slice.fut_joint_pos[:, tau : tau + K]
+                            t_fut_jvel = t_slice.fut_joint_vel[:, tau : tau + K]
+                            t_fut_anc_pos = t_slice.fut_anchor_pos_w[:, tau : tau + K]
+                            t_fut_anc_quat = t_slice.fut_anchor_quat_w[:, tau : tau + K]
+                            t_fut_anc_rot = (
+                                t_slice.fut_anchor_rotmat_w[:, tau : tau + K]
+                                if t_slice.fut_anchor_rotmat_w is not None
+                                else None
                             )
+                            t_fut_obj_pos = t_slice.fut_obj_pos_w[:, tau : tau + K]
+                            t_fut_obj_quat = t_slice.fut_obj_quat_w[:, tau : tau + K]
+                            t_fut_obj_rot = (
+                                t_slice.fut_obj_rotmat_w[:, tau : tau + K]
+                                if t_slice.fut_obj_rotmat_w is not None
+                                else None
+                            )
+                            t_fut_obj_v = t_slice.fut_obj_lin_vel_w[:, tau : tau + K]
+                            t_fut_obj_w = t_slice.fut_obj_ang_vel_w[:, tau : tau + K]
+                        else:
+                            t_fut_jpos = t_fut_jvel = t_fut_anc_pos = t_fut_anc_quat = t_fut_anc_rot = None
+                            t_fut_obj_pos = t_fut_obj_quat = t_fut_obj_rot = t_fut_obj_v = t_fut_obj_w = None
+
+                        step0_flag = self._one_scalar if tau == 0 else self._zero_scalar
+                        step_ge2_flag = self._one_scalar if tau >= 2 else self._zero_scalar
+                        prev_a_before = prev_a
+                        (
+                            s_next_raw,
+                            s_cur,
+                            fk_tpos,
+                            fk_tmat,
+                            fk_tvel,
+                            fk_tang,
+                            fk_cpos,
+                            fk_cvel,
+                            fk_rmat,
+                            prev_a,
+                            prev_res,
+                            prev2_res,
+                            feet_air_cur,
+                            prev_feet_gnd,
+                            r_step,
+                            p_term,
+                            step_bc,
+                            step_res_rate,
+                            step_res_jerk,
+                            step_obj_rew,
+                            h_ang,
+                            h_q,
+                            h_qd,
+                            h_act,
+                            h_grav,
+                            obs_crit_cur,
+                        ) = self._img_step_fn(
+                            s_cur,
+                            prev_a,
+                            fk_tpos,
+                            fk_tmat,
+                            fk_tvel,
+                            fk_tang,
+                            fk_cpos,
+                            fk_cvel,
+                            fk_rmat,
+                            prev_res,
+                            prev2_res,
+                            step0_flag,
+                            step_ge2_flag,
+                            feet_air_cur,
+                            prev_feet_gnd,
+                            t_cur,
+                            xi,
+                            ref_jpos,
+                            ref_jvel,
+                            ref_bpos,
+                            ref_bquat,
+                            ref_brot,
+                            ref_bv,
+                            ref_bw,
+                            ref_opos,
+                            ref_oquat,
+                            ref_ov,
+                            ref_ow,
+                            ref_contact,
+                            ref_o2b_pos,
+                            ref_o2b_rot,
+                            ref_anc_pg_z,
+                            fut_jpos,
+                            fut_jvel,
+                            fut_anc_pos,
+                            fut_anc_quat,
+                            fut_obj_pos,
+                            fut_obj_quat,
+                            fut_obj_v,
+                            fut_obj_w,
+                            h_ang,
+                            h_q,
+                            h_qd,
+                            h_act,
+                            h_grav,
+                            t_fut_jpos,
+                            t_fut_jvel,
+                            t_fut_anc_pos,
+                            t_fut_anc_quat,
+                            t_fut_obj_pos,
+                            t_fut_obj_quat,
+                            t_fut_obj_v,
+                            t_fut_obj_w,
+                            ref_orot,
+                            fut_anc_rot,
+                            fut_obj_rot,
+                            t_fut_anc_rot,
+                            t_fut_obj_rot,
+                            action_delay_mask,
+                            prev2_a if action_delay2_mask is not None else None,
+                            action_delay2_mask,
+                        )
+                        prev2_a = prev_a_before
+
+                        if crit_obs_seq is not None:
+                            crit_obs_seq[tau].copy_(obs_crit_cur)
+                            rew_seq[tau].copy_(r_step.detach())
+                            p_term_seq[tau].copy_(p_term.detach())
+
+                        if self.teacher_policy is not None:
+                            bc_loss_sum = bc_loss_sum + (discount_weight.detach() * step_bc).mean()
+                        res_smooth_sum = res_smooth_sum + (discount_weight.detach() * step_res_rate).mean()
+                        res_jerk_sum = res_jerk_sum + (discount_weight.detach() * step_res_jerk).mean()
+                        step_obj_rew_sum = step_obj_rew_sum + step_obj_rew
+                        imagined_return = imagined_return + discount_weight * r_step
+
+                        if ref_slice is not None:
+                            if tau in done_taus:
+                                traj_done = ref_slice.traj_done[:, tau]
+                                ref_fut_done = RefFutureWindow(
+                                    joint_pos=ref_slice.fut_joint_pos[:, tau + 1 : tau + 1 + K],
+                                    joint_vel=ref_slice.fut_joint_vel[:, tau + 1 : tau + 1 + K],
+                                    anchor_pos_w=ref_slice.fut_anchor_pos_w[:, tau + 1 : tau + 1 + K],
+                                    anchor_quat_w=ref_slice.fut_anchor_quat_w[:, tau + 1 : tau + 1 + K],
+                                    obj_pos_w=ref_slice.fut_obj_pos_w[:, tau + 1 : tau + 1 + K],
+                                    obj_quat_w=ref_slice.fut_obj_quat_w[:, tau + 1 : tau + 1 + K],
+                                    obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, tau + 1 : tau + 1 + K],
+                                    obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, tau + 1 : tau + 1 + K],
+                                    anchor_rotmat_w=(
+                                        ref_slice.fut_anchor_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                        if ref_slice.fut_anchor_rotmat_w is not None
+                                        else None
+                                    ),
+                                    obj_rotmat_w=(
+                                        ref_slice.fut_obj_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                        if ref_slice.fut_obj_rotmat_w is not None
+                                        else None
+                                    ),
+                                )
+                                fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
+                                obs_crit_done = self.task.build_privileged_obs(
+                                    s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
+                                )
+                                v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
+                                if traj_done_seq is not None:
+                                    traj_done_seq[tau].copy_(traj_done)
+                                    done_v_seq[tau].copy_(v_done.detach())
+                                imagined_return = (
+                                    imagined_return
+                                    + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
+                                )
+                                discount_weight = (
+                                    discount_weight
+                                    * self.cfg.gamma
+                                    * (1.0 - p_term)
+                                    * (~traj_done).float()
+                                )
+                            else:
+                                discount_weight = discount_weight * self.cfg.gamma * (1.0 - p_term)
+                        else:
+                            t_next = t_cur + 1
+                            traj_done = self.bridge.motion_ref.is_done(m_ids, t_next)
+                            if traj_done.any():
+                                ref_fut_done = self.bridge.motion_ref.get_future_window(m_ids, t_next)
+                                fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
+                                obs_crit_done = self.task.build_privileged_obs(
+                                    s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
+                                )
+                                v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
+                                if traj_done_seq is not None:
+                                    traj_done_seq[tau].copy_(traj_done)
+                                    done_v_seq[tau].copy_(v_done.detach())
+                                imagined_return = (
+                                    imagined_return
+                                    + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
+                                )
                             discount_weight = (
                                 discount_weight
                                 * self.cfg.gamma
                                 * (1.0 - p_term)
                                 * (~traj_done).float()
                             )
-                        else:
-                            discount_weight = discount_weight * self.cfg.gamma * (1.0 - p_term)
+
+                    # On-manifold tail bootstrap V(s_H) via frozen ensemble Critic
+                    anc_i = self.fk.anchor_tracked_idx
+                    fk_tail = FKResult(
+                        tracked_pos_w=fk_tpos,
+                        tracked_rotmat_w=fk_tmat,
+                        tracked_quat_w=None,
+                        tracked_lin_vel_w=fk_tvel,
+                        tracked_ang_vel_w=fk_tang,
+                        contact_pos_w=fk_cpos,
+                        contact_lin_vel_w=fk_cvel,
+                        anchor_pos_w=fk_tpos[:, anc_i],
+                        anchor_quat_w=None,
+                        anchor_rotmat_w=fk_tmat[:, anc_i],
+                        anchor_lin_vel_w=fk_tvel[:, anc_i],
+                        anchor_ang_vel_w=fk_tang[:, anc_i],
+                        root_rotmat_w=fk_rmat,
+                    )
+                    if ref_slice is not None:
+                        ref_fut_tail = RefFutureWindow(
+                            joint_pos=ref_slice.fut_joint_pos[:, H : H + K],
+                            joint_vel=ref_slice.fut_joint_vel[:, H : H + K],
+                            anchor_pos_w=ref_slice.fut_anchor_pos_w[:, H : H + K],
+                            anchor_quat_w=ref_slice.fut_anchor_quat_w[:, H : H + K],
+                            obj_pos_w=ref_slice.fut_obj_pos_w[:, H : H + K],
+                            obj_quat_w=ref_slice.fut_obj_quat_w[:, H : H + K],
+                            obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, H : H + K],
+                            obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, H : H + K],
+                            anchor_rotmat_w=(
+                                ref_slice.fut_anchor_rotmat_w[:, H : H + K]
+                                if ref_slice.fut_anchor_rotmat_w is not None
+                                else None
+                            ),
+                            obj_rotmat_w=(
+                                ref_slice.fut_obj_rotmat_w[:, H : H + K]
+                                if ref_slice.fut_obj_rotmat_w is not None
+                                else None
+                            ),
+                        )
                     else:
-                        t_next = t_cur + 1
-                        traj_done = self.bridge.motion_ref.is_done(m_ids, t_next)
-                        if traj_done.any():
-                            ref_fut_done = self.bridge.motion_ref.get_future_window(m_ids, t_next)
-                            fk_done = self.task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
-                            obs_crit_done = self.task.build_privileged_obs(
-                                s_next_raw, prev_a, ref_fut_done, fk_res=fk_done, xi=xi
-                            )
-                            v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
-                            imagined_return = (
-                                imagined_return
-                                + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
-                            )
-                        discount_weight = (
-                            discount_weight
-                            * self.cfg.gamma
-                            * (1.0 - p_term)
-                            * (~traj_done).float()
+                        ref_fut_tail = self.bridge.motion_ref.get_future_window(m_ids, t_0 + H)
+                    obs_tail = self.task.build_privileged_obs(s_cur, prev_a, ref_fut_tail, fk_res=fk_tail, xi=xi)
+                    v_tail = self.critic(obs_tail, update_rms=False, pessimistic=True).clamp(v_min, v_max)
+                    imagined_return = imagined_return + discount_weight * v_tail
+
+                    denom_h = float(max(1, H))
+                    bc_term = bc_loss_sum / denom_h
+                    res_rate_loss = (self.cfg.residual_rate_weight * self.task.step_dt * res_smooth_sum) / denom_h
+                    res_jerk_loss = (self.cfg.residual_jerk_weight * self.task.step_dt * res_jerk_sum) / denom_h
+                    actor_obj = -imagined_return.mean() / denom_h
+                    policy_loss = (actor_obj + bc_coef * bc_term + res_rate_loss + res_jerk_loss) / float(num_mb)
+                    policy_loss.backward()
+
+                    if crit_obs_seq is not None:
+                        cached_rollouts.append(
+                            (crit_obs_seq, obs_tail.detach(), rew_seq, p_term_seq, traj_done_seq, done_v_seq)
                         )
 
-                # Value-clipped tail bootstrap V(s_H) via frozen ensemble Critic
-                anc_i = self.fk.anchor_tracked_idx
-                fk_tail = FKResult(
-                    tracked_pos_w=fk_tpos,
-                    tracked_rotmat_w=fk_tmat,
-                    tracked_quat_w=None,
-                    tracked_lin_vel_w=fk_tvel,
-                    tracked_ang_vel_w=fk_tang,
-                    contact_pos_w=fk_cpos,
-                    contact_lin_vel_w=fk_cvel,
-                    anchor_pos_w=fk_tpos[:, anc_i],
-                    anchor_quat_w=None,
-                    anchor_rotmat_w=fk_tmat[:, anc_i],
-                    anchor_lin_vel_w=fk_tvel[:, anc_i],
-                    anchor_ang_vel_w=fk_tang[:, anc_i],
-                    root_rotmat_w=fk_rmat,
-                )
-                if ref_slice is not None:
-                    ref_fut_tail = RefFutureWindow(
-                        joint_pos=ref_slice.fut_joint_pos[:, H : H + K],
-                        joint_vel=ref_slice.fut_joint_vel[:, H : H + K],
-                        anchor_pos_w=ref_slice.fut_anchor_pos_w[:, H : H + K],
-                        anchor_quat_w=ref_slice.fut_anchor_quat_w[:, H : H + K],
-                        obj_pos_w=ref_slice.fut_obj_pos_w[:, H : H + K],
-                        obj_quat_w=ref_slice.fut_obj_quat_w[:, H : H + K],
-                        obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, H : H + K],
-                        obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, H : H + K],
-                        anchor_rotmat_w=(
-                            ref_slice.fut_anchor_rotmat_w[:, H : H + K]
-                            if ref_slice.fut_anchor_rotmat_w is not None
-                            else None
-                        ),
-                        obj_rotmat_w=(
-                            ref_slice.fut_obj_rotmat_w[:, H : H + K]
-                            if ref_slice.fut_obj_rotmat_w is not None
-                            else None
-                        ),
-                    )
-                else:
-                    ref_fut_tail = self.bridge.motion_ref.get_future_window(m_ids, t_0 + H)
-                obs_tail = self.task.build_privileged_obs(s_cur, prev_a, ref_fut_tail, fk_res=fk_tail, xi=xi)
-                v_tail = self.critic(obs_tail, update_rms=False, pessimistic=True).clamp(v_min, v_max)
-                imagined_return = imagined_return + discount_weight * v_tail
+                    mb_ret_sum = mb_ret_sum + imagined_return.mean().detach()
+                    mb_bc_sum = mb_bc_sum + bc_term.detach()
+                    mb_surv_sum = mb_surv_sum + discount_weight.mean().detach()
+                    mb_obj_sum = mb_obj_sum + (step_obj_rew_sum / denom_h).detach()
+                    mb_jerk_sum = mb_jerk_sum + (res_jerk_sum / denom_h).detach()
 
-                bc_term = bc_loss_sum / float(H)
-                res_rate_loss = self.cfg.residual_rate_weight * self.task.step_dt * res_smooth_sum
-                res_jerk_loss = self.cfg.residual_jerk_weight * self.task.step_dt * res_jerk_sum
-                policy_loss = -imagined_return.mean() + bc_coef * bc_term + res_rate_loss + res_jerk_loss
+                self._clip_and_step_opt(self._raw_policy, self.policy_opt)
 
-                self.policy_opt.zero_grad(set_to_none=True)
-                policy_loss.backward()
-                if self.cfg.grad_value_clip > 0.0:
-                    nn.utils.clip_grad_value_(self._raw_policy.parameters(), self.cfg.grad_value_clip)
-                grad_norm = nn.utils.clip_grad_norm_(self._raw_policy.parameters(), self.cfg.max_grad_norm)
-                if torch.isfinite(grad_norm):
-                    self.policy_opt.step()
+                if self.cfg.on_manifold_critic and cached_rollouts:
+                    _freeze_params(self._raw_critic, False)
+                    try:
+                        c_obs_cat = torch.cat([x[0] for x in cached_rollouts], dim=1)
+                        o_tail_cat = torch.cat([x[1] for x in cached_rollouts], dim=0)
+                        r_cat = torch.cat([x[2] for x in cached_rollouts], dim=1)
+                        pt_cat = torch.cat([x[3] for x in cached_rollouts], dim=1)
+                        td_cat = torch.cat([x[4] for x in cached_rollouts], dim=1)
+                        dv_cat = torch.cat([x[5] for x in cached_rollouts], dim=1)
+                        c_loss = self._fit_critic_on_imagined_rollout(
+                            c_obs_cat, o_tail_cat, r_cat, pt_cat, td_cat, dv_cat
+                        )
+                        img_crit_loss_accum = img_crit_loss_accum + c_loss
+                        img_crit_updates += 1
+                    finally:
+                        _freeze_params(self._raw_critic, True)
 
-                ret_accum = ret_accum + imagined_return.mean().detach()
-                bc_accum = bc_accum + bc_term.detach()
-                surv_accum = surv_accum + discount_weight.mean().detach()
-                obj_rew_accum = obj_rew_accum + (step_obj_rew_sum / float(max(1, H))).detach()
-                res_jerk_accum = res_jerk_accum + (res_jerk_sum / float(max(1, H))).detach()
+                inv_mb = 1.0 / float(num_mb)
+                ret_accum = ret_accum + mb_ret_sum * inv_mb
+                bc_accum = bc_accum + mb_bc_sum * inv_mb
+                surv_accum = surv_accum + mb_surv_sum * inv_mb
+                obj_rew_accum = obj_rew_accum + mb_obj_sum * inv_mb
+                res_jerk_accum = res_jerk_accum + mb_jerk_sum * inv_mb
         finally:
             _freeze_params(self._raw_world_model, False)
             _freeze_params(self._raw_critic, False)
@@ -1370,6 +1753,8 @@ class SuperMimicTrainer:
             "policy/res_jerk": float((res_jerk_accum / denom).item()),
             "policy/action_std": float(self._raw_policy.std().mean().detach().item()),
         }
+        if img_crit_updates > 0:
+            metrics["critic/imagined_loss"] = float((img_crit_loss_accum / float(img_crit_updates)).item())
         if self.teacher_policy is not None:
             metrics["policy/bc_loss"] = float((bc_accum / denom).item())
             metrics["policy/bc_coef"] = bc_coef
@@ -1386,8 +1771,10 @@ class SuperMimicTrainer:
 
         # Sync latest nominal actuator buffers before saving
         raw_pol.sync_actuator_buffers(self.fk.default_joint_pos, self.fk.action_scale)
+        is_enc_dec = isinstance(raw_pol, EncDecSuperMimicPolicy)
         payload = {
-            "format": "supermimic_sugar_v2",
+            "format": "supermimic_sugar_v3" if is_enc_dec else "supermimic_sugar_v2",
+            "policy_arch": "enc_dec" if is_enc_dec else "mlp",
             "stage": self.stage,
             "task_name": self.task.profile.task_name,
             "joint_names": list(self.fk.env_joint_names),
@@ -1406,6 +1793,11 @@ class SuperMimicTrainer:
             "critic_opt_state_dict": self.critic_opt.state_dict(),
             "wm_opt_state_dict": self.wm_opt.state_dict(),
         }
+        if is_enc_dec:
+            payload["goal_dim"] = raw_pol.goal_dim
+            payload["latent_dim"] = raw_pol.latent_dim
+            payload["enc_hidden_dims"] = raw_pol.enc_hidden_dims
+            payload["dec_hidden_dims"] = raw_pol.dec_hidden_dims
         mc = getattr(self.bridge, "motion_cmd", None)
         if (
             mc is not None
@@ -1550,10 +1942,15 @@ class SuperMimicTrainer:
             wm_stats = self.update_world_model()
             self._sync()
             t2 = time.perf_counter()
-            crit_stats = self.update_critic(critic_obs_flat, returns_flat)
+            if (not self.cfg.on_manifold_critic) or (it < self.cfg.wm_warmup_iters):
+                crit_stats = self.update_critic(critic_obs_flat, returns_flat)
+            else:
+                crit_stats = {}
             self._sync()
             t3 = time.perf_counter()
             pol_stats = self.update_policy(it)
+            if "critic/loss" not in crit_stats:
+                crit_stats["critic/loss"] = float(pol_stats.get("critic/imagined_loss", 0.0))
             self._sync()
             t4 = time.perf_counter()
             dt = max(1e-6, t4 - t0)

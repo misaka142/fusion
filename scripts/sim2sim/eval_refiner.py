@@ -31,6 +31,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from scripts.sim2sim.carry_stage_metrics import CarryStageTracker, summarize_stage_failures
 from scripts.sim2sim.policy_runner import (
     MotionClipData,
     _infer_joint_order_from_default_pos,
@@ -306,16 +307,32 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
         clip = runner.load_and_reset(idx)
         min_pz, max_tilt, max_tilt_exc, max_oz = 999.0, 0.0, 0.0, 0.0
         rest_oz = float(clip.obj_pos_w[0, 2].item())
+        goal_pos_np = clip.obj_pos_w[-1].cpu().numpy()
+        stage_trk = CarryStageTracker(
+            rest_obj_z=rest_oz,
+            goal_xy=goal_pos_np[:2],
+            goal_z=float(goal_pos_np[2]),
+            fall_pelvis_z=0.38,
+            max_tilt_excess_deg=35.0,
+        )
         ref_end_qv = float(torch.norm(clip.joint_vel_bfs[-1]).item())
         j_errs: list[float] = []
         d2_list: list[float] = []
         info: dict[str, float] = {}
+        o_adr, ov_adr = runner.obj_qpos_adr, runner.obj_dof_adr
         for _ in range(clip.length):
             info = runner.step()
             min_pz = min(min_pz, info["pelvis_z"])
             max_tilt = max(max_tilt, info["pelvis_tilt_deg"])
             max_tilt_exc = max(max_tilt_exc, info["tilt_excess_deg"])
             max_oz = max(max_oz, info["obj_z"])
+            stage_trk.update(
+                pelvis_z=info["pelvis_z"],
+                obj_pos=runner.mj_data.qpos[o_adr : o_adr + 3],
+                obj_quat_wxyz=runner.mj_data.qpos[o_adr + 3 : o_adr + 7],
+                obj_lin_vel=runner.mj_data.qvel[ov_adr : ov_adr + 3],
+                tilt_excess_deg=info["tilt_excess_deg"],
+            )
             j_errs.append(info["joint_err_rms_rad"])
             if not math.isnan(info["action_d2_rms"]):
                 d2_list.append(info["action_d2_rms"])
@@ -325,6 +342,7 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
         legacy_pz045 = min_pz >= 0.45
         lifted = max_oz > rest_oz + 0.12
         final_err = float(info.get("final_obj_err_xy_m", float("nan")))
+        stage_info = stage_trk.finalize()
         rows.append(
             {
                 "clip": clip.clip_name,
@@ -342,6 +360,7 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
                 "end_qvel_norm": round(float(info.get("qvel_norm", float("nan"))), 4),
                 "ref_end_qvel_norm": round(ref_end_qv, 4),
                 "end_foot_tilt_deg": round(float(info.get("foot_tilt_deg", float("nan"))), 2),
+                **stage_info,
             }
         )
     ok_rows = [r for r in rows if r["no_fall"]]
@@ -361,6 +380,7 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
         "no_fall_median_end_qvel_norm": float(np.nanmedian([r["end_qvel_norm"] for r in ok_rows])) if ok_rows else float("nan"),
         "median_ref_end_qvel_norm": float(np.nanmedian([r["ref_end_qvel_norm"] for r in rows])),
         "no_fall_median_end_foot_tilt_deg": float(np.nanmedian([r["end_foot_tilt_deg"] for r in ok_rows])) if ok_rows else float("nan"),
+        **summarize_stage_failures(rows),
     }
     return {"summary": summary, "per_clip": rows}
 
@@ -368,7 +388,7 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
 def main() -> None:
     p = argparse.ArgumentParser(description="500Hz MuJoCo Viewer & Benchmark for Stage 1 890-D Refiner.")
     p.add_argument("--task", type=str, default="CarryBox", choices=list(SIM2SIM_TASK_SPECS.keys()))
-    p.add_argument("--refiner_ckpt", type=str, required=True)
+    p.add_argument("--refiner_ckpt", "--ckpt", dest="refiner_ckpt", type=str, required=True)
     p.add_argument("--motion_folder", type=str, default="data/OmniCarryBox")
     p.add_argument("--motion_index", type=int, default=0)
     p.add_argument("--device", type=str, default="cpu", help="Torch device ('cpu' is fastest for B=1 MuJoCo rollout).")
@@ -385,7 +405,7 @@ def main() -> None:
         device=args.device,
     )
 
-    if args.benchmark:
+    if args.benchmark or args.max_clips is not None or args.out_json is not None:
         t0 = time.perf_counter()
         res = run_benchmark(runner, max_clips=args.max_clips)
         print("\n=== Stage 1 Refiner (890-D) 500Hz MuJoCo Benchmark ===")

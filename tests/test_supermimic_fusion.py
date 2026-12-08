@@ -14,6 +14,7 @@ import tempfile
 
 import torch
 import torch.nn as nn
+from torch import Tensor
 
 # Add `source/sugar_rl` to sys.path so `sugar_rl.supermimic` imports cleanly without editable install
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -22,6 +23,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from sugar_rl.supermimic import (  # noqa: E402
     CONTACT_DIM,
+    DELTA_DIM,
     FUTURE_FRAMES,
     FastTreeKinematics,
     G1_29DOF_SDK_JOINT_NAMES,
@@ -466,6 +468,9 @@ class _SyntheticSugarBridge:
             self.state.unsqueeze(1).expand(-1, 5, -1),
             self.last_act.unsqueeze(1).expand(-1, 5, -1),
         )
+        self._pre_reset_state = self.state.clone()
+        self._pre_reset_contacts = self.get_ground_truth_contacts()
+        self._last_terminated = torch.zeros(num_envs, dtype=torch.bool, device=device)
         self.current_obs_dict = self._make_obs()
 
     def _make_obs(self) -> dict[str, torch.Tensor]:
@@ -500,6 +505,15 @@ class _SyntheticSugarBridge:
     def get_feet_air_time(self) -> torch.Tensor:
         return torch.zeros(self.num_envs, 2, device=self.device)
 
+    def get_pre_reset_state(self) -> torch.Tensor:
+        return self._pre_reset_state.clone()
+
+    def get_pre_reset_contacts(self) -> torch.Tensor:
+        return self._pre_reset_contacts.clone()
+
+    def get_last_terminated(self) -> torch.Tensor:
+        return self._last_terminated.clone()
+
     def step(self, raw_action: torch.Tensor):
         # Simple damped spring towards PD target + coupled object motion
         q_sp = self.task.raw_action_to_setpoint(raw_action)
@@ -515,10 +529,15 @@ class _SyntheticSugarBridge:
             self.state, s_next, raw_action, self.last_act, ref_cur=ref_cur
         )
 
+        self._pre_reset_state = s_next.clone()
+        self._pre_reset_contacts = self.get_ground_truth_contacts()
+
         self.t_steps = self.t_steps + 1
-        timeouts = self.t_steps >= 60
-        dones = timeouts | (p_term > 0.95)
+        terminated = p_term > 0.95
+        timeouts = (self.t_steps >= 60) & (~terminated)
+        dones = timeouts | terminated
         pushed = self.t_steps == 25
+        self._last_terminated = terminated.clone()
 
         if dones.any():
             self.t_steps[dones] = 0
@@ -553,6 +572,8 @@ def test_7_end_to_end_refiner_and_tracker_pipeline() -> None:
         cfg = SuperMimicTrainCfg(
             steps_per_env=12,
             replay_capacity=48,
+            wm_hidden_dims=(128, 128),
+            actor_hidden_dims=(128, 64),
             wm_seq_len=6,
             wm_updates_per_iter=3,
             wm_batch_size=64,
@@ -783,7 +804,10 @@ def test_9_timeout_bootstrap_resume_and_compile() -> None:
                 return self.current_obs_dict, rew, dones, timeouts, pushed, {"time_outs": timeouts}
 
         t_bridge = _TimeoutContaminatedBridge(stage="refiner", num_envs=8, device=DEVICE)
-        cfg_1step = SuperMimicTrainCfg(steps_per_env=1, replay_capacity=16, gamma=0.99, enable_tensorboard=False)
+        cfg_1step = SuperMimicTrainCfg(
+            steps_per_env=1, replay_capacity=16, gamma=0.99,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64), enable_tensorboard=False,
+        )
         t_trainer = SuperMimicTrainer(t_bridge, log_dir=tmp / "timeout_test", cfg=cfg_1step)
         # Set critic to return a distinct linear function of input so bad_obs (1e6) would blow up if used!
         with torch.no_grad():
@@ -809,6 +833,8 @@ def test_9_timeout_bootstrap_resume_and_compile() -> None:
         cfg_comp = SuperMimicTrainCfg(
             steps_per_env=6,
             replay_capacity=24,
+            wm_hidden_dims=(128, 128),
+            actor_hidden_dims=(128, 64),
             wm_seq_len=4,
             wm_updates_per_iter=1,
             wm_batch_size=16,
@@ -942,6 +968,8 @@ def test_10_colab_interrupt_auto_resume_and_generator_ckpt() -> None:
         cfg_rl = SuperMimicTrainCfg(
             steps_per_env=3,           # Deliberately < wm_seq_len=6 to exercise auto-warmup on resume!
             replay_capacity=24,
+            wm_hidden_dims=(128, 128),
+            actor_hidden_dims=(128, 64),
             wm_seq_len=6,
             wm_updates_per_iter=1,
             wm_batch_size=16,
@@ -1788,6 +1816,7 @@ def test_15_v2_speed_opt_parity_and_graph_break_free() -> None:
         b_comp = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
         cfg_e = SuperMimicTrainCfg(
             steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=2,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64),
             wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=6,
             policy_updates_per_iter=1, policy_batch_size=8, frontier_sample_frac=0.0,
             enable_tensorboard=False, compile_models=False,
@@ -2024,9 +2053,12 @@ def test_17_audit_fixes_verification() -> None:
                 self.init_pool["joint_pos"][1, 12] = 0.37
                 self.init_pool["last_action"][1, 12] = -0.25
 
+        _fast_cfg = SuperMimicTrainCfg(
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64), enable_tensorboard=False
+        )
         b1 = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
         b1.motion_cmd = _MockMotionCmd(4, 40, DEVICE)
-        t1 = SuperMimicTrainer(b1, tmp / "p1", SuperMimicTrainCfg(enable_tensorboard=False))
+        t1 = SuperMimicTrainer(b1, tmp / "p1", _fast_cfg)
         ckpt_p = tmp / "p1" / "model_100.pt"
         t1.save_checkpoint(ckpt_p, iteration=100)
 
@@ -2036,7 +2068,7 @@ def test_17_audit_fixes_verification() -> None:
         b2.motion_cmd.init_pool["flag"].zero_()
         b2.motion_cmd.init_pool["flag"][:, 0] = True
         b2.motion_cmd.init_pool["joint_pos"].zero_()
-        t2 = SuperMimicTrainer(b2, tmp / "p2", SuperMimicTrainCfg(enable_tensorboard=False))
+        t2 = SuperMimicTrainer(b2, tmp / "p2", _fast_cfg)
         t2.load_checkpoint(ckpt_p, reset_iter=False)
         assert b2.motion_cmd.count == 9600
         assert bool(b2.motion_cmd.init_pool["flag"][1, 12].item())
@@ -2049,7 +2081,7 @@ def test_17_audit_fixes_verification() -> None:
         b3.motion_cmd.count = 42
         b3.motion_cmd.init_pool["flag"].zero_()
         b3.motion_cmd.init_pool["flag"][:, 0] = True
-        t3 = SuperMimicTrainer(b3, tmp / "p3", SuperMimicTrainCfg(enable_tensorboard=False))
+        t3 = SuperMimicTrainer(b3, tmp / "p3", _fast_cfg)
         t3.load_checkpoint(ckpt_p, reset_iter=True, load_optimizers=False)
         assert b3.motion_cmd.count == 42 and not bool(b3.motion_cmd.init_pool["flag"][1, 12].item())
 
@@ -2108,6 +2140,7 @@ def test_17_audit_fixes_verification() -> None:
         b_trk = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
         cfg_trk = SuperMimicTrainCfg(
             steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64),
             wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=4,
             policy_updates_per_iter=1, policy_batch_size=8, frontier_sample_frac=0.0,
             enable_tensorboard=False, compile_models=False,
@@ -2709,6 +2742,7 @@ def test_20_tracker_stand_v2_flat_feet_upright_gate_and_delay() -> None:
         b_ref = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
         cfg_ref = SuperMimicTrainCfg(
             steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64),
             wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=4,
             policy_updates_per_iter=1, policy_batch_size=8, save_interval=1,
             enable_tensorboard=False, compile_models=False,
@@ -2719,6 +2753,7 @@ def test_20_tracker_stand_v2_flat_feet_upright_gate_and_delay() -> None:
         b_trk = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
         cfg_delay = SuperMimicTrainCfg(
             steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64),
             wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=4,
             policy_updates_per_iter=1, policy_batch_size=8, frontier_sample_frac=0.0,
             stand_still_weight=0.48, flat_feet_weight=12.0, action_delay_prob=1.0,
@@ -2762,6 +2797,7 @@ def test_21_causal_2step_40ms_action_delay() -> None:
         b_ref = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
         cfg_ref = SuperMimicTrainCfg(
             steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64),
             wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=5,
             policy_updates_per_iter=1, policy_batch_size=8, save_interval=1,
             enable_tensorboard=False, compile_models=False,
@@ -2773,6 +2809,7 @@ def test_21_causal_2step_40ms_action_delay() -> None:
         b_d2 = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
         cfg_d2 = SuperMimicTrainCfg(
             steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64),
             wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=5,
             policy_updates_per_iter=1, policy_batch_size=8, frontier_sample_frac=0.0,
             stand_still_weight=0.48, flat_feet_weight=12.0,
@@ -2848,6 +2885,7 @@ def test_21_causal_2step_40ms_action_delay() -> None:
         b_mix = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
         cfg_mix = SuperMimicTrainCfg(
             steps_per_env=6, replay_capacity=24, wm_seq_len=4, wm_updates_per_iter=1,
+            wm_hidden_dims=(128, 128), actor_hidden_dims=(128, 64),
             wm_batch_size=8, wm_warmup_iters=0, imagination_horizon=5,
             policy_updates_per_iter=1, policy_batch_size=16, frontier_sample_frac=0.0,
             stand_still_weight=0.48, flat_feet_weight=12.0,
@@ -2867,6 +2905,330 @@ def test_21_causal_2step_40ms_action_delay() -> None:
         assert math.isfinite(w_delta_mix) and w_delta_mix > 0.0
 
     print("[PASS] Test 21: causal 0/1/2-step (0/20/40ms) BPTT action delay, 2-step grad flow & BC masking verified")
+
+
+def test_22_semi_implicit_euler_exact_inverse_and_zero_init() -> None:
+    """Verify semi-implicit Euler round-trip identity, zero-init constant-velocity prior & masked NaN safety."""
+    torch.manual_seed(2200)
+    fk = FastTreeKinematics(device=DEVICE)
+    task = SugarHOITask(fk, "CarryBox", step_dt=0.02)
+
+    B = 32
+    q0_rot = quat_normalize(torch.randn(B, 4, device=DEVICE))
+    oq0_rot = quat_normalize(torch.randn(B, 4, device=DEVICE))
+    # Small physical single-step rotations (< pi/2) ensure unique hemisphere quaternion equality
+    dq_rot = axis_angle_to_quat(torch.randn(B, 3, device=DEVICE) * 0.15)
+    doq_rot = axis_angle_to_quat(torch.randn(B, 3, device=DEVICE) * 0.15)
+
+    s0 = SugarHOITask.pack_state(
+        root_pos=torch.randn(B, 3, device=DEVICE),
+        root_quat=q0_rot,
+        q=torch.randn(B, 29, device=DEVICE) * 0.3,
+        root_lin_vel=torch.randn(B, 3, device=DEVICE) * 0.8,
+        root_ang_vel=torch.randn(B, 3, device=DEVICE) * 1.2,
+        qd=torch.randn(B, 29, device=DEVICE) * 1.5,
+        obj_pos=torch.randn(B, 3, device=DEVICE),
+        obj_quat=oq0_rot,
+        obj_lin_vel=torch.randn(B, 3, device=DEVICE) * 0.8,
+        obj_ang_vel=torch.randn(B, 3, device=DEVICE) * 1.2,
+    )
+    s1 = SugarHOITask.pack_state(
+        root_pos=s0[:, 0:3] + torch.randn(B, 3, device=DEVICE) * 0.03,
+        root_quat=quat_mul(q0_rot, dq_rot),
+        q=s0[:, 7:36] + torch.randn(B, 29, device=DEVICE) * 0.05,
+        root_lin_vel=s0[:, 36:39] + torch.randn(B, 3, device=DEVICE) * 0.2,
+        root_ang_vel=s0[:, 39:42] + torch.randn(B, 3, device=DEVICE) * 0.3,
+        qd=s0[:, 42:71] + torch.randn(B, 29, device=DEVICE) * 0.4,
+        obj_pos=s0[:, 71:74] + torch.randn(B, 3, device=DEVICE) * 0.03,
+        obj_quat=quat_mul(oq0_rot, doq_rot),
+        obj_lin_vel=s0[:, 78:81] + torch.randn(B, 3, device=DEVICE) * 0.2,
+        obj_ang_vel=s0[:, 81:84] + torch.randn(B, 3, device=DEVICE) * 0.3,
+    )
+
+    # 1) Exact inverse identity: apply_delta(s0, compute_state_delta(s0, s1)) == s1
+    res_true = SugarHOITask.compute_state_delta(s0, s1, dt=0.02)
+    s1_rec = SugarHOITask.apply_delta(s0, res_true, dt=0.02)
+    inv_err = float((s1_rec - s1).abs().max().item())
+    assert inv_err < 2e-6, f"Semi-implicit Euler round-trip error too large: {inv_err}"
+
+    # 2) Zero-initialized JointWorldModel predicts exact 1st-order constant-velocity kinematics
+    wm_zero = JointWorldModel(hidden_dims=(128, 128)).to(DEVICE)
+    act_rand = torch.randn(B, 29, device=DEVICE)
+    xi_def = torch.ones(B, XI_DIM, device=DEVICE)
+    s_pred0, _ = wm_zero.step(task, s0, act_rand, xi_def)
+    assert float((s_pred0[:, 0:3] - (s0[:, 0:3] + 0.02 * s0[:, 36:39])).abs().max().item()) < 1e-6
+    assert float((s_pred0[:, 7:36] - (s0[:, 7:36] + 0.02 * s0[:, 42:71])).abs().max().item()) < 1e-6
+    assert float((s_pred0[:, 71:74] - (s0[:, 71:74] + 0.02 * s0[:, 78:81])).abs().max().item()) < 1e-6
+
+    # 3) SE(2) invariance of semi-implicit residuals & state errors
+    psi = torch.randn(B, device=DEVICE) * math.pi
+    q_yaw = torch.stack([torch.cos(0.5 * psi), torch.zeros_like(psi), torch.zeros_like(psi), torch.sin(0.5 * psi)], dim=-1)
+    shift = torch.cat([torch.randn(B, 2, device=DEVICE) * 3.0, torch.zeros(B, 1, device=DEVICE)], dim=-1)
+
+    def _se2(st: Tensor) -> Tensor:
+        rp, rq, j, rv, rw, jd, op, oq, ov, ow = SugarHOITask.unpack_state(st)
+        return SugarHOITask.pack_state(
+            quat_apply(q_yaw, rp) + shift, quat_mul(q_yaw, rq), j,
+            quat_apply(q_yaw, rv), quat_apply(q_yaw, rw), jd,
+            quat_apply(q_yaw, op) + shift, quat_mul(q_yaw, oq),
+            quat_apply(q_yaw, ov), quat_apply(q_yaw, ow),
+        )
+
+    res_se2 = SugarHOITask.compute_state_delta(_se2(s0), _se2(s1), dt=0.02)
+    err_0 = SugarHOITask.compute_state_error(s1, s0)
+    err_se2 = SugarHOITask.compute_state_error(_se2(s1), _se2(s0))
+    assert float((res_true - res_se2).abs().max().item()) < 2e-5
+    assert float((err_0 - err_se2).abs().max().item()) < 2e-5
+
+    # 4) Masked NaN isolation in dimensionless state loss
+    s_pred_nan = s1.clone().requires_grad_(True)
+    s_corrupt = s_pred_nan.clone()
+    s_bad = torch.cat([s_corrupt[:16], torch.full_like(s_corrupt[16:], float("nan"))], dim=0)
+    mask_half = torch.cat([torch.ones(16, device=DEVICE), torch.zeros(16, device=DEVICE)], dim=0)
+    nom_std = torch.full((DELTA_DIM,), 0.05, device=DEVICE)
+    loss_m, _ = SugarHOITask.world_model_normalized_state_loss(s_bad, s0, nom_std, mask=mask_half)
+    loss_m.backward()
+    assert torch.isfinite(loss_m) and s_pred_nan.grad is not None and torch.isfinite(s_pred_nan.grad).all()
+    print(f"[PASS] Test 22: Semi-implicit Euler round-trip (err={inv_err:.2e}), zero-init kinematics & masked NaN safety")
+
+
+def test_23_pre_reset_terminal_capture_and_learned_term_head() -> None:
+    """Verify terminal pre-reset state capture, survivorship-bias-free WM masks & learned `term_head`."""
+    torch.manual_seed(2300)
+    fk = FastTreeKinematics(device=DEVICE)
+    task = SugarHOITask(fk, "CarryBox")
+    mock_m = _MockMotionData(fk, device=DEVICE)
+    ref_adapter = MotionReferenceAdapter(mock_m)
+
+    # 1) Replay buffer retains crash step (`mask=1, terminated=1`) and masks post-reset steps (`mask=0`)
+    N = 4
+    rb = HOIReplayBuffer(capacity=16, num_envs=N, device=DEVICE)
+    ref0 = ref_adapter.get_frame(torch.zeros(N, dtype=torch.long, device=DEVICE), torch.zeros(N, dtype=torch.long, device=DEVICE))
+    s_ok = SugarHOITask.pack_state(
+        ref0.body_pos_w[:, 0], ref0.body_quat_w[:, 0], ref0.joint_pos,
+        ref0.body_lin_vel_w[:, 0], ref0.body_ang_vel_w[:, 0], ref0.joint_vel,
+        ref0.obj_pos_w, ref0.obj_quat_w, ref0.obj_lin_vel_w, ref0.obj_ang_vel_w,
+    )
+    s_crash = s_ok.clone()
+    s_crash[:, 2] -= 0.55   # Pelvis collapses by 55cm -> true pre-reset terminal crash state!
+    s_crash[:, 73] -= 0.45  # Box drops by 45cm
+
+    act0 = torch.zeros(N, 29, device=DEVICE)
+    c0 = torch.ones(N, CONTACT_DIM, device=DEVICE)
+    m_z = torch.zeros(N, dtype=torch.long, device=DEVICE)
+    ep = torch.arange(N, dtype=torch.int64, device=DEVICE)
+
+    for t in range(8):
+        is_crash = t == 3
+        term_flag = torch.full((N,), is_crash, dtype=torch.bool, device=DEVICE)
+        rb.add(
+            state=s_ok,
+            action=act0,
+            prev_action=act0,
+            next_state=s_crash if is_crash else s_ok,
+            contact=c0,
+            motion_id=m_z,
+            time_step=torch.full((N,), t, dtype=torch.long, device=DEVICE),
+            ep_id=ep,
+            terminated=term_flag,
+            timeout=torch.zeros(N, dtype=torch.bool, device=DEVICE),
+            pushed=torch.zeros(N, dtype=torch.bool, device=DEVICE),
+        )
+        if is_crash:
+            ep = ep + 100  # Episode resets after t=3
+
+    seq = rb.sample_wm_sequences(batch_size=512, seq_len=4)
+    assert seq is not None
+    assert float(seq.terminated.sum().item()) > 10.0, "Terminal crash steps were dropped (survivorship bias)!"
+    # Wherever `terminated[:, j] == 1`, `mask[:, j]` MUST be 1 and `mask[:, j+1:]` MUST be 0!
+    crash_rows, crash_cols = (seq.terminated > 0.5).nonzero(as_tuple=True)
+    for r_i, c_i in zip(crash_rows.tolist(), crash_cols.tolist()):
+        assert seq.mask[r_i, c_i].item() == 1.0
+        assert float((seq.next_states[r_i, c_i] - s_crash[0]).abs().max().item()) < 1e-6
+        if c_i + 1 < seq.mask.shape[1]:
+            assert float(seq.mask[r_i, c_i + 1 :].max().item()) == 0.0
+
+    # Imagination starts must exclude terminated steps
+    img_starts = rb.sample_imagination_starts(batch_size=256, need_history=True)
+    assert not (img_starts.time_steps == 3).any(), "Terminated step leaked into imagination start batch!"
+
+    # 2) Train `JointWorldModel.term_head` on mixed safe vs crash states and verify discrimination
+    wm = JointWorldModel(hidden_dims=(128, 128)).to(DEVICE)
+    opt = torch.optim.AdamW(wm.parameters(), lr=3e-3)
+    s_mix = torch.cat([s_ok, s_crash], dim=0)
+    y_term = torch.cat([torch.zeros(N, device=DEVICE), torch.ones(N, device=DEVICE)], dim=0)
+    ref_mix = ref_adapter.get_frame(torch.zeros(2 * N, dtype=torch.long, device=DEVICE), torch.zeros(2 * N, dtype=torch.long, device=DEVICE))
+    assert (task.compute_hard_termination(s_mix, ref_mix) == (y_term > 0.5)).all()
+
+    for _ in range(40):
+        logits = wm.predict_termination_logit(task, s_mix, ref_mix)
+        loss_t = nn.functional.binary_cross_entropy_with_logits(logits, y_term)
+        opt.zero_grad()
+        loss_t.backward()
+        opt.step()
+
+    with torch.no_grad():
+        probs = torch.sigmoid(wm.predict_termination_logit(task, s_mix, ref_mix))
+    p_safe = float(probs[:N].mean().item())
+    p_crash = float(probs[N:].mean().item())
+    assert p_safe < 0.15 and p_crash > 0.85, f"term_head failed to separate safe ({p_safe:.3f}) vs crash ({p_crash:.3f})"
+    print(f"[PASS] Test 23: Pre-reset terminal capture, survivorship-free mask & learned term_head (p_safe={p_safe:.3f}, p_crash={p_crash:.3f})")
+
+
+def test_24_paper_scale_enc_dec_on_manifold_critic_and_wm_warmstart() -> None:
+    """Verify paper-scale (2048..256) dual-stream defaults, microbatch BPTT, on-manifold Critic & WM warm-start."""
+    from sugar_rl.supermimic.networks import EncDecSuperMimicPolicy
+
+    torch.manual_seed(2400)
+    default_cfg = SuperMimicTrainCfg()
+    assert default_cfg.wm_hidden_dims == (2048, 2048, 2048)
+    assert default_cfg.policy_arch == "enc_dec"
+    assert default_cfg.actor_hidden_dims == (2048, 1024, 512, 256)
+    assert default_cfg.actor_latent_dim == 32
+    assert default_cfg.use_ref_residual is False and default_cfg.legs_use_residual is False
+    assert default_cfg.bc_min_coef == 0.0 and default_cfg.bptt_grad_decay == 1.0
+    assert default_cfg.on_manifold_critic is True and default_cfg.init_wm_from_teacher is True
+
+    # Run 1 real paper-scale iteration with `imag_microbatches=2` + Stage 1 -> Stage 3 WM warm-start
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        b_ref = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        cfg_paper_s1 = SuperMimicTrainCfg(
+            steps_per_env=6,
+            replay_capacity=24,
+            wm_seq_len=4,
+            wm_updates_per_iter=1,
+            wm_batch_size=8,
+            wm_warmup_iters=0,
+            imagination_horizon=4,
+            imag_microbatches=2,
+            policy_updates_per_iter=1,
+            policy_batch_size=8,
+            save_interval=1,
+            enable_tensorboard=False,
+        )
+        t_s1 = SuperMimicTrainer(b_ref, tmp / "paper_s1", cfg_paper_s1)
+        assert isinstance(t_s1._raw_policy, EncDecSuperMimicPolicy)
+        assert t_s1._raw_policy.goal_dim == 656 and t_s1._raw_policy.state_dim == 234
+        s1_ckpt = t_s1.learn(max_iterations=1)
+
+        b_trk = _SyntheticSugarBridge(stage="tracker", num_envs=8, device=DEVICE)
+        cfg_paper_s3 = SuperMimicTrainCfg(
+            steps_per_env=6,
+            replay_capacity=24,
+            wm_seq_len=4,
+            wm_updates_per_iter=1,
+            wm_batch_size=8,
+            wm_warmup_iters=0,
+            imagination_horizon=4,
+            imag_microbatches=2,
+            policy_updates_per_iter=1,
+            policy_batch_size=8,
+            bc_anneal_iters=10,
+            save_interval=1,
+            enable_tensorboard=False,
+        )
+        t_s3 = SuperMimicTrainer(b_trk, tmp / "paper_s3", cfg_paper_s3, teacher_ckpt=s1_ckpt)
+        assert isinstance(t_s3._raw_policy, EncDecSuperMimicPolicy)
+        assert t_s3._raw_policy.goal_dim == 36 and t_s3._raw_policy.state_dim == 474
+        assert t_s3.wm_warm_started_from_teacher, "Stage 3 failed to warm-start JointWorldModel from Stage 1 Teacher!"
+        assert t_s3.current_bc_coef(iteration=15) == 0.0, "BC coefficient did not anneal completely to 0.0!"
+        s3_ckpt = t_s3.learn(max_iterations=1)
+
+        loaded_v3 = load_supermimic_policy(s3_ckpt, device=DEVICE)
+        assert isinstance(loaded_v3, EncDecSuperMimicPolicy)
+        z_lat = loaded_v3.encode_goal(b_trk.current_obs_dict["policy"])
+        assert z_lat.shape == (8, 32) and float(z_lat.abs().max().item()) <= 1.0
+
+    print("[PASS] Test 24: Paper-scale (2048..256 + 32D) dual-stream Actor, microbatch BPTT, on-manifold Critic & WM warm-start")
+
+
+def test_25_legacy_v2_compat_onnx_export_and_six_stage_metrics() -> None:
+    """Verify 100% backward compatibility with frozen v2 MLP checkpoints, ONNX export & 6-stage CarryStageTracker."""
+    from scripts.sim2sim.carry_stage_metrics import CarryStageTracker, summarize_stage_failures
+    from scripts.sim2sim.export_policy_onnx import export_supermimic_onnx
+    from sugar_rl.supermimic.networks import EncDecSuperMimicPolicy
+
+    torch.manual_seed(2500)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        # 1) Legacy v2 MLP checkpoint -> load_supermimic_policy & ONNX export (< 1e-5 parity)
+        v2_pol = SuperMimicPolicy(obs_dim=TRACKER_OBS_DIM, hidden_dims=(128, 64), legs_use_residual=True)
+        v2_ckpt = tmp / "legacy_v2_tracker.pt"
+        torch.save(
+            {
+                "format": "supermimic_sugar_v2",
+                "obs_dim": TRACKER_OBS_DIM,
+                "action_dim": 29,
+                "hidden_dims": (128, 64),
+                "use_ref_residual": True,
+                "legs_use_residual": True,
+                "policy_state_dict": v2_pol.state_dict(),
+            },
+            v2_ckpt,
+        )
+        loaded_v2 = load_supermimic_policy(v2_ckpt, device="cpu")
+        assert isinstance(loaded_v2, SuperMimicPolicy) and loaded_v2.legs_use_residual is True
+        rep_v2 = export_supermimic_onnx(v2_ckpt, tmp / "v2.onnx")
+        assert rep_v2["policy_arch"] == "mlp" and rep_v2["pytorch_wrapper_max_err"] < 1e-5
+
+        # 2) New v3 Dual-Stream checkpoint -> ONNX export (< 1e-5 parity)
+        v3_pol = EncDecSuperMimicPolicy(
+            obs_dim=TRACKER_OBS_DIM, enc_hidden_dims=(256, 128), dec_hidden_dims=(256, 128)
+        )
+        v3_ckpt = tmp / "new_v3_tracker.pt"
+        torch.save(
+            {
+                "format": "supermimic_sugar_v3",
+                "policy_arch": "enc_dec",
+                "obs_dim": TRACKER_OBS_DIM,
+                "action_dim": 29,
+                "goal_dim": 36,
+                "latent_dim": 32,
+                "enc_hidden_dims": (256, 128),
+                "dec_hidden_dims": (256, 128),
+                "use_ref_residual": False,
+                "legs_use_residual": False,
+                "policy_state_dict": v3_pol.state_dict(),
+            },
+            v3_ckpt,
+        )
+        rep_v3 = export_supermimic_onnx(v3_ckpt, tmp / "v3.onnx")
+        assert rep_v3["policy_arch"] == "enc_dec" and rep_v3["pytorch_wrapper_max_err"] < 1e-5
+
+        # Also verify frozen release `tracker_stand_v2.pt` if present locally
+        frozen_trk = REPO_ROOT / "sim2real" / "releases" / "sim2real_v1_rubber_hand" / "tracker_stand_v2.pt"
+        if frozen_trk.is_file():
+            pol_frz = load_supermimic_policy(frozen_trk, device="cpu")
+            assert isinstance(pol_frz, SuperMimicPolicy)
+            out_frz = pol_frz.act_inference(torch.zeros(2, TRACKER_OBS_DIM))
+            assert out_frz.shape == (2, 29) and torch.isfinite(out_frz).all()
+
+    # 3) Six-stage `CarryStageTracker` causal classification
+    # Case A: Never grasped
+    t_grasp = CarryStageTracker(rest_obj_z=0.17, goal_xy=(1.5, 0.0))
+    t_grasp.update(pelvis_z=0.75, obj_pos=(0.4, 0.0, 0.17), hand_contact=False)
+    r_a = t_grasp.finalize()
+    assert r_a["first_failed_stage"] == "grasp"
+
+    # Case B: Grasped & lifted, dropped mid-carry
+    t_carry = CarryStageTracker(rest_obj_z=0.17, goal_xy=(1.5, 0.0))
+    t_carry.update(pelvis_z=0.75, obj_pos=(0.4, 0.0, 0.35), hand_contact=True)
+    t_carry.update(pelvis_z=0.75, obj_pos=(0.7, 0.0, 0.18), hand_contact=False)
+    r_b = t_carry.finalize()
+    assert r_b["first_failed_stage"] == "carry"
+
+    # Case C: Clean carry, placement & quiet release -> 'none'
+    t_ok = CarryStageTracker(rest_obj_z=0.17, goal_xy=(1.5, 0.0), goal_z=0.17)
+    t_ok.update(pelvis_z=0.75, obj_pos=(0.4, 0.0, 0.38), hand_contact=True)
+    t_ok.update(pelvis_z=0.75, obj_pos=(1.46, 0.02, 0.175), obj_quat_wxyz=(1.0, 0.0, 0.0, 0.0), obj_lin_vel=(0.02, 0.0, 0.0))
+    r_c = t_ok.finalize()
+    assert r_c["first_failed_stage"] == "none"
+
+    agg = summarize_stage_failures([r_a, r_b, r_c])
+    assert agg["first_failed_stage_counts"]["none"] == 1 and agg["first_failed_stage_counts"]["carry"] == 1
+    print("[PASS] Test 25: Legacy v2 MLP compatibility, v2/v3 ONNX export parity & 6-stage CarryStageTracker verified")
 
 
 if __name__ == "__main__":
@@ -2892,4 +3254,8 @@ if __name__ == "__main__":
     test_19_anti_tiptoe_stance_and_54d_precision_upgrades()
     test_20_tracker_stand_v2_flat_feet_upright_gate_and_delay()
     test_21_causal_2step_40ms_action_delay()
-    print("\nALL 21 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_22_semi_implicit_euler_exact_inverse_and_zero_init()
+    test_23_pre_reset_terminal_capture_and_learned_term_head()
+    test_24_paper_scale_enc_dec_on_manifold_critic_and_wm_warmstart()
+    test_25_legacy_v2_compat_onnx_export_and_six_stage_metrics()
+    print("\nALL 25 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

@@ -13,6 +13,7 @@ from .hoi_task import (
     SDIM,
     SugarHOITask,
     TASK_PROFILES,
+    TERM_FEAT_DIM,
     TRACKER_CMD_DIM,
     TRACKER_OBS_DIM,
     TrackerHistoryState,
@@ -21,11 +22,13 @@ from .hoi_task import (
     resolve_task_profile,
 )
 from .networks import (
+    EncDecSuperMimicPolicy,
     JointWorldModel,
     RunningMeanStd,
     SuperMimicCritic,
     SuperMimicPolicy,
     build_residual_mask,
+    infer_policy_goal_dim,
 )
 from .replay import HOIReplayBuffer, ImaginationStartBatch, WMSequenceBatch
 from .trainer import SuperMimicTrainCfg, SuperMimicTrainer, load_supermimic_policy
@@ -40,6 +43,7 @@ from .urdf_kinematics import (
 __all__ = [
     "CONTACT_DIM",
     "DELTA_DIM",
+    "EncDecSuperMimicPolicy",
     "FKResult",
     "FUTURE_FRAMES",
     "FastTreeKinematics",
@@ -63,6 +67,7 @@ __all__ = [
     "SuperMimicTrainCfg",
     "SuperMimicTrainer",
     "TASK_PROFILES",
+    "TERM_FEAT_DIM",
     "TRACKER_CMD_DIM",
     "TRACKER_OBS_DIM",
     "TrackerHistoryState",
@@ -71,6 +76,7 @@ __all__ = [
     "XI_DIM",
     "assert_privileged_obs_aligned",
     "build_residual_mask",
+    "infer_policy_goal_dim",
     "load_supermimic_policy",
     "resolve_task_profile",
     "scale_physx_cfg_for_num_envs",

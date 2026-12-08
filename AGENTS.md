@@ -12,7 +12,7 @@
 - **本地 Windows（开发与 Sim-to-Sim 验收）**：
   - 保护本机既有的 Conda 环境（如 `DRL_env`），未经确认不得执行覆盖核心包版本的 `pip install -e` 或降级操作。
   - 修改代码并在本地运行单元测试后推送到 GitHub `v2-speed-opt` 分支；大文件目录（`outputs/`、`data/`、`logs/`、`descriptions/`）不提交至 GitHub。
-  - 历史旧文件（若外层仓库留存 `remote.py`、`docs/remote-server-*.md`）以及 Colab Notebook（`SuperMimic_SUGAR_Repro.ipynb`）保留作参考/归档；组内服务器训练**直接运行 Bash / Python 脚本，不再使用 `.ipynb` 且无需每次重装环境**。
+  - 不使用 Google Colab 进行训练；仓库内若留存历史旧文件或旧 `.ipynb` 仅作历史归档忽略，组内服务器训练**统一直接运行 Bash / Python 脚本，无需每次重装环境**。
 - **组内 Linux GPU 服务器（训练与 Rollout 采样）**：
   - 硬件：Ubuntu 22.04.2 LTS | 8 × RTX 4090（48 GB/卡）| 192 核 CPU | 503 GiB 内存 | `/home` 7.0 TB NVMe SSD。
   - 无 Docker / 无 `sudo` 权限，采用完全独立的 Conda 环境 **`yxm_fusion`**（不修改共用 `base` 环境及 `~/.bashrc`，不触碰同组其他成员的文件与进程）。
