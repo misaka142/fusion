@@ -422,9 +422,11 @@ def _discover_object_mesh(
             if spec_json.is_file():
                 return _load_box_spec_mesh(spec, spec_json, cache_dir)
 
-    # M1.1: CarryBox must strictly bind to OmniCarryBox `box_spec.json` (never silently fall back to `small_box`)
+    # M1.1: CarryBox must strictly bind to dataset `box_spec.json` (never silently fall back to `small_box`)
     if spec.task_name == "CarryBox":
-        default_spec_json = _FUSION_ROOT / "data" / "OmniCarryBox" / "box_spec.json"
+        default_spec_json = _FUSION_ROOT / "data" / "CarryBoxUnified" / "box_spec.json"
+        if not default_spec_json.is_file():
+            default_spec_json = _FUSION_ROOT / "data" / "OmniCarryBox" / "box_spec.json"
         if not default_spec_json.is_file():
             raise FileNotFoundError(
                 f"[Scene Builder] CarryBox requires `{default_spec_json}` (or `--motion_folder` containing `box_spec.json`). "

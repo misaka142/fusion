@@ -3556,6 +3556,161 @@ def test_27_async_actor_learner_pipeline() -> None:
     print("[PASS] Test 27: 2-GPU async Actor-Learner pipeline (cross-device isolation, ring slice sync, CUDA stream & resume)")
 
 
+def test_28_carrybox_unified_workflow_and_save_interval() -> None:
+    """Verify CarryBoxUnified calibrated box_spec override, SDK->BFS guard, and periodic checkpoint intervals."""
+    import ast
+    import json
+    import pathlib
+    import pickle
+    import tempfile
+    import numpy as np
+    from scripts.sim2sim.policy_runner import load_single_motion_clip
+    from scripts.sim2sim.scene_builder import G1_ISAACLAB_BFS_JOINT_NAMES, build_mujoco_scene_xml
+    from sugar_rl.supermimic.urdf_kinematics import G1_29DOF_SDK_JOINT_NAMES
+
+    # 1. Verify `apply_dataset_box_spec` applies calibrated friction_combine_mode & object DR bounds
+    obj_src = (REPO_ROOT / "source" / "sugar_rl" / "sugar_rl" / "assets" / "objects" / "objects.py").read_text(encoding="utf-8")
+    mod_ast = ast.parse(obj_src)
+    fn_node = next(n for n in mod_ast.body if isinstance(n, ast.FunctionDef) and n.name == "apply_dataset_box_spec")
+    fn_src = ast.get_source_segment(obj_src, fn_node)
+    assert fn_src is not None
+
+    class _Node:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+        def replace(self, **kw):
+            d = dict(self.__dict__)
+            d.update(kw)
+            return _Node(**d)
+
+    ns = {
+        "RigidObjectCfg": type("RigidObjectCfg", (_Node,), {"InitialStateCfg": _Node}),
+        "UsdFileCfg": _Node,
+        "sim_utils": _Node(RigidBodyPropertiesCfg=_Node, MassPropertiesCfg=_Node),
+    }
+    exec(fn_src, ns)
+    fn_apply = ns["apply_dataset_box_spec"]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        ds = tmp / "CarryBoxUnified"
+        ds.mkdir(parents=True)
+        (ds / "obj_aligned.usda").write_text("#usda 1.0\n", encoding="utf-8")
+        (ds / "box_spec.json").write_text(
+            json.dumps(
+                {
+                    "dataset": "carrybox_unified_v1",
+                    "usd_file": "obj_aligned.usda",
+                    "mass_kg": 0.75,
+                    "friction_combine_mode": "average",
+                    "obj_static_friction_range": [0.6, 1.2],
+                    "obj_dynamic_friction_range": [0.5, 1.1],
+                    "obj_restitution_range": [0.0, 0.2],
+                    "obj_mass_scale_range": [0.7, 1.3],
+                }
+            ),
+            encoding="utf-8",
+        )
+        t_mat = _Node(friction_combine_mode="multiply", static_friction=1.0, dynamic_friction=1.0)
+        stub_cfg = _Node(
+            scene=_Node(obj=_Node(prim_path="{ENV_REGEX_NS}/Obj"), terrain=_Node(physics_material=t_mat)),
+            sim=_Node(physics_material=t_mat),
+            events=_Node(
+                obj_physics_material=_Node(params={"static_friction_range": (0.2, 0.8), "dynamic_friction_range": (0.2, 0.8), "restitution_range": (0.0, 0.5)}),
+                obj_mass=_Node(params={"mass_distribution_params": (0.5, 2.0)}),
+            ),
+        )
+        assert fn_apply(stub_cfg, str(ds)) is True
+        assert abs(stub_cfg.scene.obj.spawn.mass_props.mass - 0.75) < 1e-6
+        assert stub_cfg.scene.terrain.physics_material.friction_combine_mode == "average"
+        assert stub_cfg.sim.physics_material.friction_combine_mode == "average"
+        assert stub_cfg.events.obj_physics_material.params["static_friction_range"] == (0.6, 1.2)
+        assert stub_cfg.events.obj_mass.params["mass_distribution_params"] == (0.7, 1.3)
+
+        # 2. Verify SDK -> BFS automatic guard in `load_single_motion_clip` vs explicit `joint_order='bfs'`
+        q_sdk = np.arange(29, dtype=np.float32)[None, :].repeat(6, axis=0) * 0.01
+        sdk_map = {n: i for i, n in enumerate(G1_29DOF_SDK_JOINT_NAMES)}
+        q_bfs_expected = q_sdk[:, [sdk_map[n] for n in G1_ISAACLAB_BFS_JOINT_NAMES]]
+
+        for sub_name, j_arr, j_ord in (("data_000", q_sdk, "sdk"), ("data_001", q_bfs_expected, "bfs")):
+            cdir = ds / sub_name
+            cdir.mkdir(parents=True)
+            (cdir / "clip_meta.json").write_text("{}", encoding="utf-8")
+            np.savez(
+                cdir / "robot_50hz.npz",
+                joint_order=np.asarray(j_ord),
+                joint_pos=j_arr,
+                joint_vel=j_arr * 2.0,
+                body_pos_w=np.zeros((6, 35, 3), dtype=np.float32),
+                body_quat_w=np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (6, 35, 1)),
+                body_lin_vel_w=np.zeros((6, 35, 3), dtype=np.float32),
+                body_ang_vel_w=np.zeros((6, 35, 3), dtype=np.float32),
+            )
+            with open(cdir / "obj_motion_global_50hz.pkl", "wb") as f:
+                pickle.dump(
+                    {
+                        "obj_trans": np.zeros((6, 3), dtype=np.float32),
+                        "obj_rot": np.repeat(np.eye(3, dtype=np.float32)[None, ...], 6, axis=0),
+                        "obj_lin_vel": np.zeros((6, 3), dtype=np.float32),
+                        "obj_ang_vel": np.zeros((6, 3), dtype=np.float32),
+                    },
+                    f,
+                )
+            np.save(cdir / "contact_labels_50hz.npy", np.ones((6,), dtype=bool))
+
+        clip_from_sdk = load_single_motion_clip(ds, motion_index=0, device="cpu")
+        clip_from_bfs = load_single_motion_clip(ds, motion_index=1, device="cpu")
+        assert torch.allclose(clip_from_sdk.joint_pos_bfs, torch.from_numpy(q_bfs_expected))
+        assert torch.allclose(clip_from_bfs.joint_pos_bfs, torch.from_numpy(q_bfs_expected))
+
+        # 3. Verify 2-GPU pipeline periodic checkpoint saving (`save_interval=2` over `max_iterations=7` -> 2, 4, 6 + latest)
+        b_p = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        cfg_p = SuperMimicTrainCfg(
+            steps_per_env=6,
+            replay_capacity=24,
+            wm_hidden_dims=(64, 64),
+            actor_hidden_dims=(64, 64),
+            wm_seq_len=4,
+            wm_updates_per_iter=1,
+            wm_batch_size=8,
+            wm_warmup_iters=1,
+            imagination_horizon=4,
+            policy_updates_per_iter=1,
+            policy_batch_size=8,
+            save_interval=2,
+            pipeline=True,
+            learner_device="cpu",
+            enable_tensorboard=False,
+        )
+        ckpt_dir = tmp / "pipe_interval_test"
+        tr_p = SuperMimicTrainer(b_p, ckpt_dir, cfg_p)
+        final_p = tr_p.learn(max_iterations=7)
+        for expected_it in (2, 4, 6):
+            assert (ckpt_dir / f"model_{expected_it}.pt").is_file(), f"Missing periodic checkpoint model_{expected_it}.pt"
+        assert final_p == ckpt_dir / "model_6.pt" and (ckpt_dir / "model_latest.pt").is_file()
+
+    # 4. If imported `data/CarryBoxUnified` is present locally, verify its converted assets & MuJoCo scene compilation
+    local_unified = REPO_ROOT / "data" / "CarryBoxUnified"
+    if local_unified.is_dir() and (local_unified / "box_spec.json").is_file():
+        for req_f in ("obj_aligned.obj", "obj_aligned.usda", "data_000/robot_50hz.npz"):
+            assert (local_unified / req_f).is_file(), f"Missing {req_f} in data/CarryBoxUnified"
+        c0 = load_single_motion_clip(local_unified, motion_index=0, device="cpu")
+        assert c0.joint_pos_bfs.shape[1] == 29
+        with tempfile.TemporaryDirectory() as xml_tmp:
+            xml_p, sp_u, _ = build_mujoco_scene_xml(
+                "CarryBox",
+                descriptions_dir=REPO_ROOT / "descriptions",
+                output_xml_path=pathlib.Path(xml_tmp) / "u.xml",
+                motion_folder=local_unified,
+            )
+            assert xml_p.is_file() and abs(sp_u.object_mass - 0.75) < 1e-5
+            assert np.allclose(sp_u.default_half_extents, (0.17, 0.15, 0.14), atol=1e-3)
+
+    print("[PASS] Test 28: CarryBoxUnified calibrated box_spec, SDK->BFS guard & periodic pipeline checkpointing")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -3585,4 +3740,5 @@ if __name__ == "__main__":
     test_25_legacy_v2_compat_onnx_export_and_six_stage_metrics()
     test_26_partymimic_recipe_and_v4_review_fixes()
     test_27_async_actor_learner_pipeline()
-    print("\nALL 27 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_28_carrybox_unified_workflow_and_save_interval()
+    print("\nALL 28 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

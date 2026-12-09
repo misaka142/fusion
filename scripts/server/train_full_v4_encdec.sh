@@ -87,7 +87,9 @@ export PRIVACY_CONSENT=Y
 TASK_NAME="${TASK_NAME:-CarryBox}"
 EXP_NAME="${EXP_NAME:-sm_v4_encdec}"
 if [[ -z "${RAW_MOTION_DIR:-}" ]]; then
-    if [[ "${TASK_NAME}" == "CarryBox" && -d "${REPO_DIR}/data/OmniCarryBox" ]]; then
+    if [[ "${TASK_NAME}" == "CarryBox" && -d "${REPO_DIR}/data/CarryBoxUnified" ]]; then
+        RAW_MOTION_DIR="data/CarryBoxUnified"
+    elif [[ "${TASK_NAME}" == "CarryBox" && -d "${REPO_DIR}/data/OmniCarryBox" ]]; then
         RAW_MOTION_DIR="data/OmniCarryBox"
     else
         RAW_MOTION_DIR="data/${TASK_NAME}"

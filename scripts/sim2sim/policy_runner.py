@@ -222,8 +222,23 @@ def load_single_motion_clip(
         clip_dir = sub_dirs[int(motion_index) % len(sub_dirs)]
 
     with np.load(clip_dir / "robot_50hz.npz") as rob_npz:
-        jpos = torch.as_tensor(rob_npz["joint_pos"], dtype=torch.float32, device=device)
-        jvel = torch.as_tensor(rob_npz["joint_vel"], dtype=torch.float32, device=device)
+        jp_np = np.asarray(rob_npz["joint_pos"], dtype=np.float32)
+        jv_np = np.asarray(rob_npz["joint_vel"], dtype=np.float32)
+        explicit_order = str(rob_npz["joint_order"].item()).lower() if "joint_order" in rob_npz.files else ""
+        is_sdk_clip = (
+            explicit_order == "sdk"
+            or (
+                explicit_order not in ("bfs", "sim", "isaac")
+                and ((clip_dir / "clip_meta.json").is_file() or (clip_dir / "phase_meta_50hz.npz").is_file())
+            )
+        )
+        if is_sdk_clip and jp_np.shape[-1] == 29:
+            sdk_map = {n: idx for idx, n in enumerate(G1_29DOF_SDK_JOINT_NAMES)}
+            sdk_to_bfs = [sdk_map[n] for n in G1_ISAACLAB_BFS_JOINT_NAMES]
+            jp_np = jp_np[:, sdk_to_bfs]
+            jv_np = jv_np[:, sdk_to_bfs]
+        jpos = torch.as_tensor(jp_np, dtype=torch.float32, device=device)
+        jvel = torch.as_tensor(jv_np, dtype=torch.float32, device=device)
         bpos = torch.as_tensor(rob_npz["body_pos_w"], dtype=torch.float32, device=device)
         bquat = torch.as_tensor(rob_npz["body_quat_w"], dtype=torch.float32, device=device)
         blin = torch.as_tensor(rob_npz["body_lin_vel_w"], dtype=torch.float32, device=device)

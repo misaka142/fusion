@@ -100,11 +100,34 @@ class MotionLoader:
         self.time_step_total_permotion = torch.tensor(time_step_total_permotion, dtype=torch.int64, device=device)
         self.num_motion = num_motion
 
+        # Canonical Unitree SDK -> IsaacLab BFS 29-DoF joint index map (guards raw SDK-ordered clips)
+        _sdk_to_bfs_29 = [
+            0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 22, 4, 10,
+            16, 23, 5, 11, 17, 24, 18, 25, 19, 26, 20, 27, 21, 28,
+        ]
+
         for i in range(num_motion):
             robot_data, object_data = data_list[i]
             t = time_step_total_permotion[i]
-            self.joint_pos[i, :t] = torch.tensor(robot_data["joint_pos"], dtype=torch.float32, device=device)
-            self.joint_vel[i, :t] = torch.tensor(robot_data["joint_vel"], dtype=torch.float32, device=device)
+            jp_np = np.asarray(robot_data["joint_pos"], dtype=np.float32)[:t]
+            jv_np = np.asarray(robot_data["joint_vel"], dtype=np.float32)[:t]
+            explicit_order = str(robot_data["joint_order"].item()).lower() if "joint_order" in robot_data else ""
+            is_sdk_clip = (
+                explicit_order == "sdk"
+                or (
+                    explicit_order not in ("bfs", "sim", "isaac")
+                    and (
+                        (motion_list[i] / "clip_meta.json").is_file()
+                        or (motion_list[i] / "phase_meta_50hz.npz").is_file()
+                    )
+                )
+            )
+            if is_sdk_clip and jp_np.shape[-1] == 29:
+                jp_np = jp_np[:, _sdk_to_bfs_29]
+                jv_np = jv_np[:, _sdk_to_bfs_29]
+
+            self.joint_pos[i, :t] = torch.tensor(jp_np, dtype=torch.float32, device=device)
+            self.joint_vel[i, :t] = torch.tensor(jv_np, dtype=torch.float32, device=device)
 
             # The rollout saved 14 used bodies, which is inconsistent with the original 35.
             if robot_data["body_pos_w"].shape[1] == len(self._body_indexes):

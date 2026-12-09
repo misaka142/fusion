@@ -115,10 +115,42 @@ def apply_dataset_box_spec(env_cfg, *motion_folders: str | None) -> bool:
                 ),
                 init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 0.0)),
             )
+
+            # Optional calibrated friction combine mode & object DR bounds from `box_spec.json`
+            f_mode = meta.get("friction_combine_mode")
+            terrain_obj = getattr(getattr(env_cfg, "scene", None), "terrain", None)
+            terrain_mat = getattr(terrain_obj, "physics_material", None)
+            if f_mode and terrain_mat is not None:
+                if hasattr(terrain_mat, "replace"):
+                    terrain_mat = terrain_mat.replace(friction_combine_mode=str(f_mode))
+                    terrain_obj.physics_material = terrain_mat
+                else:
+                    terrain_mat.friction_combine_mode = str(f_mode)
+                sim_obj = getattr(env_cfg, "sim", None)
+                if sim_obj is not None and hasattr(sim_obj, "physics_material"):
+                    sim_obj.physics_material = terrain_mat
+
+            events_obj = getattr(env_cfg, "events", None)
+            if events_obj is not None:
+                obj_mat_ev = getattr(events_obj, "obj_physics_material", None)
+                mat_params = getattr(obj_mat_ev, "params", None)
+                if isinstance(mat_params, dict):
+                    if "obj_static_friction_range" in meta:
+                        mat_params["static_friction_range"] = tuple(float(x) for x in meta["obj_static_friction_range"])
+                    if "obj_dynamic_friction_range" in meta:
+                        mat_params["dynamic_friction_range"] = tuple(float(x) for x in meta["obj_dynamic_friction_range"])
+                    if "obj_restitution_range" in meta:
+                        mat_params["restitution_range"] = tuple(float(x) for x in meta["obj_restitution_range"])
+
+                obj_mass_ev = getattr(events_obj, "obj_mass", None)
+                mass_params = getattr(obj_mass_ev, "params", None)
+                if isinstance(mass_params, dict) and "obj_mass_scale_range" in meta:
+                    mass_params["mass_distribution_params"] = tuple(float(x) for x in meta["obj_mass_scale_range"])
+
             print(
                 f"[Dataset Box Override] Loaded `{cand}` ({meta.get('dataset', 'custom')}): "
                 f"UsdFileCfg convexHull usd_path=`{usd_path.resolve()}`, mass={mass} kg, "
-                f"max_depenetration_velocity=1.0"
+                f"friction_combine={f_mode or 'default'}, max_depenetration_velocity=1.0"
             )
             return True
     return False
