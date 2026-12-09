@@ -158,8 +158,21 @@ def analyze_one(path: str, groups: dict[str, np.ndarray], ref: _RefData | None) 
         if idx.size:
             out[f"joint_err_rms_{name}"] = _rms(q[:, idx] - q_ref[:, idx])
 
-    # Placement
+    # Placement & terminal upright balance
     obj_w, root_w = d["obj_pos_w"], d["root_pos_w"]
+    out["end_pelvis_z_m"] = float(root_w[-1, 2])
+    if "project_gravity" in d.files:
+        pg_z = np.asarray(d["project_gravity"], dtype=np.float64)[:, 2]
+        end_tilt = float(np.degrees(np.arccos(np.clip(-pg_z[-1], -1.0, 1.0))))
+        w_t = min(10, len(root_w))
+        end_up = (
+            (float(root_w[-1, 2]) >= 0.58)
+            and (float(np.min(root_w[-w_t:, 2])) >= 0.54)
+            and (float(pg_z[-1]) <= -0.90)
+            and (float(np.max(pg_z[-w_t:])) <= -0.84)
+        )
+        out["end_tilt_deg"] = end_tilt
+        out["end_upright_ok"] = float(end_up)
     out["final_obj_err_m"] = float(np.linalg.norm(d["obj_pos_b"][-1] - d["target_obj_pos_b"][-1]))
     r = _last_release(d["hands_contact_label"])
     out["release_frame"] = float(r) if r is not None else float("nan")

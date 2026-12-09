@@ -130,6 +130,8 @@ def _run_one_episode(
     fall_info: dict[str, Any] = {}
     info: dict[str, float] = {}
     post_qvels: list[float] = []
+    tail_pz: list[float] = []
+    tail_tilt: list[float] = []
 
     for step in range(1, max_steps + 1):
         info = runner.step()
@@ -137,6 +139,9 @@ def _run_one_episode(
         oz = float(info["obj_z"])
         min_pz = min(min_pz, pz)
         max_obj_z = max(max_obj_z, oz)
+        tail_pz.append(pz)
+        if len(tail_pz) > 10:
+            tail_pz.pop(0)
         if step <= 15:
             early_min_pz_15 = min(early_min_pz_15, pz)
         max_cmd_jump = max(max_cmd_jump, float(info["cmd_jump_rad"]))
@@ -156,6 +161,9 @@ def _run_one_episode(
 
         grav = runner.history.project_gravity[0, -1].detach().cpu().numpy()
         tilt_deg, fwd_pitch_deg, right_roll_deg = _tilt_from_proj_grav(float(grav[0]), float(grav[1]), float(grav[2]))
+        tail_tilt.append(tilt_deg)
+        if len(tail_tilt) > 10:
+            tail_tilt.pop(0)
         if pz >= FALL_PELVIS_Z_THRESH:
             max_fwd_pitch_deg = max(max_fwd_pitch_deg, fwd_pitch_deg)
             max_abs_roll_deg = max(max_abs_roll_deg, abs(right_roll_deg))
@@ -193,9 +201,22 @@ def _run_one_episode(
             }
             break
 
+    end_pz = tail_pz[-1] if tail_pz else min_pz
+    end_tilt = tail_tilt[-1] if tail_tilt else 90.0
+    end_upright_ok = (
+        (not fell)
+        and (len(tail_pz) > 0)
+        and (end_pz >= 0.58)
+        and (min(tail_pz) >= 0.52)
+        and (end_tilt <= 25.0)
+        and (max(tail_tilt) <= 32.0)
+    )
     return {
         "seed": int(seed),
         "fell": fell,
+        "end_upright_ok": bool(end_upright_ok),
+        "end_pelvis_z": round(end_pz, 3),
+        "end_tilt_deg": round(end_tilt, 1),
         "has_lifted": bool(runner.has_lifted_box),
         "has_settled": bool(runner.first_settle_step >= 0),
         "is_latched": bool(runner.is_latched),
@@ -228,7 +249,8 @@ def _summarize(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     errs = [e["pre_latch_xy_err_m"] for e in episodes if e["pre_latch_xy_err_m"] is not None]
     return {
         "n_runs": len(episodes),
-        "no_fall_rate": round(sum(not e["fell"] for e in episodes) / n, 4),
+        "no_fall_rate": round(sum((not e["fell"]) and bool(e.get("end_upright_ok", True)) for e in episodes) / n, 4),
+        "end_upright_rate": round(sum(bool(e.get("end_upright_ok", not e["fell"])) for e in episodes) / n, 4),
         "lift_rate": round(sum(e["has_lifted"] for e in episodes) / n, 4),
         "settle_rate": round(sum(e["has_settled"] for e in episodes) / n, 4),
         "latch_rate": round(sum(e["is_latched"] for e in episodes) / n, 4),

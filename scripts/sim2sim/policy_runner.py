@@ -1159,8 +1159,8 @@ class MuJoCoSim2SimRunner:
                     )
                     cond_rel = contact_val < 0.25
                     cond_rob = (
-                        (pel_z > 0.50)
-                        and (proj_grav_z < -0.20)
+                        (pel_z >= 0.58)
+                        and (proj_grav_z <= -0.90)
                         and (st_next["max_ankle_z"] <= 0.085)
                     )
                     if cond_box and cond_rel and cond_rob:
@@ -1170,7 +1170,7 @@ class MuJoCoSim2SimRunner:
                     else:
                         self.settle_counter = 0
 
-                    if self.settle_counter >= self.settle_latch_frames:
+                    if cond_box and cond_rel and cond_rob and self.settle_counter >= self.settle_latch_frames:
                         self.is_latched = True
                         self.latch_step = self.step_count
                         self.latched_target_xy = self.target_pos_w[0, :2].clone()
@@ -1233,10 +1233,13 @@ class MuJoCoSim2SimRunner:
             self.current_cmd_36 = self._get_replay_command(self.step_count)
             self.current_cmd_36_bfs = self._get_clip_command_bfs(self.step_count)
 
+        proj_grav_z_ret = float(st_next["project_gravity"][0, 2].item())
+        pelvis_tilt_deg = float(np.degrees(np.arccos(np.clip(-proj_grav_z_ret, -1.0, 1.0))))
         return {
             "step": float(self.step_count),
             "sim_time_s": float(self.mj_data.time),
             "pelvis_z": float(st_next["root_pos_w"][0, 2].item()),
+            "pelvis_tilt_deg": pelvis_tilt_deg,
             "torso_z": float(st_next["anchor_pos_w"][0, 2].item()),
             "obj_z": obj_z,
             "goal_dist_m": goal_dist,

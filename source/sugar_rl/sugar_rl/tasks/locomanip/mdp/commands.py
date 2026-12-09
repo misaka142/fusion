@@ -1501,8 +1501,13 @@ class MotionCommand(CommandTerm):
                 motion_ids = self.candidate_motion_id[valid_envs]
                 time_steps = self.candidate_time_steps[valid_envs]
                 
-                # Filter out timestep 0 to protect the original reference-trajectory start point
-                updatable_mask = time_steps > 0
+                # Filter out timestep 0 (protect ref start) and collapsed/tilted candidates on upright ref frames
+                ref_cand_z = self.motion._body_pos_w[motion_ids, time_steps, 0, 2]
+                cand_z = self.candidate_states['root_pos_w'][valid_envs, 2]
+                cand_q = self.candidate_states['root_quat_w'][valid_envs]
+                cand_r22 = 1.0 - 2.0 * (cand_q[:, 1] * cand_q[:, 1] + cand_q[:, 2] * cand_q[:, 2])
+                cand_pose_ok = (ref_cand_z < 0.62) | ((cand_z >= 0.50) & (cand_r22 >= 0.75))
+                updatable_mask = (time_steps > 0) & cand_pose_ok
                 valid_envs = valid_envs[updatable_mask]
                 motion_ids = motion_ids[updatable_mask]
                 time_steps = time_steps[updatable_mask]

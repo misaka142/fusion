@@ -3865,6 +3865,35 @@ def test_29_crash_guards_and_upright_completion_gates() -> None:
     assert (not ok_t_crouch) and "not_upright" in rt_crouch
     assert (not ok_t_fallv) and "falling" in rt_fallv
 
+    # Tracker `process_data_to_dict` MUST enforce upright gate on terminal windows even when `hindsight_relabel=False`
+    with tempfile.TemporaryDirectory() as tmpdir_trk:
+        p_bad_trk = pathlib.Path(tmpdir_trk) / "motion_0_env_0_t0-19_idx_0.npz"
+        bad_d = _make_rollout_dict(end_pz=0.44, end_pg_z=-0.78)
+        bad_d.update(
+            {
+                "ref_joint_pos": np.zeros((T_sim, 29), dtype=np.float32),
+                "ref_root_lin_vel_b": np.zeros((T_sim, 3), dtype=np.float32),
+                "ref_root_ang_vel_b": np.zeros((T_sim, 3), dtype=np.float32),
+                "ref_contact_label": np.zeros((T_sim,), dtype=np.float32),
+                "joint_pos": np.zeros((T_sim, 29), dtype=np.float32),
+                "obj_pos_b": np.zeros((T_sim, 3), dtype=np.float32),
+                "obj_quat_b": np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (T_sim, 1)),
+                "target_obj_pos_b": np.zeros((T_sim, 3), dtype=np.float32),
+                "target_obj_quat_b": np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (T_sim, 1)),
+            }
+        )
+        np.savez(p_bad_trk, **bad_d)
+        ep_rej, _, _, rej_msg = mod_trk.process_data_to_dict(str(p_bad_trk), hindsight_relabel=False)
+        assert ep_rej is None and ("tilted" in rej_msg or "not_upright" in rej_msg), f"Expected rejection, got {rej_msg}"
+        ep_allow, _, _, _ = mod_trk.process_data_to_dict(str(p_bad_trk), hindsight_relabel=False, upright_filter=False)
+        assert ep_allow is not None
+
+    # Verify Tracker closed-loop runner tightens latch uprightness & exports `pelvis_tilt_deg` to `eval_benchmarks.py`
+    pr_src = (REPO_ROOT / "scripts" / "sim2sim" / "policy_runner.py").read_text(encoding="utf-8")
+    assert "(pel_z >= 0.58)" in pr_src and "(proj_grav_z <= -0.90)" in pr_src and '"pelvis_tilt_deg"' in pr_src
+    eb_src = (REPO_ROOT / "scripts" / "sim2sim" / "eval_benchmarks.py").read_text(encoding="utf-8")
+    assert 'pelvis_tilt_deg=info["pelvis_tilt_deg"]' in eb_src and "no_fall = (not fell) and end_upright_ok" in eb_src
+
     # CarryStageTracker: box placed accurately, but robot stays crouched / tilts while standing up -> fails `release`
     trk_bad = CarryStageTracker(rest_obj_z=0.14, goal_xy=(1.0, 0.0), goal_z=0.14)
     trk_bad.update(pelvis_z=0.74, pelvis_tilt_deg=3.0, obj_pos=(0.0, 0.0, 0.14), hand_contact=True)

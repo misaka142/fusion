@@ -202,6 +202,7 @@ def _run_single_autonomous_episode(
         min_pz = min(min_pz, info["pelvis_z"])
         stage_trk.update(
             pelvis_z=info["pelvis_z"],
+            pelvis_tilt_deg=info["pelvis_tilt_deg"],
             obj_pos=runner.mj_data.qpos[o_adr : o_adr + 3],
             obj_quat_wxyz=runner.mj_data.qpos[o_adr + 3 : o_adr + 7],
             obj_lin_vel=runner.mj_data.qvel[ov_adr : ov_adr + 3],
@@ -234,10 +235,14 @@ def _run_single_autonomous_episode(
         pre_latch_err = float(info.get("goal_dist_xy_m", float("nan")))
 
     post_qvel_med = _nanmedian(post_qvels) if post_qvels else float("nan")
-    deadlocked = (not fell) and (not runner.has_lifted_box) and (runner.deadlock_escapes > 0 or _nanmedian(qvels_tail) < 0.35)
+    stage_info = stage_trk.finalize()
+    end_upright_ok = bool(stage_info["end_upright_ok"])
+    no_fall = (not fell) and end_upright_ok
+    deadlocked = no_fall and (not runner.has_lifted_box) and (runner.deadlock_escapes > 0 or _nanmedian(qvels_tail) < 0.35)
 
     return {
         "fell": fell,
+        "no_fall": no_fall,
         "min_pelvis_z": min_pz,
         "has_lifted_box": bool(runner.has_lifted_box),
         "has_settled": bool(runner.first_settle_step >= 0),
@@ -250,19 +255,21 @@ def _run_single_autonomous_episode(
         "final_xy_err_m": float(info.get("goal_dist_xy_m", float("nan"))),
         "post_qvel_med_rads": post_qvel_med,
         "carry_pitch_rms_rads": float(np.sqrt(np.mean(np.square(carry_pitch_rates)))) if carry_pitch_rates else float("nan"),
-        **stage_trk.finalize(),
+        **stage_info,
     }
 
 
 def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     n = max(1, len(episodes))
-    non_fall = [e for e in episodes if not e["fell"]]
+    non_fall = [e for e in episodes if bool(e.get("no_fall", not e["fell"]))]
     b_jump = _nanmean([e["boundary_jump_mean_rad"] for e in non_fall])
     i_jump = _nanmean([e["inner_jump_mean_rad"] for e in non_fall])
     ratio = (b_jump / i_jump) if (np.isfinite(b_jump) and np.isfinite(i_jump) and i_jump > 1e-6) else float("nan")
+    stage_summary = summarize_stage_failures(episodes)
     return {
         "n_runs": float(len(episodes)),
         "no_fall_rate": len(non_fall) / float(n),
+        "full_success_rate": float(stage_summary["stage_release_pass_rate"]),
         "lift_rate": sum(int(e["has_lifted_box"]) for e in episodes) / float(n),
         "settle_rate": sum(int(e.get("has_settled", False)) for e in episodes) / float(n),
         "latch_rate": sum(int(e["is_latched"]) for e in episodes) / float(n),
@@ -273,7 +280,7 @@ def _aggregate_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "p3_post_qvel_med_rads": _nanmedian([e["post_qvel_med_rads"] for e in non_fall]),
         "p3_deadlock_rate": sum(int(e["deadlocked"]) for e in episodes) / float(n),
         "p5_carry_pitch_rms_rads": _nanmedian([e["carry_pitch_rms_rads"] for e in non_fall]),
-        **summarize_stage_failures(episodes),
+        **stage_summary,
     }
 
 
