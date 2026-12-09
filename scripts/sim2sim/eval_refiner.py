@@ -299,15 +299,22 @@ class MuJoCoRefinerRunner:
         }
 
 
-def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> dict[str, Any]:
+def run_benchmark(
+    runner: MuJoCoRefinerRunner,
+    max_clips: int | None = None,
+    post_stand_steps: int = 25,
+) -> dict[str, Any]:
     sub_dirs = sorted([d for d in runner.motion_folder.glob("data_*") if d.is_dir()])
     n_total = len(sub_dirs) if max_clips is None else min(len(sub_dirs), int(max_clips))
+    extra_stand = max(0, int(post_stand_steps))
     rows: list[dict[str, Any]] = []
     for idx in range(n_total):
         clip = runner.load_and_reset(idx)
         min_pz, max_tilt, max_tilt_exc, max_oz = 999.0, 0.0, 0.0, 0.0
         rest_oz = float(clip.obj_pos_w[0, 2].item())
         goal_pos_np = clip.obj_pos_w[-1].cpu().numpy()
+        ref_end_upright = float(clip.root_pos_w[-1, 2].item()) >= 0.62
+        total_eval_steps = clip.length + (extra_stand if ref_end_upright else 0)
         stage_trk = CarryStageTracker(
             rest_obj_z=rest_oz,
             goal_xy=goal_pos_np[:2],
@@ -320,7 +327,7 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
         d2_list: list[float] = []
         info: dict[str, float] = {}
         o_adr, ov_adr = runner.obj_qpos_adr, runner.obj_dof_adr
-        for _ in range(clip.length):
+        for _ in range(total_eval_steps):
             info = runner.step()
             min_pz = min(min_pz, info["pelvis_z"])
             max_tilt = max(max_tilt, info["pelvis_tilt_deg"])
@@ -328,6 +335,7 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
             max_oz = max(max_oz, info["obj_z"])
             stage_trk.update(
                 pelvis_z=info["pelvis_z"],
+                pelvis_tilt_deg=info["pelvis_tilt_deg"],
                 obj_pos=runner.mj_data.qpos[o_adr : o_adr + 3],
                 obj_quat_wxyz=runner.mj_data.qpos[o_adr + 3 : o_adr + 7],
                 obj_lin_vel=runner.mj_data.qvel[ov_adr : ov_adr + 3],
@@ -338,11 +346,12 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
                 d2_list.append(info["action_d2_rms"])
             if info["pelvis_z"] < 0.35:
                 break
-        no_fall = (min_pz >= 0.38) and (max_tilt_exc < 35.0)
+        stage_info = stage_trk.finalize()
+        end_upright_ok = bool(stage_info["end_upright_ok"]) if ref_end_upright else True
+        no_fall = (min_pz >= 0.38) and (max_tilt_exc < 35.0) and end_upright_ok
         legacy_pz045 = min_pz >= 0.45
         lifted = max_oz > rest_oz + 0.12
         final_err = float(info.get("final_obj_err_xy_m", float("nan")))
-        stage_info = stage_trk.finalize()
         rows.append(
             {
                 "clip": clip.clip_name,
@@ -364,10 +373,13 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
             }
         )
     ok_rows = [r for r in rows if r["no_fall"]]
+    stage_summary = summarize_stage_failures(rows)
     summary = {
         "n_clips": n_total,
+        "post_stand_steps": extra_stand,
         "no_fall_rate": len(ok_rows) / max(1, n_total),
         "no_fall_count": len(ok_rows),
+        "full_success_rate": float(stage_summary["stage_release_pass_rate"]),
         "legacy_pz045_rate": sum(int(r["legacy_pz045"]) for r in rows) / max(1, n_total),
         "lift_rate": sum(int(r["lifted"]) for r in rows) / max(1, n_total),
         "obj_err_le_10cm_rate": sum(int(r["no_fall"] and r["final_obj_err_xy_m"] <= 0.10) for r in rows) / max(1, n_total),
@@ -380,7 +392,7 @@ def run_benchmark(runner: MuJoCoRefinerRunner, max_clips: int | None = None) -> 
         "no_fall_median_end_qvel_norm": float(np.nanmedian([r["end_qvel_norm"] for r in ok_rows])) if ok_rows else float("nan"),
         "median_ref_end_qvel_norm": float(np.nanmedian([r["ref_end_qvel_norm"] for r in rows])),
         "no_fall_median_end_foot_tilt_deg": float(np.nanmedian([r["end_foot_tilt_deg"] for r in ok_rows])) if ok_rows else float("nan"),
-        **summarize_stage_failures(rows),
+        **stage_summary,
     }
     return {"summary": summary, "per_clip": rows}
 
@@ -394,6 +406,12 @@ def main() -> None:
     p.add_argument("--device", type=str, default="cpu", help="Torch device ('cpu' is fastest for B=1 MuJoCo rollout).")
     p.add_argument("--benchmark", action="store_true", help="Run headless MuJoCo benchmark across dataset clips.")
     p.add_argument("--max_clips", type=int, default=None, help="Optional cap on clips in --benchmark mode.")
+    p.add_argument(
+        "--post_stand_steps",
+        type=int,
+        default=25,
+        help="Extra 50Hz hold steps after clip end to verify upright balance without falling (default 25 = 0.50s).",
+    )
     p.add_argument("--out_json", type=str, default=None, help="Optional output path for benchmark JSON.")
     p.add_argument("--no_realtime", action="store_true", help="Do not sleep in viewer.")
     args = p.parse_args()
@@ -407,7 +425,7 @@ def main() -> None:
 
     if args.benchmark or args.max_clips is not None or args.out_json is not None:
         t0 = time.perf_counter()
-        res = run_benchmark(runner, max_clips=args.max_clips)
+        res = run_benchmark(runner, max_clips=args.max_clips, post_stand_steps=args.post_stand_steps)
         print("\n=== Stage 1 Refiner (890-D) 500Hz MuJoCo Benchmark ===")
         for k, v in res["summary"].items():
             print(f"  {k:34s}: {v:.4f}" if isinstance(v, float) else f"  {k:34s}: {v}")
@@ -458,10 +476,12 @@ def main() -> None:
                         f"| tilt={info['pelvis_tilt_deg']:.1f}deg | j_rms={info['joint_err_rms_rad']:.3f}rad "
                         f"| obj_err={info['obj_xy_err_m']:.3f}m"
                     )
-                if runner.step_count >= clip.length or info["pelvis_z"] < 0.35:
+                extra_stand_v = max(0, int(args.post_stand_steps)) if float(clip.root_pos_w[-1, 2].item()) >= 0.62 else 0
+                if runner.step_count >= clip.length + extra_stand_v or info["pelvis_z"] < 0.35:
                     print(
-                        f"[End] {clip.clip_name} step={runner.step_count}/{clip.length} "
-                        f"pz={info['pelvis_z']:.3f} final_obj_err={info['final_obj_err_xy_m']:.3f}m (auto-restarting)"
+                        f"[End] {clip.clip_name} step={runner.step_count}/{clip.length}+{extra_stand_v} "
+                        f"pz={info['pelvis_z']:.3f} tilt={info['pelvis_tilt_deg']:.1f}deg "
+                        f"final_obj_err={info['final_obj_err_xy_m']:.3f}m (auto-restarting)"
                     )
                     clip = runner.load_and_reset(state["idx"])
             viewer.sync()

@@ -198,6 +198,61 @@ def process_data_to_rl_dataset(npz_path, data_dir, contact_label_type,
     
     return motion_id, env_id, t_start, stable_frame_t
 
+def check_refiner_upright_completion(data, task_name: str) -> tuple[bool, str]:
+    """Verify the robot never collapsed and finishes upright/stable after task completion."""
+    keys = set(data.files) if hasattr(data, "files") else set(data.keys())
+    if "root_pos_w" in keys:
+        rz = np.asarray(data["root_pos_w"], dtype=np.float64)[:, 2]
+        if rz.size == 0:
+            return False, "empty_trajectory"
+        min_all_z = float(np.min(rz))
+        min_allowed_z = 0.25 if task_name == "SitChair" else 0.35
+        if min_all_z < min_allowed_z:
+            return False, f"fell_mid_rollout(min_z={min_all_z:.3f})"
+    else:
+        rz = None
+
+    if task_name == "SitChair":
+        return True, "ok"
+
+    is_terminal = True
+    if "rollout_end" in keys and "original_max_timestep" in keys:
+        is_terminal = int(np.asarray(data["rollout_end"]).item()) >= int(np.asarray(data["original_max_timestep"]).item()) - 1
+
+    if not is_terminal:
+        return True, "ok"
+
+    if rz is not None:
+        w = min(10, rz.size)
+        end_z = float(rz[-1])
+        tail_min_z = float(np.min(rz[-w:]))
+        if end_z < 0.58 or tail_min_z < 0.54:
+            return False, f"not_upright_end(end_z={end_z:.3f},tail_min_z={tail_min_z:.3f})"
+
+    if "project_gravity" in keys:
+        pg_z = np.asarray(data["project_gravity"], dtype=np.float64)[:, 2]
+        w = min(10, pg_z.size)
+        end_pg = float(pg_z[-1])
+        tail_max_pg = float(np.max(pg_z[-w:]))
+        if end_pg > -0.90 or tail_max_pg > -0.84:
+            return False, f"tilted_end(end_pg_z={end_pg:.3f},tail_max_pg_z={tail_max_pg:.3f})"
+
+    if "root_lin_vel_w" in keys:
+        end_vz = float(np.asarray(data["root_lin_vel_w"], dtype=np.float64)[-1, 2])
+        if end_vz < -0.35:
+            return False, f"falling_end(vz={end_vz:.3f})"
+
+    if task_name == "CarryBox":
+        if "hands_contact_label" in keys and bool(np.asarray(data["hands_contact_label"][-1]).item()):
+            return False, "hands_still_in_contact"
+        if "obj_lin_vel_w" in keys:
+            obj_v = float(np.linalg.norm(np.asarray(data["obj_lin_vel_w"][-1], dtype=np.float64)))
+            if obj_v > 0.25:
+                return False, f"box_moving_end(v={obj_v:.3f})"
+
+    return True, "ok"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_dir", type=str, required=True)
@@ -211,16 +266,28 @@ def main():
         default=None,
         help="Keep only rollouts whose final object position error to the reference target is below this (m).",
     )
+    parser.add_argument(
+        "--no_upright_filter",
+        action="store_true",
+        help="Disable terminal upright stand-up completion filtering (not recommended).",
+    )
 
     args = parser.parse_args()
     npz_file_paths = collect_npz_files(f'{args.data_dir}/raw_npz/trajectory_complete')
 
-    # Report placement accuracy distribution & optionally filter by `--max_final_obj_err` (Review Step 0.5 / 3.3-a)
+    # Report placement accuracy distribution & filter by upright stand-up completion / `--max_final_obj_err`
     if len(npz_file_paths) > 0:
         final_errs = []
         kept = []
+        reject_reasons: dict[str, int] = {}
         for p in npz_file_paths:
             with np.load(p, allow_pickle=True) as d:
+                if not args.no_upright_filter:
+                    ok_up, up_reason = check_refiner_upright_completion(d, args.task_name)
+                    if not ok_up:
+                        tag = up_reason.split("(")[0]
+                        reject_reasons[tag] = reject_reasons.get(tag, 0) + 1
+                        continue
                 if 'obj_pos_b' in d.files and 'target_obj_pos_b' in d.files:
                     err = float(np.linalg.norm(d['obj_pos_b'][-1] - d['target_obj_pos_b'][-1]))
                     final_errs.append(err)
@@ -238,9 +305,12 @@ def main():
                 f"median={np.median(arr_e):.4f}m | mean={arr_e.mean():.4f}m | "
                 f"p90={np.percentile(arr_e, 90):.4f}m | max={arr_e.max():.4f}m"
             )
-        if args.max_final_obj_err is not None:
+        if not args.no_upright_filter:
+            n_rej = sum(reject_reasons.values())
+            print(f"[Upright Filter] kept {len(kept)} / {len(npz_file_paths)} (rejected={n_rej}: {reject_reasons})")
+        elif args.max_final_obj_err is not None:
             print(f"[Filter] final obj err < {args.max_final_obj_err:.3f} m: kept {len(kept)} / {len(npz_file_paths)}")
-            npz_file_paths = kept
+        npz_file_paths = kept
 
     # Clean existing `rl_dataset` directory before writing so stale unfiltered rollouts never leak through
     rl_dataset_dir = os.path.join(args.data_dir, 'rl_dataset')

@@ -1006,6 +1006,8 @@ class MotionCommand(CommandTerm):
             return
         
         env_ids_tensor = env_ids if isinstance(env_ids, torch.Tensor) else torch.tensor(env_ids, device=self.device)
+        term_mgr = getattr(self._env, "termination_manager", None)
+        term_failed_buf = getattr(term_mgr, "terminated", None) if term_mgr is not None else None
         
         for env_id in env_ids_tensor.tolist():
             # Skip envs that are already completed
@@ -1025,10 +1027,34 @@ class MotionCommand(CommandTerm):
             # Compute the number of steps since the rollout start
             steps_since_start = timestep - current_start
             
-            # Determine whether this is a timeout (window complete or trajectory end)
+            # Determine whether this is a pure timeout (never treat failure-terminated episodes as timeout)
+            failed_term = bool(term_failed_buf[env_id].item()) if term_failed_buf is not None else False
             window_timeout = steps_since_start >= self.cfg.rollout_window_length - 1
             trajectory_end = timestep >= max_timestep - 1
-            is_timeout = window_timeout or trajectory_end
+            is_timeout = (not failed_term) and (window_timeout or trajectory_end)
+
+            # Enforce upright stand-up completion gate at trajectory end (when reference ends upright)
+            discard_reason = None
+            if is_timeout and trajectory_end:
+                ref_end_z = float(self.motion._body_pos_w[motion_id, max_timestep - 1, 0, 2].item())
+                if ref_end_z >= 0.62:
+                    root_pos_buf = self.rollout_trajectories['root_pos_w'][env_id]
+                    pg_buf = self.rollout_trajectories['project_gravity'][env_id]
+                    root_vel_buf = self.rollout_trajectories['root_lin_vel_w'][env_id]
+                    w = min(10, len(root_pos_buf))
+                    end_z = float(root_pos_buf[-1][2])
+                    tail_min_z = min(float(p[2]) for p in root_pos_buf[-w:])
+                    end_pg_z = float(pg_buf[-1][2])
+                    tail_max_pg_z = max(float(g[2]) for g in pg_buf[-w:])
+                    end_vz = float(root_vel_buf[-1][2])
+                    if end_z < 0.58 or tail_min_z < 0.54:
+                        discard_reason = f"not_upright(end_z={end_z:.3f},tail_min_z={tail_min_z:.3f})"
+                    elif end_pg_z > -0.90 or tail_max_pg_z > -0.84:
+                        discard_reason = f"tilted(end_pg_z={end_pg_z:.3f},tail_max_pg_z={tail_max_pg_z:.3f})"
+                    elif end_vz < -0.35:
+                        discard_reason = f"falling(end_vz={end_vz:.3f})"
+                    if discard_reason is not None:
+                        is_timeout = False
             
             if is_timeout:
                 # Timeout: save the trajectory; both window completion and trajectory end use trajectory_complete
@@ -1041,7 +1067,9 @@ class MotionCommand(CommandTerm):
                 progress_pct = 100 * total_saved / self.rollout_expected_total if hasattr(self, 'rollout_expected_total') and self.rollout_expected_total > 0 else 0
                 print(f"[Rollout] ({progress_pct:.1f}%) Env {env_id} saved rollout #{save_count} (motion={motion_id}, t={current_start}-{timestep})")
             else:
-                # Non-timeout: do not save; silently clear the trajectory
+                if discard_reason is not None:
+                    print(f"[Rollout] Discarded Env {env_id} (motion={motion_id}, t={current_start}-{timestep}): {discard_reason}")
+                # Non-timeout or failed upright completion: do not save; clear the trajectory buffer
                 for key in self.rollout_trajectories:
                     self.rollout_trajectories[key][env_id] = []
             

@@ -295,7 +295,12 @@ class HOIReplayBuffer:
 
     @torch.no_grad()
     def sample_imagination_starts(
-        self, batch_size: int, need_history: bool = False, frontier_frac: float = 0.0
+        self,
+        batch_size: int,
+        need_history: bool = False,
+        frontier_frac: float = 0.0,
+        motion_lengths: Tensor | None = None,
+        horizon: int = 0,
     ) -> ImaginationStartBatch:
         """Sample valid non-terminal starting states (plus 5-frame history for Tracker) for 32-step imagination."""
         if self.size < 1:
@@ -320,7 +325,21 @@ class HOIReplayBuffer:
                 cand_n = max(b_front * 4, 64)
                 cand_pairs = valid_Starts[torch.randint(0, n_val, (cand_n,), device=self.device)]
                 cand_ts = self.time_steps[chrono[cand_pairs[:, 0]], cand_pairs[:, 1]]
-                _, top_idx = torch.topk(cand_ts, k=b_front)
+                if motion_lengths is not None and horizon > 0:
+                    cand_mids = self.motion_ids[chrono[cand_pairs[:, 0]], cand_pairs[:, 1]].long()
+                    eff_cap = (motion_lengths.to(self.device)[cand_mids] - int(horizon)).clamp(min=1).float()
+                    raw_t = cand_ts.float()
+                    # Clamp effective frontier at `L - H` and demote stub tails (`t > L - H`) so completed clips
+                    # do not crowd 40% of imagination starts onto the final few frames hitting `traj_done`.
+                    score = torch.where(
+                        raw_t <= eff_cap,
+                        raw_t / eff_cap,
+                        0.5 * torch.rand_like(raw_t),
+                    )
+                    score = score + 0.05 * torch.rand_like(score)
+                    _, top_idx = torch.topk(score, k=b_front)
+                else:
+                    _, top_idx = torch.topk(cand_ts, k=b_front)
                 chosen = torch.cat([pick_u, cand_pairs[top_idx]], dim=0)
             else:
                 chosen = valid_Starts[torch.randint(0, n_val, (batch_size,), device=self.device)]

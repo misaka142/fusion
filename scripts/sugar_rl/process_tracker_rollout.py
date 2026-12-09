@@ -167,9 +167,28 @@ def check_terminal_physics_gate(data: Any) -> tuple[bool, str]:
     if hands_c:
         return False, "hands_still_in_contact"
 
-    pg_z = float(data["project_gravity"][-1, 2])
+    pg_z_seq = np.asarray(data["project_gravity"], dtype=np.float64)[:, 2]
+    pg_z = float(pg_z_seq[-1])
     if pg_z >= -0.90:
         return False, f"robot_tilted(pg_z={pg_z:.3f})"
+    w_pg = min(10, pg_z_seq.size)
+    if w_pg >= 2:
+        tail_max_pg_z = float(np.max(pg_z_seq[-w_pg:]))
+        if tail_max_pg_z >= -0.86:
+            return False, f"robot_unstable_tail(max_pg_z={tail_max_pg_z:.3f})"
+
+    if "root_pos_w" in data:
+        rz = np.asarray(data["root_pos_w"], dtype=np.float64)[:, 2]
+        if float(rz[-1]) < 0.58:
+            return False, f"robot_not_upright(end_z={float(rz[-1]):.3f})"
+        w_rz = min(10, rz.size)
+        if float(np.min(rz[-w_rz:])) < 0.52:
+            return False, f"robot_crouched_tail(min_z={float(np.min(rz[-w_rz:])):.3f})"
+
+    if "root_lin_vel_w" in data:
+        end_vz = float(np.asarray(data["root_lin_vel_w"], dtype=np.float64)[-1, 2])
+        if end_vz < -0.35:
+            return False, f"robot_falling_end(vz={end_vz:.3f})"
 
     return True, "ok"
 

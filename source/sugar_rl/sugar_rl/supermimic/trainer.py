@@ -547,8 +547,10 @@ class SuperMimicTrainer:
         # Running loss spike guards (`wm_loss_guard` & `critic_loss_guard`) against contact outlier explosions
         self._wm_loss_ema: float | None = None
         self._wm_guard_steps: int = 0
+        self._wm_consec_skips: int = 0
         self._critic_loss_ema: float | None = None
         self._critic_guard_steps: int = 0
+        self._critic_consec_skips: int = 0
 
         # Optional frozen Refiner Teacher (+ optional Stage 1 -> Stage 3 World Model warm-start)
         self.teacher_policy: SuperMimicPolicy | EncDecSuperMimicPolicy | None = None
@@ -992,10 +994,21 @@ class SuperMimicTrainer:
             self._ep_step_counter += N
             self.env_ep_ids = torch.where(dones, self._env_index_vec + self._ep_step_counter, self.env_ep_ids)
 
-            # Read-only rollout proxy on deterministic t=0 envs
+            # Read-only rollout proxy on deterministic t=0 envs:
+            # Require clean timeout (not failed termination) AND upright terminal standing when reference ends upright!
             p_done = (dones & is_proxy).float()
+            end_ref_idx = (lengths[m_id] - 1).clamp_min(0)
+            mref = self.bridge.motion_ref
+            if mref.body_pos_w is not None:
+                need_upright = mref.body_pos_w[m_id, end_ref_idx, 0, 2] >= 0.62
+            else:
+                need_upright = mref.anchor_pos_w[m_id, end_ref_idx, 2] >= 0.72
+            post_pz = s_post[:, 2]
+            post_q = s_post[:, 3:7]
+            post_r22 = 1.0 - 2.0 * (post_q[:, 1] * post_q[:, 1] + post_q[:, 2] * post_q[:, 2])
+            post_upright_ok = (~need_upright) | ((post_pz >= 0.58) & (post_r22 >= 0.90) & (s_post[:, 38] >= -0.35))
             proxy_done = proxy_done + p_done.sum()
-            proxy_succ = proxy_succ + (p_done * timeouts.float()).sum()
+            proxy_succ = proxy_succ + (p_done * timeouts.float() * post_upright_ok.float()).sum()
             prog = ((t_step + 1).float() / lengths[m_id].clamp_min(1).float()).clamp(max=1.0)
             proxy_prog = proxy_prog + (p_done * prog).sum()
 
@@ -1235,14 +1248,21 @@ class SuperMimicTrainer:
 
             loss_val = float(total_loss.detach().item())
             guard = float(self.cfg.wm_loss_guard)
-            is_spike = (not math.isfinite(loss_val)) or (
+            wm_ema_floor = 0.05
+            is_nonfinite = not math.isfinite(loss_val)
+            is_spike = is_nonfinite or (
                 guard > 0.0
                 and self._wm_loss_ema is not None
                 and self._wm_guard_steps >= 20
-                and loss_val > guard * max(self._wm_loss_ema, 1e-4)
+                and self._wm_consec_skips < 4
+                and loss_val > guard * max(self._wm_loss_ema, wm_ema_floor)
             )
             if is_spike:
                 self.wm_opt.zero_grad(set_to_none=True)
+                if not is_nonfinite:
+                    self._wm_consec_skips += 1
+                    capped = min(loss_val, 2.0 * max(self._wm_loss_ema or wm_ema_floor, wm_ema_floor))
+                    self._wm_loss_ema = 0.95 * float(self._wm_loss_ema) + 0.05 * capped
                 agg_tensors["wm/spike_skips"] = agg_tensors.get(
                     "wm/spike_skips", torch.zeros((), device=self.device)
                 ) + 1.0
@@ -1258,6 +1278,7 @@ class SuperMimicTrainer:
                         loss_val if self._wm_loss_ema is None else (0.98 * self._wm_loss_ema + 0.02 * loss_val)
                     )
                     self._wm_guard_steps += 1
+                    self._wm_consec_skips = 0
                 else:
                     self.wm_opt.zero_grad(set_to_none=True)
                 agg_tensors["wm/spike_skips"] = agg_tensors.get(
@@ -1286,17 +1307,24 @@ class SuperMimicTrainer:
     # ------------------------------------------------------------------
 
     def _step_critic_with_guard(self, loss_tensor: Tensor) -> bool:
-        """Step `critic_opt` unless `loss_tensor` exceeds `critic_loss_guard * running_ema`."""
+        """Step `critic_opt` unless `loss_tensor` exceeds `critic_loss_guard * max(ema, 0.15)` (with deadlock escape)."""
         loss_val = float(loss_tensor.detach().item())
         guard = float(self.cfg.critic_loss_guard)
-        is_spike = (not math.isfinite(loss_val)) or (
+        crit_ema_floor = 0.15
+        is_nonfinite = not math.isfinite(loss_val)
+        is_spike = is_nonfinite or (
             guard > 0.0
             and self._critic_loss_ema is not None
             and self._critic_guard_steps >= 20
-            and loss_val > guard * max(self._critic_loss_ema, 1e-4)
+            and self._critic_consec_skips < 4
+            and loss_val > guard * max(self._critic_loss_ema, crit_ema_floor)
         )
         if is_spike:
             self.critic_opt.zero_grad(set_to_none=True)
+            if not is_nonfinite:
+                self._critic_consec_skips += 1
+                capped = min(loss_val, 2.0 * max(self._critic_loss_ema or crit_ema_floor, crit_ema_floor))
+                self._critic_loss_ema = 0.95 * float(self._critic_loss_ema) + 0.05 * capped
             return False
         self.critic_opt.zero_grad(set_to_none=True)
         loss_tensor.backward()
@@ -1309,6 +1337,7 @@ class SuperMimicTrainer:
                 loss_val if self._critic_loss_ema is None else (0.98 * self._critic_loss_ema + 0.02 * loss_val)
             )
             self._critic_guard_steps += 1
+            self._critic_consec_skips = 0
             return True
         self.critic_opt.zero_grad(set_to_none=True)
         return False
@@ -1802,8 +1831,6 @@ class SuperMimicTrainer:
                 cur_alive = cur_alive & (~traj_done_seq[tau])
 
             valid_obs_for_rms = crit_obs_seq[alive_mask]
-            if valid_obs_for_rms.shape[0] >= 2:
-                self._raw_critic.obs_rms.update(valid_obs_for_rms)
 
             v_all = self.critic(
                 crit_obs_seq.reshape(H_steps * B_mb, -1), update_rms=False, pessimistic=False
@@ -1835,6 +1862,7 @@ class SuperMimicTrainer:
         mb_sz = max(64, total_n // max(1, self.cfg.critic_minibatches))
         c_loss_sum = torch.zeros((), dtype=torch.float32, device=ldev)
         c_steps = 0
+        c_did_step = 0
         for _ in range(max(1, self.cfg.critic_epochs)):
             perm = torch.randperm(total_n, device=ldev)
             for s_i in range(0, total_n, mb_sz):
@@ -1842,9 +1870,14 @@ class SuperMimicTrainer:
                 preds = self._raw_critic.forward_all(obs_flat[idx], update_rms=False)
                 target = ret_flat[idx].unsqueeze(0).expand_as(preds)
                 loss_c = F.smooth_l1_loss(preds, target, beta=1.0)
-                self._step_critic_with_guard(loss_c)
+                if self._step_critic_with_guard(loss_c):
+                    c_did_step += 1
                 c_loss_sum = c_loss_sum + loss_c.detach()
                 c_steps += 1
+        # Advance Critic `obs_rms` ONLY when weights actually stepped (prevents RMS drift during guard skips!)
+        if c_did_step > 0 and valid_obs_for_rms.shape[0] >= 2:
+            with torch.no_grad():
+                self._raw_critic.obs_rms.update(valid_obs_for_rms)
         self.critic.eval()
         return c_loss_sum / float(max(1, c_steps))
 
@@ -1894,6 +1927,8 @@ class SuperMimicTrainer:
                         self.cfg.policy_batch_size,
                         need_history=is_tracker,
                         frontier_frac=self.cfg.frontier_sample_frac,
+                        motion_lengths=l_mref.lengths,
+                        horizon=H,
                     )
                     s_cur = starts.states
                     prev_a = starts.prev_actions
@@ -1948,6 +1983,8 @@ class SuperMimicTrainer:
                         mb_batch_size,
                         need_history=is_tracker,
                         frontier_frac=self.cfg.frontier_sample_frac,
+                        motion_lengths=l_mref.lengths,
+                        horizon=H,
                     )
                     B = starts.states.shape[0]
                     s_cur = starts.states
@@ -2430,10 +2467,12 @@ class SuperMimicTrainer:
                                 obs_crit_done = l_task.build_privileged_obs(
                                     s_next_raw, a_at_tau, ref_fut_done, fk_res=fk_done, xi=xi
                                 )
-                                v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
+                                v_done_heads = self._raw_critic.forward_all(obs_crit_done, update_rms=False)
+                                v_done = v_done_heads.min(dim=0).values.clamp(v_min, v_max)
                                 if traj_done_seq is not None:
+                                    v_done_critic = v_done_heads.mean(dim=0).clamp(v_min, v_max)
                                     traj_done_seq[tau].copy_(traj_done)
-                                    done_v_seq[tau].copy_(v_done.detach())
+                                    done_v_seq[tau].copy_(v_done_critic.detach())
                                 imagined_return = (
                                     imagined_return
                                     + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
@@ -2455,10 +2494,12 @@ class SuperMimicTrainer:
                                 obs_crit_done = l_task.build_privileged_obs(
                                     s_next_raw, a_at_tau, ref_fut_done, fk_res=fk_done, xi=xi
                                 )
-                                v_done = self.critic(obs_crit_done, update_rms=False, pessimistic=True).clamp(v_min, v_max)
+                                v_done_heads = self._raw_critic.forward_all(obs_crit_done, update_rms=False)
+                                v_done = v_done_heads.min(dim=0).values.clamp(v_min, v_max)
                                 if traj_done_seq is not None:
+                                    v_done_critic = v_done_heads.mean(dim=0).clamp(v_min, v_max)
                                     traj_done_seq[tau].copy_(traj_done)
-                                    done_v_seq[tau].copy_(v_done.detach())
+                                    done_v_seq[tau].copy_(v_done_critic.detach())
                                 imagined_return = (
                                     imagined_return
                                     + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
@@ -2619,8 +2660,10 @@ class SuperMimicTrainer:
             "guard_state": {
                 "wm_loss_ema": self._wm_loss_ema,
                 "wm_guard_steps": self._wm_guard_steps,
+                "wm_consec_skips": self._wm_consec_skips,
                 "critic_loss_ema": self._critic_loss_ema,
                 "critic_guard_steps": self._critic_guard_steps,
+                "critic_consec_skips": self._critic_consec_skips,
             },
         }
         if is_enc_dec:
@@ -2679,8 +2722,10 @@ class SuperMimicTrainer:
             gs = payload["guard_state"]
             self._wm_loss_ema = gs.get("wm_loss_ema")
             self._wm_guard_steps = int(gs.get("wm_guard_steps", 0))
+            self._wm_consec_skips = int(gs.get("wm_consec_skips", 0))
             self._critic_loss_ema = gs.get("critic_loss_ema")
             self._critic_guard_steps = int(gs.get("critic_guard_steps", 0))
+            self._critic_consec_skips = int(gs.get("critic_consec_skips", 0))
         if load_optimizers:
             for opt, key in (
                 (self.policy_opt, "policy_opt_state_dict"),

@@ -43,6 +43,11 @@ class CarryStageTracker:
         place_xy_tol: float = 0.20,
         max_box_tilt_deg: float = 30.0,
         max_release_speed_mps: float = 0.25,
+        min_end_upright_pelvis_z: float = 0.58,
+        min_tail_upright_pelvis_z: float = 0.52,
+        max_end_upright_tilt_deg: float = 25.0,
+        max_tail_upright_tilt_deg: float = 32.0,
+        tail_window: int = 10,
     ) -> None:
         self.rest_obj_z = float(rest_obj_z)
         g_xy = np.asarray(goal_xy, dtype=np.float64).reshape(2)
@@ -56,6 +61,11 @@ class CarryStageTracker:
         self.place_xy_tol = float(place_xy_tol)
         self.max_box_tilt_deg = float(max_box_tilt_deg)
         self.max_release_speed_mps = float(max_release_speed_mps)
+        self.min_end_upright_pelvis_z = float(min_end_upright_pelvis_z)
+        self.min_tail_upright_pelvis_z = float(min_tail_upright_pelvis_z)
+        self.max_end_upright_tilt_deg = float(max_end_upright_tilt_deg)
+        self.max_tail_upright_tilt_deg = float(max_tail_upright_tilt_deg)
+        self.tail_window = max(1, int(tail_window))
 
         self.init_obj_xy: np.ndarray | None = None
         self.reached_grasp: bool = False
@@ -67,6 +77,10 @@ class CarryStageTracker:
 
         self.max_obj_z: float = -1e9
         self.min_pelvis_z: float = 1e9
+        self.last_pelvis_z: float = 0.0
+        self.last_pelvis_tilt_deg: float | None = None
+        self._recent_pelvis_z: list[float] = []
+        self._recent_pelvis_tilt_deg: list[float] = []
         self.pre_lift_max_disp_xy: float = 0.0
         self.last_obj_pos = np.array([g_xy[0], g_xy[1], self.rest_obj_z], dtype=np.float64)
         self.last_box_tilt_deg: float = 0.0
@@ -82,6 +96,7 @@ class CarryStageTracker:
         obj_lin_vel: np.ndarray | list[float] | tuple[float, ...] | None = None,
         hand_contact: bool | None = None,
         tilt_excess_deg: float = 0.0,
+        pelvis_tilt_deg: float | None = None,
     ) -> None:
         opos = np.asarray(obj_pos, dtype=np.float64).reshape(3)
         if self.init_obj_xy is None:
@@ -89,15 +104,26 @@ class CarryStageTracker:
 
         self.last_obj_pos = opos.copy()
         oz = float(opos[2])
+        pz = float(pelvis_z)
         self.max_obj_z = max(self.max_obj_z, oz)
-        self.min_pelvis_z = min(self.min_pelvis_z, float(pelvis_z))
+        self.min_pelvis_z = min(self.min_pelvis_z, pz)
+        self.last_pelvis_z = pz
+        self._recent_pelvis_z.append(pz)
+        if len(self._recent_pelvis_z) > self.tail_window:
+            self._recent_pelvis_z.pop(0)
+        if pelvis_tilt_deg is not None:
+            pt = float(pelvis_tilt_deg)
+            self.last_pelvis_tilt_deg = pt
+            self._recent_pelvis_tilt_deg.append(pt)
+            if len(self._recent_pelvis_tilt_deg) > self.tail_window:
+                self._recent_pelvis_tilt_deg.pop(0)
 
         if obj_quat_wxyz is not None:
             self.last_box_tilt_deg = _quat_tilt_deg_wxyz(obj_quat_wxyz)
         if obj_lin_vel is not None:
             self.last_box_speed_mps = float(np.linalg.norm(np.asarray(obj_lin_vel, dtype=np.float64).reshape(3)))
 
-        robot_fell_now = (float(pelvis_z) < self.fall_pelvis_z) or (float(tilt_excess_deg) >= self.max_tilt_excess_deg)
+        robot_fell_now = (pz < self.fall_pelvis_z) or (float(tilt_excess_deg) >= self.max_tilt_excess_deg)
 
         if hand_contact:
             self.reached_grasp = True
@@ -131,6 +157,20 @@ class CarryStageTracker:
         end_xy_err = float(np.linalg.norm(self.last_obj_pos[:2] - self.goal_xy))
         end_z_err = abs(float(self.last_obj_pos[2]) - self.goal_z)
         max_lift_m = max(0.0, self.max_obj_z - self.rest_obj_z)
+        has_frames = len(self._recent_pelvis_z) > 0
+        z_upright_ok = (
+            has_frames
+            and (self.last_pelvis_z >= self.min_end_upright_pelvis_z)
+            and (min(self._recent_pelvis_z) >= self.min_tail_upright_pelvis_z)
+        )
+        if self._recent_pelvis_tilt_deg and self.last_pelvis_tilt_deg is not None:
+            tilt_upright_ok = (
+                (self.last_pelvis_tilt_deg <= self.max_end_upright_tilt_deg)
+                and (max(self._recent_pelvis_tilt_deg) <= self.max_tail_upright_tilt_deg)
+            )
+        else:
+            tilt_upright_ok = True
+        end_upright_ok = bool(z_upright_ok and tilt_upright_ok)
 
         # Stage-by-stage causal evaluation
         grasp_ok = self.reached_grasp and (not (self.fell_before_lift and not self.reached_grasp))
@@ -144,6 +184,7 @@ class CarryStageTracker:
         release_ok = (
             place_ok
             and (not self.fell_after_place)
+            and end_upright_ok
             and (end_xy_err <= self.place_xy_tol)
             and (self.last_box_speed_mps <= self.max_release_speed_mps)
         )
@@ -168,6 +209,9 @@ class CarryStageTracker:
             "stage_carry_ok": bool(carry_ok),
             "stage_place_ok": bool(place_ok),
             "stage_release_ok": bool(release_ok),
+            "end_upright_ok": bool(end_upright_ok),
+            "end_pelvis_z": round(self.last_pelvis_z, 4),
+            "end_pelvis_tilt_deg": round(self.last_pelvis_tilt_deg, 2) if self.last_pelvis_tilt_deg is not None else float("nan"),
             "max_obj_lift_m": round(max_lift_m, 4),
             "end_box_tilt_deg": round(self.last_box_tilt_deg, 2),
             "end_box_speed_mps": round(self.last_box_speed_mps, 4),
@@ -190,4 +234,5 @@ def summarize_stage_failures(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "stage_carry_pass_rate": sum(int(bool(r.get("stage_carry_ok", False))) for r in rows) / float(n),
         "stage_place_pass_rate": sum(int(bool(r.get("stage_place_ok", False))) for r in rows) / float(n),
         "stage_release_pass_rate": sum(int(bool(r.get("stage_release_ok", False))) for r in rows) / float(n),
+        "end_upright_rate": sum(int(bool(r.get("end_upright_ok", r.get("stage_release_ok", False)))) for r in rows) / float(n),
     }

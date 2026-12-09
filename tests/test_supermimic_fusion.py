@@ -3711,6 +3711,182 @@ def test_28_carrybox_unified_workflow_and_save_interval() -> None:
     print("[PASS] Test 28: CarryBoxUnified calibrated box_spec, SDK->BFS guard & periodic pipeline checkpointing")
 
 
+def test_29_crash_guards_and_upright_completion_gates() -> None:
+    """Verify the 3 post-iter-500 crash fixes + full-chain upright stand-up completion gates."""
+    import importlib.util
+    import pathlib
+    import tempfile
+    import numpy as np
+    from scripts.sim2sim.carry_stage_metrics import CarryStageTracker
+
+    # 1) Bug 1: Critic loss-guard EMA floor (0.15), deadlock escape (max 4 consec skips), & RMS lock during skips
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        bridge = _SyntheticSugarBridge(stage="refiner", num_envs=8, device=DEVICE)
+        cfg = SuperMimicTrainCfg(
+            steps_per_env=4,
+            replay_capacity=16,
+            wm_hidden_dims=(64, 64),
+            actor_hidden_dims=(64, 64),
+            critic_hidden_dims=(64, 64),
+            wm_seq_len=4,
+            wm_updates_per_iter=1,
+            wm_batch_size=8,
+            wm_warmup_iters=1,
+            imagination_horizon=4,
+            policy_updates_per_iter=1,
+            policy_batch_size=8,
+            critic_epochs=1,
+            critic_minibatches=1,
+            critic_loss_guard=5.0,
+            enable_tensorboard=False,
+        )
+        tr = SuperMimicTrainer(bridge, tmp / "guard_test", cfg)
+
+        # 1a. Low EMA (0.004) + moderate distribution shift (0.35 < 5 * 0.15 = 0.75) must NOT be falsely skipped
+        tr._critic_loss_ema = 0.004
+        tr._critic_guard_steps = 50
+        tr._critic_consec_skips = 0
+        obs_c = torch.randn(16, PRIVILEGED_OBS_DIM, device=DEVICE)
+        preds = tr._raw_critic.forward_all(obs_c, update_rms=False)
+        loss_moderate = ((preds * 0.0) + 0.35).mean() + 0.0 * preds.sum()
+        assert tr._step_critic_with_guard(loss_moderate) is True
+        assert tr._critic_consec_skips == 0
+
+        # 1b. Persistent huge loss (5.0 > 5 * 0.15) skips up to 4 times then escapes deadlock on 5th call
+        tr._critic_loss_ema = 0.004
+        tr._critic_guard_steps = 50
+        tr._critic_consec_skips = 0
+        skip_results = []
+        for _ in range(5):
+            preds = tr._raw_critic.forward_all(obs_c, update_rms=False)
+            loss_huge = ((preds * 0.0) + 5.0).mean() + 0.0 * preds.sum()
+            skip_results.append(tr._step_critic_with_guard(loss_huge))
+        assert skip_results == [False, False, False, False, True], f"Unexpected guard sequence: {skip_results}"
+        assert tr._critic_consec_skips == 0
+
+        # 1c. `_fit_critic_on_imagined_rollout` MUST NOT advance `obs_rms.count` when every minibatch is skipped
+        tr._critic_loss_ema = 0.004
+        tr._critic_guard_steps = 50
+        tr._critic_consec_skips = 0
+        count_before = float(tr._raw_critic.obs_rms.count.item())
+        H_t, B_t = 4, 8
+        crit_seq = torch.randn(H_t, B_t, PRIVILEGED_OBS_DIM, device=DEVICE)
+        obs_tail = torch.randn(B_t, PRIVILEGED_OBS_DIM, device=DEVICE)
+        # Huge reward drives smooth_l1_loss >> 5 * 0.15 so the single minibatch skips
+        rew_seq = torch.full((H_t, B_t), 20.0, device=DEVICE)
+        p_term_seq = torch.zeros((H_t, B_t), device=DEVICE)
+        td_seq = torch.zeros((H_t, B_t), dtype=torch.bool, device=DEVICE)
+        dv_seq = torch.zeros((H_t, B_t), device=DEVICE)
+        tr._fit_critic_on_imagined_rollout(crit_seq, obs_tail, rew_seq, p_term_seq, td_seq, dv_seq)
+        count_after = float(tr._raw_critic.obs_rms.count.item())
+        assert count_after == count_before, f"obs_rms drifted during skipped critic update: {count_before} -> {count_after}"
+
+        # 2) Bug 2: `traj_done` bootstrap uses `min` for Actor vs unbiased `mean` for Critic `done_v_seq`
+        with torch.no_grad():
+            for p in tr._raw_critic.heads[0].parameters():
+                p.zero_()
+            for p in tr._raw_critic.heads[1].parameters():
+                p.zero_()
+            # Force head 0 -> +1.0 and head 1 -> +5.0 (min=1.0, mean=3.0)
+            tr._raw_critic.heads[0][-1].bias.fill_(1.0)
+            tr._raw_critic.heads[1][-1].bias.fill_(5.0)
+        v_heads = tr._raw_critic.forward_all(obs_c, update_rms=False)
+        assert abs(float(v_heads.min(dim=0).values.mean().item()) - 1.0) < 1e-4
+        assert abs(float(v_heads.mean(dim=0).mean().item()) - 3.0) < 1e-4
+
+        # Inspect trainer source to guarantee both `traj_done` branches compute `v_done_critic = v_done_heads.mean(dim=0)`
+        tr_src = (REPO_ROOT / "source" / "sugar_rl" / "sugar_rl" / "supermimic" / "trainer.py").read_text(encoding="utf-8")
+        assert tr_src.count("v_done_critic = v_done_heads.mean(dim=0)") == 2
+        assert tr_src.count("done_v_seq[tau].copy_(v_done_critic.detach())") == 2
+
+    # 3) Bug 3: Replay frontier sampling must not crowd the last `H` frames after clips run to completion
+    rb = HOIReplayBuffer(capacity=20, num_envs=8, device=DEVICE)
+    s_dummy = torch.zeros((8, SDIM), device=DEVICE)
+    a_dummy = torch.zeros((8, 29), device=DEVICE)
+    c_dummy = torch.zeros((8, CONTACT_DIM), device=DEVICE)
+    m_dummy = torch.zeros((8,), dtype=torch.long, device=DEVICE)
+    ep_dummy = torch.arange(8, dtype=torch.long, device=DEVICE)
+    motion_len = 100
+    H_img = 32
+    # Push 10 mid-trajectory steps (t=30..39) and 10 near-end residual steps (t=90..99)
+    for k in range(10):
+        rb.add(s_dummy, a_dummy, a_dummy, s_dummy, c_dummy, m_dummy, torch.full((8,), 30 + k, dtype=torch.long, device=DEVICE), ep_dummy)
+    for k in range(10):
+        rb.add(s_dummy, a_dummy, a_dummy, s_dummy, c_dummy, m_dummy, torch.full((8,), 90 + k, dtype=torch.long, device=DEVICE), ep_dummy)
+    lens_t = torch.tensor([motion_len], dtype=torch.long, device=DEVICE)
+    starts = rb.sample_imagination_starts(512, need_history=False, frontier_frac=0.4, motion_lengths=lens_t, horizon=H_img)
+    near_end_frac = float((starts.time_steps >= (motion_len - H_img)).float().mean().item())
+    # Half of buffer is near-end; frontier 40% should heavily prefer pre-(L-H) frames, so total near-end frac must stay < 0.40
+    assert near_end_frac < 0.40, f"Frontier sampling still crowded near trajectory end: near_end_frac={near_end_frac:.3f}"
+
+    # 4) Upright stand-up completion gates across process_refiner_rollout, process_tracker_rollout & CarryStageTracker
+    def _load_script_mod(rel_path: str, mod_name: str):
+        spec = importlib.util.spec_from_file_location(mod_name, str(REPO_ROOT / rel_path))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    mod_ref = _load_script_mod("scripts/sugar_rl/process_refiner_rollout.py", "_mod_proc_refiner_t29")
+    mod_trk = _load_script_mod("scripts/sugar_rl/process_tracker_rollout.py", "_mod_proc_tracker_t29")
+
+    T_sim = 20
+    def _make_rollout_dict(*, end_pz: float = 0.74, end_pg_z: float = -0.99, end_vz: float = 0.0, hands_c: bool = False):
+        rz = np.full((T_sim, 3), [0.0, 0.0, end_pz], dtype=np.float32)
+        pg = np.full((T_sim, 3), [0.0, 0.0, end_pg_z], dtype=np.float32)
+        rv = np.full((T_sim, 3), [0.0, 0.0, end_vz], dtype=np.float32)
+        return {
+            "rollout_start": np.int64(0),
+            "rollout_end": np.int64(T_sim - 1),
+            "original_max_timestep": np.int64(T_sim),
+            "root_pos_w": rz,
+            "project_gravity": pg,
+            "root_lin_vel_w": rv,
+            "obj_pos_w": np.full((T_sim, 3), [0.5, 0.0, 0.14], dtype=np.float32),
+            "obj_quat_w": np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (T_sim, 1)),
+            "obj_lin_vel_w": np.zeros((T_sim, 3), dtype=np.float32),
+            "hands_contact_label": np.full((T_sim,), hands_c, dtype=bool),
+        }
+
+    ok_good, _ = mod_ref.check_refiner_upright_completion(_make_rollout_dict(), "CarryBox")
+    ok_crouch, r_crouch = mod_ref.check_refiner_upright_completion(_make_rollout_dict(end_pz=0.45), "CarryBox")
+    ok_tilt, r_tilt = mod_ref.check_refiner_upright_completion(_make_rollout_dict(end_pg_z=-0.75), "CarryBox")
+    ok_fallv, r_fallv = mod_ref.check_refiner_upright_completion(_make_rollout_dict(end_vz=-0.55), "CarryBox")
+    assert ok_good is True
+    assert (not ok_crouch) and "not_upright" in r_crouch
+    assert (not ok_tilt) and "tilted" in r_tilt
+    assert (not ok_fallv) and "falling" in r_fallv
+
+    ok_t_good, _ = mod_trk.check_terminal_physics_gate(_make_rollout_dict())
+    ok_t_crouch, rt_crouch = mod_trk.check_terminal_physics_gate(_make_rollout_dict(end_pz=0.44))
+    ok_t_fallv, rt_fallv = mod_trk.check_terminal_physics_gate(_make_rollout_dict(end_vz=-0.50))
+    assert ok_t_good is True
+    assert (not ok_t_crouch) and "not_upright" in rt_crouch
+    assert (not ok_t_fallv) and "falling" in rt_fallv
+
+    # CarryStageTracker: box placed accurately, but robot stays crouched / tilts while standing up -> fails `release`
+    trk_bad = CarryStageTracker(rest_obj_z=0.14, goal_xy=(1.0, 0.0), goal_z=0.14)
+    trk_bad.update(pelvis_z=0.74, pelvis_tilt_deg=3.0, obj_pos=(0.0, 0.0, 0.14), hand_contact=True)
+    trk_bad.update(pelvis_z=0.72, pelvis_tilt_deg=5.0, obj_pos=(0.5, 0.0, 0.45), hand_contact=True)
+    for _ in range(10):
+        trk_bad.update(pelvis_z=0.46, pelvis_tilt_deg=31.0, obj_pos=(1.0, 0.0, 0.14), obj_lin_vel=(0.0, 0.0, 0.0), hand_contact=False)
+    res_bad = trk_bad.finalize()
+    assert res_bad["stage_place_ok"] is True
+    assert res_bad["end_upright_ok"] is False
+    assert res_bad["stage_release_ok"] is False and res_bad["first_failed_stage"] == "release"
+
+    trk_ok = CarryStageTracker(rest_obj_z=0.14, goal_xy=(1.0, 0.0), goal_z=0.14)
+    trk_ok.update(pelvis_z=0.74, pelvis_tilt_deg=3.0, obj_pos=(0.0, 0.0, 0.14), hand_contact=True)
+    trk_ok.update(pelvis_z=0.72, pelvis_tilt_deg=5.0, obj_pos=(0.5, 0.0, 0.45), hand_contact=True)
+    for _ in range(10):
+        trk_ok.update(pelvis_z=0.74, pelvis_tilt_deg=4.0, obj_pos=(1.0, 0.0, 0.14), obj_lin_vel=(0.0, 0.0, 0.0), hand_contact=False)
+    res_ok = trk_ok.finalize()
+    assert res_ok["end_upright_ok"] is True and res_ok["stage_release_ok"] is True and res_ok["first_failed_stage"] == "none"
+
+    print("[PASS] Test 29: Post-iter-500 crash guards (EMA floor/escape/RMS lock, mean done_v, frontier cap) & upright stand-up gates")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -3741,4 +3917,5 @@ if __name__ == "__main__":
     test_26_partymimic_recipe_and_v4_review_fixes()
     test_27_async_actor_learner_pipeline()
     test_28_carrybox_unified_workflow_and_save_interval()
-    print("\nALL 28 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_29_crash_guards_and_upright_completion_gates()
+    print("\nALL 29 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
