@@ -175,21 +175,44 @@ def process_data_to_rl_dataset(npz_path, data_dir, contact_label_type,
     
 
 
+    contact_label_50hz = data[contact_label_type]   # t,
+    jvel_out = np.copy(data['joint_vel'])
+    blin_out = np.copy(data['body_lin_vel_w'])
+    bang_out = np.copy(data['body_ang_vel_w'])
+    olin_out = np.copy(data['obj_lin_vel_w'])
+    oang_out = np.copy(data['obj_ang_vel_w'])
+
+    # Dampen residual micro-sway velocities to exact zero at the end of terminal post-release standing holds
+    # so Stage 3 Tracker & replay clamp never lock onto a non-zero terminal angular velocity (e.g. 0.6 rad/s)!
+    is_term = True
+    if "rollout_end" in data and "original_max_timestep" in data:
+        is_term = int(np.asarray(data["rollout_end"]).item()) >= int(np.asarray(data["original_max_timestep"]).item()) - 1
+    T_len = int(jvel_out.shape[0])
+    if is_term and T_len >= 20 and contact_label_type == "hands_contact_label" and not bool(np.asarray(contact_label_50hz[-1]).item()):
+        k_tail = min(10, T_len // 4)
+        if not np.any(np.asarray(contact_label_50hz[-k_tail:], dtype=bool)):
+            u_ramp = np.arange(1, k_tail + 1, dtype=np.float32) / float(k_tail)
+            w_tail = 0.5 * (1.0 + np.cos(np.pi * u_ramp))  # smoothly decays to exact 0.0 at [-1]
+            jvel_out[-k_tail:] *= w_tail[:, None]
+            blin_out[-k_tail:] *= w_tail[:, None, None]
+            bang_out[-k_tail:] *= w_tail[:, None, None]
+            olin_out[-k_tail:] *= w_tail[:, None]
+            oang_out[-k_tail:] *= w_tail[:, None]
+
     robot_50hz = {
         'joint_pos': data['joint_pos'],   # t,29
-        'joint_vel': data['joint_vel'],   # t,29
-        'body_pos_w': data['body_pos_w'],   # t, nb, 3
+        'joint_vel': jvel_out,            # t,29
+        'body_pos_w': data['body_pos_w'], # t, nb, 3
         'body_quat_w': data['body_quat_w'],  # t, nb, 4
-        'body_lin_vel_w': data['body_lin_vel_w'],   # t, nb, 3
-        'body_ang_vel_w': data['body_ang_vel_w'],   # t, nb
+        'body_lin_vel_w': blin_out,       # t, nb, 3
+        'body_ang_vel_w': bang_out,       # t, nb, 3
     }
     object_motion_global_50hz = {
         'obj_trans': data['obj_pos_w'],   # t,3
         'obj_rot': matrix_from_quat_np(data['obj_quat_w']),
-        'obj_lin_vel': data['obj_lin_vel_w'],   # t,3
-        'obj_ang_vel': data['obj_ang_vel_w'],   # t,3
+        'obj_lin_vel': olin_out,          # t,3
+        'obj_ang_vel': oang_out,          # t,3
     }
-    contact_label_50hz = data[contact_label_type]   # t,
 
     np.savez(f'{data_subdir}/robot_50hz.npz', **robot_50hz)
     with open(f'{data_subdir}/obj_motion_global_50hz.pkl', 'wb') as f:

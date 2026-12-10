@@ -687,6 +687,13 @@ class MuJoCoSim2SimRunner:
         v_b = quat_apply_inverse(rq, self.clip.root_lin_vel_w[t : t + 1])
         w_b = quat_apply_inverse(rq, self.clip.root_ang_vel_w[t : t + 1])
         c = self.clip.contact_label[t : t + 1]
+        if int(t_idx) >= self.clip.length:
+            over = float(int(t_idx) - (self.clip.length - 1))
+            vel_decay = max(0.0, 1.0 - over / 5.0)
+            v_b = v_b * vel_decay
+            w_b = w_b * vel_decay
+            if float(c.item()) < 0.5:
+                c = torch.zeros_like(c)
         return torch.cat([q_ref_bfs, v_b, w_b, c], dim=-1)
 
     def _build_stand_cmd_bfs(self, st: dict[str, Tensor]) -> Tensor:
@@ -920,6 +927,14 @@ class MuJoCoSim2SimRunner:
         v_b = quat_apply_inverse(rq, self.clip.root_lin_vel_w[t : t + 1])
         w_b = quat_apply_inverse(rq, self.clip.root_ang_vel_w[t : t + 1])
         c = self.clip.contact_label[t : t + 1]
+        if int(t_idx) >= self.clip.length:
+            # Post-trajectory standing hold: decay residual terminal sway velocity to zero so robot stands rock-still!
+            over = float(int(t_idx) - (self.clip.length - 1))
+            vel_decay = max(0.0, 1.0 - over / 5.0)
+            v_b = v_b * vel_decay
+            w_b = w_b * vel_decay
+            if float(c.item()) < 0.5:
+                c = torch.zeros_like(c)
         return torch.cat([q_ref, v_b, w_b, c], dim=-1)
 
     def _single_generator_obs_frame(self, st: dict[str, Tensor]) -> dict[str, Tensor]:
