@@ -231,9 +231,9 @@ class BaseObservationsCfg:
         joint_pos_history = ObsTerm(func=mdp.joint_pos_rel, history_length=5, noise=Unoise(n_min=-0.01, n_max=0.01))
         joint_vel_history = ObsTerm(func=mdp.joint_vel_rel, history_length=5, noise=Unoise(n_min=-0.5, n_max=0.5))
         actions_history = ObsTerm(func=mdp.last_action, history_length=5)
-        project_gravity = ObsTerm(func=mdp.project_gravity, params={"command_name": "motion"},history_length=5, noise=Unoise(n_min=-0.2, n_max=0.2))
-        obj_pos_b = ObsTerm(func=mdp.obj_pos_b, params={"command_name": "motion"},noise=Unoise(n_min=-0.05, n_max=0.05)) 
-        obj_ori_b = ObsTerm(func=mdp.obj_ori_b, params={"command_name": "motion"},noise=Unoise(n_min=-0.1, n_max=0.1)) 
+        project_gravity = ObsTerm(func=mdp.project_gravity, params={"command_name": "motion"},history_length=5, noise=Unoise(n_min=-0.08, n_max=0.08))
+        obj_pos_b = ObsTerm(func=mdp.obj_pos_b, params={"command_name": "motion"},noise=Unoise(n_min=-0.04, n_max=0.04)) 
+        obj_ori_b = ObsTerm(func=mdp.obj_ori_b, params={"command_name": "motion"},noise=Unoise(n_min=-0.08, n_max=0.08)) 
 
         def __post_init__(self):
             self.enable_corruption = True
@@ -304,9 +304,9 @@ class BaseEventCfg:
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
-            "static_friction_range": (0.3, 1.6),
-            "dynamic_friction_range": (0.3, 1.2),
-            "restitution_range": (0.0, 0.5),
+            "static_friction_range": (0.60, 1.50),
+            "dynamic_friction_range": (0.55, 1.25),
+            "restitution_range": (0.0, 0.22),
             "num_buckets": 64,
         },
     )
@@ -316,9 +316,9 @@ class BaseEventCfg:
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("obj", body_names=".*"),
-            "static_friction_range": (0.2, 0.8),
-            "dynamic_friction_range": (0.2, 0.8),
-            "restitution_range": (0.0, 0.5),
+            "static_friction_range": (0.65, 1.15),
+            "dynamic_friction_range": (0.60, 1.05),
+            "restitution_range": (0.0, 0.20),
             "num_buckets": 64,
         },
     )
@@ -375,6 +375,17 @@ class BaseEventCfg:
             "damping_distribution_params": (0.88, 1.12),
             "operation": "scale",
             "distribution": "uniform",
+        },
+    )
+
+    robot_joint_friction_armature = EventTerm(
+        func=mdp.randomize_g1_joint_friction_and_armature,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot"),
+            "leg_friction_range": (0.15, 0.65),
+            "arm_friction_range": (0.04, 0.20),
+            "armature_scale_range": (0.90, 1.10),
         },
     )
 

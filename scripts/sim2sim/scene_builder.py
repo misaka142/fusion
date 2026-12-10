@@ -509,16 +509,18 @@ def _append_fallback_link_geoms(body_el: ET.Element, link_name: str, child_rows:
         return
     if link_name in ("left_rubber_hand", "right_rubber_hand"):
         sign = 1.0 if "left" in link_name else -1.0
-        # High-friction palm + curved finger pad for reliable box / bottle / chair manipulation
+        # High-friction compliant 6mm rubber palm + curved finger pad matching real G1 rubber hand skin
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_palm", type="box",
             size="0.048 0.016 0.040", pos=f"0.045 {0.006 * sign:.4f} 0.0",
-            friction="1.2 0.02 0.001", rgba="0.15 0.15 0.16 1",
+            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            rgba="0.15 0.15 0.16 1",
         )
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_fingers", type="box",
             size="0.032 0.014 0.034", pos=f"0.105 {-0.008 * sign:.4f} 0.0",
-            friction="1.2 0.02 0.001", rgba="0.22 0.22 0.24 1",
+            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            rgba="0.22 0.22 0.24 1",
         )
         return
 
@@ -564,16 +566,18 @@ def _append_mesh_link_geoms(body_el: ET.Element, link_name: str) -> None:
             friction="1.0 0.005 0.0001", rgba="0.2 0.2 0.2 0.0",
         )
     elif link_name in ("left_rubber_hand", "right_rubber_hand"):
-        # CRITICAL FIX over mocap XML: enable rubber hand collision mesh + high-friction inner palm pad!
+        # CRITICAL FIX over mocap XML: enable compliant 6mm rubber hand collision mesh + high-friction inner palm pad!
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_col_mesh", type="mesh", mesh=link_name,
-            friction="1.2 0.02 0.001", rgba="0.22 0.23 0.25 1",
+            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            rgba="0.22 0.23 0.25 1",
         )
         sign = 1.0 if "left" in link_name else -1.0
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_palm_pad", type="box",
             size="0.042 0.012 0.034", pos=f"0.048 {0.005 * sign:.4f} 0.0",
-            friction="1.2 0.02 0.001", rgba="0.2 0.2 0.2 0.0",
+            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            rgba="0.2 0.2 0.2 0.0",
         )
     elif mesh_key is not None and link_name not in ("waist_yaw_link", "waist_roll_link", "pelvis_contour_link"):
         ET.SubElement(body_el, "geom", type="mesh", mesh=mesh_key, rgba="0.72 0.74 0.76 1")
@@ -615,18 +619,20 @@ def _build_g1_robot_tree(
 
         if joint_name is not None:
             armature, effort = g1_joint_armature_and_effort(joint_name)
-            ET.SubElement(
-                body_el,
-                "joint",
-                name=joint_name,
-                type="hinge",
-                pos="0 0 0",
-                axis=_fmt_vec(axis_xyz),
-                range=f"{lower:.6g} {upper:.6g}",
-                armature=f"{armature:.9g}",
-                actuatorfrclimited="true",
-                actuatorfrcrange=f"{-effort:.6g} {effort:.6g}",
-            )
+            j_attrib: dict[str, str] = {
+                "name": joint_name,
+                "type": "hinge",
+                "pos": "0 0 0",
+                "axis": _fmt_vec(axis_xyz),
+                "range": f"{lower:.6g} {upper:.6g}",
+                "armature": f"{armature:.9g}",
+                "actuatorfrclimited": "true",
+                "actuatorfrcrange": f"{-effort:.6g} {effort:.6g}",
+            }
+            if any(tok in joint_name for tok in ("shoulder_", "elbow_", "wrist_")):
+                # Passive gearbox/back-EMF viscous damping prevents zero-damping wrist chatter when 5 N*m PD saturates
+                j_attrib["damping"] = "0.35"
+            ET.SubElement(body_el, "joint", **j_attrib)
 
         c_rows = children_map.get(link_name, [])
         if use_stl_meshes:

@@ -212,6 +212,36 @@ parser.add_argument(
     help="Multiplier on Tracker 36-D command observation noise during imagination (e.g. 2.5 for Generator robustness).",
 )
 parser.add_argument(
+    "--palm_slip_weight",
+    type=float,
+    default=0.35,
+    help="Tangential palm-on-box zero-slip penalty weight during contact in BPTT (eliminates stick-slip re-grasping).",
+)
+parser.add_argument(
+    "--cam_delay2_prob",
+    type=float,
+    default=0.50,
+    help="Per-rollout prob of 2-step (40ms) G1 onboard camera pose delay in Tracker BPTT.",
+)
+parser.add_argument(
+    "--cam_delay3_prob",
+    type=float,
+    default=0.35,
+    help="Per-rollout prob of 3-step (60ms) G1 onboard camera pose delay in Tracker BPTT.",
+)
+parser.add_argument(
+    "--cam_zoh_period",
+    type=int,
+    default=2,
+    help="G1 onboard camera refresh period in 50Hz steps (2 = 25Hz zero-order hold; <=1 refreshes every step).",
+)
+parser.add_argument(
+    "--cam_occlusion_prob",
+    type=float,
+    default=0.25,
+    help="Probability of near-chest camera blindspot (<0.36m in contact) falling back to bilateral palm FK.",
+)
+parser.add_argument(
     "--wm_warmup_iters",
     type=int,
     default=None,
@@ -452,6 +482,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         action_delay2_prob=max(0.0, min(1.0, float(args_cli.action_delay2_prob))),
         delay_warmup_iters=delay_warmup_iters,
         cmd_noise_scale=args_cli.cmd_noise_scale,
+        palm_slip_weight=args_cli.palm_slip_weight,
+        cam_delay2_prob=args_cli.cam_delay2_prob,
+        cam_delay3_prob=args_cli.cam_delay3_prob,
+        cam_zoh_period=args_cli.cam_zoh_period,
+        cam_occlusion_prob=args_cli.cam_occlusion_prob,
         optimizer=args_cli.optimizer,
         muon_wd=args_cli.muon_wd,
         policy_ema_decay=args_cli.policy_ema_decay,

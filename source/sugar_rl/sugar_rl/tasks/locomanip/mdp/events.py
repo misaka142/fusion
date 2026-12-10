@@ -117,3 +117,52 @@ def push_by_setting_velocity_on_contact(
     vel_w += math_utils.sample_uniform(ranges[:, 0], ranges[:, 1], vel_w.shape, device=asset.device)
     
     asset.write_root_velocity_to_sim(vel_w, env_ids=pushed_env_ids)
+
+
+def randomize_g1_joint_friction_and_armature(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | None,
+    asset_cfg: SceneEntityCfg,
+    leg_friction_range: tuple[float, float] = (0.15, 0.65),
+    arm_friction_range: tuple[float, float] = (0.04, 0.20),
+    armature_scale_range: tuple[float, float] = (0.90, 1.10),
+):
+    """Randomize G1 gearbox static/Coulomb joint friction deadband and rotor armature for Sim2Real."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    dev = asset.device
+    if env_ids is None:
+        env_ids = torch.arange(env.scene.num_envs, device=dev)
+    n_e = len(env_ids)
+    n_j = asset.num_joints
+    if n_e == 0 or n_j == 0:
+        return
+
+    try:
+        j_names = list(asset.joint_names)
+        f_lo = torch.tensor(
+            [leg_friction_range[0] if any(t in n for t in ("hip_", "knee_", "ankle_", "waist_")) else arm_friction_range[0] for n in j_names],
+            dtype=torch.float32,
+            device=dev,
+        )
+        f_hi = torch.tensor(
+            [leg_friction_range[1] if any(t in n for t in ("hip_", "knee_", "ankle_", "waist_")) else arm_friction_range[1] for n in j_names],
+            dtype=torch.float32,
+            device=dev,
+        )
+        fric = f_lo.unsqueeze(0) + torch.rand((n_e, n_j), device=dev) * (f_hi - f_lo).unsqueeze(0)
+        if hasattr(asset, "write_joint_friction_coefficient_to_sim"):
+            asset.write_joint_friction_coefficient_to_sim(fric, env_ids=env_ids)
+        elif hasattr(asset, "write_joint_friction_to_sim"):
+            asset.write_joint_friction_to_sim(fric, env_ids=env_ids)
+    except Exception:
+        pass
+
+    try:
+        if hasattr(asset.data, "default_joint_armature") and hasattr(asset, "write_joint_armature_to_sim"):
+            base_arm = asset.data.default_joint_armature[env_ids].to(dev).clone()
+            scale = armature_scale_range[0] + torch.rand((n_e, n_j), device=dev) * (
+                armature_scale_range[1] - armature_scale_range[0]
+            )
+            asset.write_joint_armature_to_sim(base_arm * scale, env_ids=env_ids)
+    except Exception:
+        pass

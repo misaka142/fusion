@@ -307,6 +307,9 @@ class MuJoCoSim2SimRunner:
         enable_deadlock_escape: bool = True,
         canonicalize_box_c4: bool = False,
         action_delay_steps: int = 0,
+        action_delay_ms: float = 0.0,
+        cam_delay_steps: int = 0,
+        cam_zoh_period: int = 1,
         action_ema_alpha: float = 1.0,
         substep_interp: bool = False,
         obj_mass_kg: float | None = None,
@@ -343,6 +346,13 @@ class MuJoCoSim2SimRunner:
         self.enable_deadlock_escape = bool(enable_deadlock_escape)
         self.canonicalize_box_c4 = bool(canonicalize_box_c4)
         self.action_delay_steps = max(0, int(action_delay_steps))
+        self.action_delay_substeps = (
+            max(0, int(round((float(action_delay_ms) * 1.0e-3) / self.sim_dt)))
+            if float(action_delay_ms) > 0.0
+            else 0
+        )
+        self.cam_delay_steps = max(0, int(cam_delay_steps))
+        self.cam_zoh_period = max(1, int(cam_zoh_period))
         self.action_ema_alpha = max(1e-3, min(1.0, float(action_ema_alpha)))
         self.substep_interp = bool(substep_interp)
         self.obj_mass_kg = float(obj_mass_kg) if obj_mass_kg is not None else None
@@ -444,6 +454,9 @@ class MuJoCoSim2SimRunner:
         self.c4_box_quat_mul: Tensor | None = None
         self.last_cmd_jump_rad: float = 0.0
         self._action_delay_queue: list[np.ndarray] = []
+        self._substep_q_delay_queue: list[np.ndarray] = []
+        self._cam_obs_queue: list[tuple[Tensor, Tensor, Tensor]] = []
+        self._latched_cam_obs: tuple[Tensor, Tensor, Tensor] | None = None
         self._ema_action_np: np.ndarray | None = None
         self._prev_q_target_np: np.ndarray | None = None
         self._obs_noise_rng = np.random.default_rng(0)
@@ -835,8 +848,12 @@ class MuJoCoSim2SimRunner:
         self._action_delay_queue = [
             np.zeros(29, dtype=np.float64) for _ in range(self.action_delay_steps)
         ]
+        q_init_pol = self.mj_data.qpos[self.pol_qpos_adrs].astype(np.float64, copy=True)
+        self._substep_q_delay_queue = [
+            q_init_pol.copy() for _ in range(self.action_delay_substeps)
+        ]
         self._ema_action_np = None
-        self._prev_q_target_np = self.mj_data.qpos[self.pol_qpos_adrs].astype(np.float64, copy=True)
+        self._prev_q_target_np = q_init_pol.copy()
         self._obs_noise_rng = np.random.default_rng((int(self.active_seed) if self.active_seed is not None else 0) + 9973)
 
         if self.canonicalize_box_c4 and self.spec.task_name == "CarryBox":
@@ -854,6 +871,9 @@ class MuJoCoSim2SimRunner:
 
         st = self._read_mujoco_tensors()
         st_obs = self._noisy_obs_state(st)
+        init_cam = (st_obs["obj_pos_b"].clone(), st_obs["obj_quat_b"].clone(), st_obs["obj_ori_6d"].clone())
+        self._cam_obs_queue = [init_cam for _ in range(max(1, self.cam_delay_steps))]
+        self._latched_cam_obs = init_cam
         self._cur_obs_st = st_obs
         self.history = TrackerHistoryState(
             base_ang_vel=st_obs["base_ang_vel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
@@ -970,14 +990,16 @@ class MuJoCoSim2SimRunner:
         """Execute one 50Hz policy control step (`decimation` MuJoCo physics substeps)."""
         assert self.history is not None
         self.sync_target_from_viewer_mocap()
-        has_obs_noise = (
+        has_obs_mod = (
             self.obj_pos_noise_std > 0.0
             or self.obj_ori_noise_deg > 0.0
             or self.imu_ang_vel_noise_std > 0.0
+            or self.cam_delay_steps > 0
+            or self.cam_zoh_period > 1
         )
         st_obs = (
             self._cur_obs_st
-            if (has_obs_noise and self._cur_obs_st is not None)
+            if (has_obs_mod and self._cur_obs_st is not None)
             else self._read_mujoco_tensors()
         )
 
@@ -1029,16 +1051,22 @@ class MuJoCoSim2SimRunner:
         ov_adr = self.obj_dof_adr
         ang_damp = float(self.spec.angular_damping)
         use_interp = self.substep_interp and self.decimation > 1
-        if self._use_implicit_pos_actuators and not use_interp:
+        use_sub_delay = self.action_delay_substeps > 0
+        if self._use_implicit_pos_actuators and not use_interp and not use_sub_delay:
             self.mj_data.ctrl[self.pol_ctrl_ids] = q_target_np
         for sub_i in range(self.decimation):
             if use_interp:
                 frac = float(sub_i + 1) / float(self.decimation)
-                q_sub_np = (1.0 - frac) * q_prev_np + frac * q_target_np
+                q_cmd_sub = (1.0 - frac) * q_prev_np + frac * q_target_np
             else:
-                q_sub_np = q_target_np
+                q_cmd_sub = q_target_np
+            if use_sub_delay:
+                q_sub_np = self._substep_q_delay_queue.pop(0)
+                self._substep_q_delay_queue.append(q_cmd_sub.copy())
+            else:
+                q_sub_np = q_cmd_sub
             if self._use_implicit_pos_actuators:
-                if use_interp:
+                if use_interp or use_sub_delay:
                     self.mj_data.ctrl[self.pol_ctrl_ids] = q_sub_np
             else:
                 q_cur = self.mj_data.qpos[self.pol_qpos_adrs]
@@ -1060,6 +1088,23 @@ class MuJoCoSim2SimRunner:
         self.last_action = raw_action.clone()
         st_next = self._read_mujoco_tensors()
         st_next_obs = self._noisy_obs_state(st_next)
+        if self.cam_delay_steps > 0 or self.cam_zoh_period > 1:
+            raw_cam = (
+                st_next_obs["obj_pos_b"].clone(),
+                st_next_obs["obj_quat_b"].clone(),
+                st_next_obs["obj_ori_6d"].clone(),
+            )
+            if self.cam_delay_steps > 0:
+                arrived_cam = self._cam_obs_queue.pop(0)
+                self._cam_obs_queue.append(raw_cam)
+            else:
+                arrived_cam = raw_cam
+            if self._latched_cam_obs is None or (self.step_count % self.cam_zoh_period == 0):
+                self._latched_cam_obs = arrived_cam
+            st_next_obs = dict(st_next_obs)
+            st_next_obs["obj_pos_b"] = self._latched_cam_obs[0]
+            st_next_obs["obj_quat_b"] = self._latched_cam_obs[1]
+            st_next_obs["obj_ori_6d"] = self._latched_cam_obs[2]
         self._cur_obs_st = st_next_obs
 
         self.history = TrackerHistoryState(

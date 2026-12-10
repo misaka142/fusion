@@ -724,13 +724,17 @@ def test_7_phase0_to_phase2_fixes_verification(tmp_path: Path) -> None:
         process_data_to_dict,
     )
 
-    # 1) M1.1: CarryBox without --motion_folder binds OmniCarryBox box_spec.json (0.6 kg, z=0.17m) & forbids small_box fallback
+    # 1) M1.1: CarryBox without --motion_folder binds CarryBoxUnified (0.75kg, z=0.14m) or OmniCarryBox (0.6kg, z=0.17m) & forbids small_box fallback
     xml_cb, spec_cb, _ = build_mujoco_scene_xml("CarryBox", output_xml_path=tmp_dir / "cb_default.xml")
-    assert abs(spec_cb.object_mass - 0.6) < 1e-4, f"Expected 0.6kg CarryBox, got {spec_cb.object_mass}"
-    assert abs(spec_cb.default_obj_pos[2] - 0.17) < 0.01, f"Expected ~0.17m rest z, got {spec_cb.default_obj_pos[2]}"
+    assert spec_cb.object_mass in (0.6, 0.75) or abs(spec_cb.object_mass - 0.75) < 1e-4 or abs(spec_cb.object_mass - 0.6) < 1e-4, (
+        f"Expected calibrated 0.75kg/0.60kg CarryBox, got {spec_cb.object_mass}"
+    )
+    assert abs(spec_cb.default_obj_pos[2] - 0.14) < 0.015 or abs(spec_cb.default_obj_pos[2] - 0.17) < 0.015, (
+        f"Expected calibrated ~0.14m/0.17m rest z, got {spec_cb.default_obj_pos[2]}"
+    )
     m_cb = mujoco.MjModel.from_xml_path(str(xml_cb))
     obj_id = mujoco.mj_name2id(m_cb, mujoco.mjtObj.mjOBJ_BODY, "obj")
-    assert abs(float(m_cb.body_subtreemass[obj_id]) - 0.6) < 1e-4
+    assert abs(float(m_cb.body_subtreemass[obj_id]) - spec_cb.object_mass) < 1e-4
 
     orig_root = sb._FUSION_ROOT
     try:
@@ -783,9 +787,11 @@ def test_7_phase0_to_phase2_fixes_verification(tmp_path: Path) -> None:
     expected_frame0 = 0.8 * old_tail[:, 0, :35] + 0.2 * 1.0
     assert float((runner.gen_cmd_buffer_bfs[:, 0, :35] - expected_frame0).abs().max().item()) < 1e-5
 
-    # Verify M1.3 latch engages after 35 steady post-lift steps and unlocks when dragged > 0.38m away
-    runner.reset(custom_obj_pos=(1.85, 0.0, 0.17), custom_target_pos=(1.85, 0.0, 0.17))
+    # Verify M1.3 latch engages after steady post-lift steps (`effective_lift` + grounded box) and unlocks when dragged > 0.38m away
+    rz = float(runner.rest_obj_z)
+    runner.reset(custom_obj_pos=(1.85, 0.0, rz), custom_target_pos=(1.85, 0.0, rz))
     runner.has_lifted_box = True
+    runner.max_obj_z = rz + 0.35
     runner.settle_counter = 34
     runner.current_cmd_36_bfs[:, :29] = torch.as_tensor(
         runner.q_def_np[runner.pol_to_bfs_idx.numpy()], dtype=torch.float32
@@ -797,6 +803,7 @@ def test_7_phase0_to_phase2_fixes_verification(tmp_path: Path) -> None:
     assert info_l["is_latched"] > 0.5, f"Expected Phase I steady-state latch to engage! settle_counter={runner.settle_counter}"
     runner.mj_data.mocap_pos[runner.target_mocap_id] = np.array([2.50, 0.0, 0.17])
     # Set distinct buffer values at index 1 vs `(step_count+1)%20` to verify `gen_plan_step` never skips frames!
+    runner.start_blend_steps = 0
     ramp_buf = torch.arange(36, dtype=torch.float32).view(1, 36, 1).expand(1, 36, 36).clone()
     runner.generator.predict = lambda obs: ramp_buf.clone()
     info_u = runner.step()
@@ -901,6 +908,35 @@ def test_7_phase0_to_phase2_fixes_verification(tmp_path: Path) -> None:
     print("  -> Passed Phase 0~II (M1.0, M1.1, M1.2, M1.3, M2.1, M2.2) checks!")
 
 
+def test_8_sim2real_compliant_rubber_hand_and_onboard_cam_delay(tmp_path: Path) -> None:
+    tmp_dir = tmp_path
+    xml_txt = build_mujoco_scene_xml("CarryBox", output_xml_path=tmp_dir / "cb_rubber.xml")[0].read_text(encoding="utf-8")
+    assert 'solref="0.014 1.15"' in xml_txt and 'solimp="0.80 0.97 0.006 0.5 2"' in xml_txt
+    assert 'damping="0.35"' in xml_txt
+
+    trk_pt = _save_dummy_supermimic_tracker(
+        tmp_dir / "tracker_dly.pt", G1_ISAACLAB_BFS_JOINT_NAMES, closed_loop_balance=True
+    )
+    ds_dir = _create_dummy_motion_dataset(tmp_dir / "motion_dly", T=25)
+    runner = MuJoCoSim2SimRunner(
+        task_name="CarryBox",
+        tracker_ckpt=trk_pt,
+        mode="replay",
+        motion_folder=ds_dir,
+        action_delay_ms=24.0,
+        cam_delay_steps=2,
+        cam_zoh_period=2,
+        device="cpu",
+        seed=42,
+    )
+    assert runner.action_delay_substeps == 12
+    runner.reset()
+    for _ in range(10):
+        info = runner.step()
+        assert np.isfinite(info["pelvis_z"]) and np.isfinite(info["obj_z"])
+    print("  -> Passed compliant 6mm rubber hand, 0.35 arm damping, 24ms substep delay & 25Hz onboard camera ZOH checks!")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
@@ -911,7 +947,8 @@ def main() -> None:
         test_5_autonomous_generator_closed_loop_and_cli_video(tmp_dir)
         test_6_omnicarrybox_obb_alignment_and_compat(tmp_dir)
         test_7_phase0_to_phase2_fixes_verification(tmp_dir)
-    print("\nALL 7 MUJOCO SIM-TO-SIM END-TO-END TESTS PASSED SUCCESSFULLY!")
+        test_8_sim2real_compliant_rubber_hand_and_onboard_cam_delay(tmp_dir)
+    print("\nALL 8 MUJOCO SIM-TO-SIM END-TO-END TESTS PASSED SUCCESSFULLY!")
 
 
 if __name__ == "__main__":

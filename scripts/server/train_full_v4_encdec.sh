@@ -87,7 +87,9 @@ export PRIVACY_CONSENT=Y
 TASK_NAME="${TASK_NAME:-CarryBox}"
 EXP_NAME="${EXP_NAME:-sm_v4_encdec}"
 if [[ -z "${RAW_MOTION_DIR:-}" ]]; then
-    if [[ "${TASK_NAME}" == "CarryBox" && -d "${REPO_DIR}/data/CarryBoxUnified" ]]; then
+    if [[ "${TASK_NAME}" == "CarryBox" && -d "${REPO_DIR}/data/CarryBoxUnified_Steered" ]]; then
+        RAW_MOTION_DIR="data/CarryBoxUnified_Steered"
+    elif [[ "${TASK_NAME}" == "CarryBox" && -d "${REPO_DIR}/data/CarryBoxUnified" ]]; then
         RAW_MOTION_DIR="data/CarryBoxUnified"
     elif [[ "${TASK_NAME}" == "CarryBox" && -d "${REPO_DIR}/data/OmniCarryBox" ]]; then
         RAW_MOTION_DIR="data/OmniCarryBox"
@@ -109,9 +111,10 @@ HORIZON="${HORIZON:-32}"
 SAVE_INTERVAL="${SAVE_INTERVAL:-500}"
 
 # Stage 1 Refiner 参数（支持 REF_EXTRA_ARGS 追加任意 train.py 参数）
-REF_ENVS="${REF_ENVS:-2048}"
-REF_ITERS="${REF_ITERS:-3001}"
+REF_ENVS="${REF_ENVS:-4096}"
+REF_ITERS="${REF_ITERS:-1501}"
 REF_LAST_ITER=$((REF_ITERS - 1))
+PALM_SLIP_WEIGHT="${PALM_SLIP_WEIGHT:-0.35}"
 REF_EXTRA_ARGS="${REF_EXTRA_ARGS:-}"
 REF_EXTRA_ARR=()
 if [[ -n "${REF_EXTRA_ARGS}" ]]; then
@@ -121,15 +124,25 @@ fi
 # Stage 2 & Stage 4 Rollout 采样参数
 ROLLOUT_ENVS="${ROLLOUT_ENVS:-2048}"
 MAX_REF_OBJ_ERR="${MAX_REF_OBJ_ERR:-0.08}"
+ROLLOUT_DELAY_PROB="${ROLLOUT_DELAY_PROB:-0.55}"
+ROLLOUT_DELAY2_PROB="${ROLLOUT_DELAY2_PROB:-0.30}"
 
-# Stage 3 Tracker 参数（WM 热启动 + BC 退火归零 + 因果 0/20/40ms 动作延迟 + 平脚静站）
-TRK_ENVS="${TRK_ENVS:-2048}"
-TRK_ITERS="${TRK_ITERS:-5001}"
+# Stage 3 Tracker 参数（WM 热启动 + BC 快速退火归零 + 真机 20-40ms 动作延迟 + G1 机载相机 40-60ms/25Hz/盲区FK + 零滑移）
+TRK_ENVS="${TRK_ENVS:-4096}"
+TRK_ITERS="${TRK_ITERS:-1001}"
 TRK_LAST_ITER=$((TRK_ITERS - 1))
 BC_COEF="${BC_COEF:-1.0}"
 BC_MIN_COEF="${BC_MIN_COEF:-0.0}"
-ACTION_DELAY_PROB="${ACTION_DELAY_PROB:-0.35}"
+BC_ANNEAL_ITERS="${BC_ANNEAL_ITERS:-$(( (TRK_ITERS * 65) / 100 ))}"
+DELAY_WARMUP_ITERS="${DELAY_WARMUP_ITERS:-$(( (TRK_ITERS * 42) / 100 ))}"
+ACTION_DELAY_PROB="${ACTION_DELAY_PROB:-0.50}"
 ACTION_DELAY2_PROB="${ACTION_DELAY2_PROB:-0.35}"
+CAM_DELAY2_PROB="${CAM_DELAY2_PROB:-0.50}"
+CAM_DELAY3_PROB="${CAM_DELAY3_PROB:-0.35}"
+CAM_ZOH_PERIOD="${CAM_ZOH_PERIOD:-2}"
+CAM_OCCLUSION_PROB="${CAM_OCCLUSION_PROB:-0.25}"
+TRK_RES_RATE_W="${TRK_RES_RATE_W:-0.15}"
+TRK_RES_JERK_W="${TRK_RES_JERK_W:-0.10}"
 STAND_STILL_RATIO="${STAND_STILL_RATIO:-0.12}"
 STAND_STILL_WEIGHT="${STAND_STILL_WEIGHT:-0.48}"
 FLAT_FEET_WEIGHT="${FLAT_FEET_WEIGHT:-12.0}"
@@ -256,6 +269,7 @@ else
         --policy_ema_decay "${POLICY_EMA_DECAY}" \
         --term_mode "${TERM_MODE}" \
         --imag_microbatches "${IMAG_MICROBATCHES}" \
+        --palm_slip_weight "${PALM_SLIP_WEIGHT}" \
         --max_iterations "${REF_ITERS}" \
         --save_interval "${SAVE_INTERVAL}" \
         --log_dir "${REF_LOG}" \
@@ -342,8 +356,17 @@ else
         --imag_microbatches "${IMAG_MICROBATCHES}" \
         --bc_coef "${BC_COEF}" \
         --bc_min_coef "${BC_MIN_COEF}" \
+        --bc_anneal_iters "${BC_ANNEAL_ITERS}" \
+        --delay_warmup_iters "${DELAY_WARMUP_ITERS}" \
         --action_delay_prob "${ACTION_DELAY_PROB}" \
         --action_delay2_prob "${ACTION_DELAY2_PROB}" \
+        --cam_delay2_prob "${CAM_DELAY2_PROB}" \
+        --cam_delay3_prob "${CAM_DELAY3_PROB}" \
+        --cam_zoh_period "${CAM_ZOH_PERIOD}" \
+        --cam_occlusion_prob "${CAM_OCCLUSION_PROB}" \
+        --palm_slip_weight "${PALM_SLIP_WEIGHT}" \
+        --residual_rate_weight "${TRK_RES_RATE_W}" \
+        --residual_jerk_weight "${TRK_RES_JERK_W}" \
         --stand_still_ratio "${STAND_STILL_RATIO}" \
         --stand_still_weight "${STAND_STILL_WEIGHT}" \
         --flat_feet_weight "${FLAT_FEET_WEIGHT}" \
@@ -398,6 +421,8 @@ else
         --motion_folder "${REF_RL}" \
         --teacher_motion_folder "${RAW_MOTION_DIR}" \
         --teacher_ckpt "${REFINER_OUT}" \
+        --action_delay_prob "${ROLLOUT_DELAY_PROB}" \
+        --action_delay2_prob "${ROLLOUT_DELAY2_PROB}" \
         --headless 2>&1 | tee -a "${LOG_ROOT}/stage4_tracker_rollout.log"
 
     RAW_CNT=$(find "${TRK_RAW}" -name "*.npz" | wc -l)

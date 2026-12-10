@@ -3916,6 +3916,94 @@ def test_29_crash_guards_and_upright_completion_gates() -> None:
     print("[PASS] Test 29: Post-iter-500 crash guards (EMA floor/escape/RMS lock, mean done_v, frontier cap) & upright stand-up gates")
 
 
+def test_30_g1_sim2real_vcradle_zeroslip_and_onboard_camera() -> None:
+    """Verify V-cradle grasp target geometry, tangential zero-slip penalty gradients, palm-FK box fallback, and Tracker onboard camera lag/ZOH BPTT."""
+    from dataclasses import replace
+    from scripts.sugar_rl.augment_carrybox_steered import _compute_calibrated_box_grasp_targets
+
+    # 1. V-cradle grasp targets: z_offset=-0.020m below CoM + 10.5 deg upward supination normal (`n_z > 0.17`)
+    p_l, p_r, n_l, f_l, n_r, f_r = _compute_calibrated_box_grasp_targets((0.5, 0.0, 0.14), 0.0)
+    assert abs(p_l[2] - 0.120) < 1e-6 and abs(p_r[2] - 0.120) < 1e-6
+    assert n_l[2] > 0.17 and abs(n_l[2] - n_r[2]) < 1e-6
+    assert abs(n_l[0] * f_l[0] + n_l[1] * f_l[1] + n_l[2] * f_l[2]) < 1e-6
+
+    # 2. Zero-slip penalty `r_palm_slip` penalizes vertical box slip in contact (`c_label=1`) with valid gradients
+    fk = FastTreeKinematics(device=DEVICE)
+    task = SugarHOITask(fk, "CarryBox", stage="tracker", palm_slip_weight=0.35)
+    b_trk = _SyntheticSugarBridge(stage="tracker", num_envs=4, device=DEVICE)
+    m_ids = torch.zeros(4, dtype=torch.long, device=DEVICE)
+    t_s = torch.zeros(4, dtype=torch.long, device=DEVICE)
+    ref0 = b_trk.motion_ref.get_frame(m_ids, t_s)
+    ref_c = replace(ref0, contact_label=torch.ones(4, device=DEVICE))
+    s0 = b_trk.get_joint_state().detach()
+    s_noslip = s0.clone()
+    s_noslip[:, 42:71] = 0.0
+    s_noslip[:, 78:84] = 0.0
+    s_zslip = s_noslip.clone()
+    s_zslip[:, 80] = -0.35  # Box sliding downward at 0.35 m/s relative to stationary palms!
+    s_zslip.requires_grad_(True)
+    a0 = torch.zeros(4, 29, device=DEVICE)
+    r_stay, _, _ = task.compute_reward_and_termination(
+        s_noslip, s_noslip, a0, a0, ref_cur=ref_c, imagination_shaping=True
+    )
+    r_slip, _, _ = task.compute_reward_and_termination(
+        s_noslip, s_zslip, a0, a0, ref_cur=ref_c, imagination_shaping=True
+    )
+    assert float((r_stay - r_slip).min().item()) > 1.0e-4, "Vertical box slip was not penalized!"
+    r_slip.sum().backward()
+    assert s_zslip.grad is not None and float(s_zslip.grad[:, 80].abs().min().item()) > 1e-5
+
+    # 3. Bilateral palm-FK blindspot fallback produces finite `(obj_pos_b(3), obj_ori_6d(6))`
+    fk_cur = task.run_fk(s_noslip, with_quat=False, with_anchor_quat=False)
+    est_p, est_o6 = task.estimate_box_pose_b_from_palms(fk_cur)
+    assert est_p.shape == (4, 3) and est_o6.shape == (4, 6)
+    assert torch.isfinite(est_p).all() and torch.isfinite(est_o6).all()
+
+    # 4. Tracker end-to-end warmup + 32-step BPTT with onboard camera 40/60ms lag, 25Hz ZOH, bias & blindspot FK
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        b_ref = _SyntheticSugarBridge(stage="refiner", num_envs=6, device=DEVICE)
+        cfg_ref = SuperMimicTrainCfg(
+            steps_per_env=4, replay_capacity=16, wm_hidden_dims=(64, 64), actor_hidden_dims=(64, 32),
+            wm_seq_len=3, wm_updates_per_iter=1, wm_batch_size=8, wm_warmup_iters=0,
+            imagination_horizon=4, policy_updates_per_iter=1, policy_batch_size=4, enable_tensorboard=False,
+        )
+        t_ref = SuperMimicTrainer(b_ref, log_dir=tmp / "ref_t30", cfg=cfg_ref)
+        ref_ckpt = t_ref.learn(max_iterations=1)
+
+        cfg_trk = SuperMimicTrainCfg(
+            steps_per_env=6,
+            replay_capacity=24,
+            wm_hidden_dims=(64, 64),
+            actor_hidden_dims=(64, 32),
+            wm_seq_len=4,
+            wm_updates_per_iter=1,
+            wm_batch_size=8,
+            wm_warmup_iters=1,
+            imagination_horizon=6,
+            policy_updates_per_iter=1,
+            policy_batch_size=6,
+            action_delay_prob=0.50,
+            action_delay2_prob=0.35,
+            delay_warmup_iters=2,
+            cam_delay2_prob=0.50,
+            cam_delay3_prob=0.35,
+            cam_zoh_period=2,
+            cam_pos_bias_lim=0.025,
+            cam_ori_bias_lim=0.05,
+            cam_occlusion_prob=0.50,
+            grav_bias_lim=0.03,
+            palm_slip_weight=0.35,
+            enable_tensorboard=False,
+        )
+        b_t = _SyntheticSugarBridge(stage="tracker", num_envs=6, device=DEVICE)
+        t_trk = SuperMimicTrainer(b_t, log_dir=tmp / "trk_t30", cfg=cfg_trk, teacher_ckpt=ref_ckpt)
+        out_p = t_trk.learn(max_iterations=3)  # covers iter=0 warmup_only + iter=1,2 ramped camera/action lag BPTT!
+        assert out_p.is_file()
+
+    print("[PASS] Test 30: G1 Sim2Real V-cradle grasp, zero-slip gradients, palm-FK blindspot & onboard camera lag/ZOH BPTT")
+
+
 if __name__ == "__main__":
     print(f"Running SuperMimic x SUGAR test suite on device: {DEVICE} (PyTorch {torch.__version__})")
     test_1_rotations_and_zero_angle_gradients()
@@ -3947,4 +4035,5 @@ if __name__ == "__main__":
     test_27_async_actor_learner_pipeline()
     test_28_carrybox_unified_workflow_and_save_interval()
     test_29_crash_guards_and_upright_completion_gates()
-    print("\nALL 29 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")
+    test_30_g1_sim2real_vcradle_zeroslip_and_onboard_camera()
+    print("\nALL 30 SUPERMIMIC x SUGAR TESTS PASSED SUCCESSFULLY!")

@@ -276,9 +276,9 @@ class BaseEventCfg:
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
-            "static_friction_range": (0.3, 1.6),
-            "dynamic_friction_range": (0.3, 1.2),
-            "restitution_range": (0.0, 0.5),
+            "static_friction_range": (0.60, 1.50),
+            "dynamic_friction_range": (0.55, 1.25),
+            "restitution_range": (0.0, 0.22),
             "num_buckets": 64,
         },
     )
@@ -288,9 +288,9 @@ class BaseEventCfg:
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("obj", body_names=".*"),
-            "static_friction_range": (0.3, 0.8),
-            "dynamic_friction_range": (0.3, 0.8),
-            "restitution_range": (0.0, 0.5),
+            "static_friction_range": (0.65, 1.15),
+            "dynamic_friction_range": (0.60, 1.05),
+            "restitution_range": (0.0, 0.20),
             "num_buckets": 64,
         },
     )

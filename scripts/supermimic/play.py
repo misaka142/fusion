@@ -35,6 +35,18 @@ parser.add_argument("--rollout_dir", type=str, default=None, help="Output direct
 parser.add_argument("--motion_folder", type=str, default=None, help="Path to motion dataset folder.")
 parser.add_argument("--teacher_motion_folder", type=str, default=None, help="Path to teacher motion folder.")
 parser.add_argument("--teacher_ckpt", type=str, default=None, help="Unused compatibility flag with original SUGAR CLI.")
+parser.add_argument(
+    "--action_delay_prob",
+    type=float,
+    default=0.0,
+    help="Per-episode probability of 1-step (20ms) actuator delay during Rollout / Play.",
+)
+parser.add_argument(
+    "--action_delay2_prob",
+    type=float,
+    default=0.0,
+    help="Per-episode probability of 2-step (40ms) actuator delay during Rollout / Play.",
+)
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -122,6 +134,19 @@ def main() -> None:
     dt = env.unwrapped.step_dt
     obs_dict, _ = env.reset()
     obs_pol = obs_dict["policy"]
+    n_envs = int(obs_pol.shape[0])
+    p_d1 = max(0.0, min(1.0, float(args_cli.action_delay_prob)))
+    p_d2 = max(0.0, min(1.0 - p_d1, float(args_cli.action_delay2_prob)))
+    use_act_delay = (p_d1 + p_d2) > 0.0
+    prev_act: torch.Tensor | None = None
+    prev2_act: torch.Tensor | None = None
+    d1_mask: torch.Tensor | None = None
+    d2_mask: torch.Tensor | None = None
+    if use_act_delay:
+        u_d = torch.rand((n_envs, 1), device=device)
+        d1_mask = (u_d < p_d1).float()
+        d2_mask = ((u_d >= p_d1) & (u_d < (p_d1 + p_d2))).float()
+        print(f"[SuperMimic Play] Sim2Real causal actuator delay enabled: p_20ms={p_d1:.2f}, p_40ms={p_d2:.2f}")
 
     timestep = 0
     try:
@@ -129,7 +154,29 @@ def main() -> None:
             start_time = time.time()
             with torch.no_grad():
                 actions = policy.act_inference(obs_pol)
-                obs_dict, _, _, _, _ = env.step(actions)
+                if use_act_delay:
+                    if prev_act is None or prev2_act is None:
+                        prev_act = actions.clone()
+                        prev2_act = actions.clone()
+                    w0 = (1.0 - d1_mask - d2_mask).clamp_min(0.0)
+                    exec_actions = w0 * actions + d1_mask * prev_act + d2_mask * prev2_act
+                    prev2_act = prev_act
+                    prev_act = actions.clone()
+                else:
+                    exec_actions = actions
+                obs_dict, _, terminated, truncated, _ = env.step(exec_actions)
+                if use_act_delay:
+                    done_env = (terminated.bool() | truncated.bool()).view(-1)
+                    if done_env.any():
+                        n_rst = int(done_env.sum().item())
+                        u_r = torch.rand((n_rst, 1), device=device)
+                        d1_mask[done_env] = (u_r < p_d1).float()
+                        d2_mask[done_env] = ((u_r >= p_d1) & (u_r < (p_d1 + p_d2))).float()
+                        # Re-seed delayed action slots on next step after reset via clean zeroing to current action
+                        rst_obs = obs_dict["policy"][done_env]
+                        rst_act = policy.act_inference(rst_obs)
+                        prev_act[done_env] = rst_act
+                        prev2_act[done_env] = rst_act
                 obs_pol = obs_dict["policy"]
 
             if args_cli.video:

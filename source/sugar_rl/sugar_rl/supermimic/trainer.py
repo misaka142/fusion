@@ -101,6 +101,14 @@ class SuperMimicTrainCfg:
     action_delay2_prob: float = 0.0                  # Per-rollout prob of 2-step (40ms) causal action delay in Tracker BPTT
     delay_warmup_iters: int = 0                      # Linearly ramp causal delay probs over first N iters (0 = immediate)
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier
+    palm_slip_weight: float = 0.35                   # Tangential palm-on-box zero-slip penalty weight during contact
+    grav_bias_lim: float = 0.03                      # Episodic IMU projected-gravity tilt bias (+-0.03 ~ +-1.7 deg)
+    cam_delay2_prob: float = 0.50                    # Per-rollout prob of 2-step (40ms) G1 onboard camera pose delay
+    cam_delay3_prob: float = 0.35                    # Per-rollout prob of 3-step (60ms) G1 onboard camera pose delay
+    cam_zoh_period: int = 2                          # G1 onboard camera refresh period in 50Hz steps (2 = 25Hz ZOH)
+    cam_pos_bias_lim: float = 0.025                  # Episodic camera-to-torso extrinsic position bias (+-2.5 cm)
+    cam_ori_bias_lim: float = 0.05                   # Episodic camera-to-torso extrinsic 6D orientation bias (~+-3 deg)
+    cam_occlusion_prob: float = 0.25                 # Near-chest blindspot prob (<0.36m in contact) using palm-FK fallback
     optimizer: str = "muon"                          # "muon" (Newton-Schulz hidden 2D + AdamW) | "adamw"
     muon_wd: float = 0.10                            # Decoupled weight decay on orthogonalized hidden 2D matrices
     policy_ema_decay: float = 0.995                  # Polyak EMA weight averaging for eval/rollout/export (<=0 disables)
@@ -437,6 +445,7 @@ class SuperMimicTrainer:
         self.task.stand_still_weight = float(self.cfg.stand_still_weight)
         self.task.flat_feet_weight = float(self.cfg.flat_feet_weight)
         self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
+        self.task.palm_slip_weight = float(self.cfg.palm_slip_weight)
 
         # Auto-detect Refiner vs Tracker strictly from policy observation dimension
         obs_policy_sample = bridge.current_obs_dict["policy"]
@@ -636,11 +645,8 @@ class SuperMimicTrainer:
         # zero extra allocation when `pipeline=False`; isolated double-buffered replicas when `pipeline=True`.
         if self.pipeline_active:
             self._learner_fk = copy.deepcopy(self.fk).to(self.learner_device)
-            self._learner_task = copy.deepcopy(self.task)
+            self._learner_task = copy.deepcopy(self.task).to(self.learner_device)
             self._learner_task.fk = self._learner_fk
-            self._learner_task._palm_local_offset_from_wrist = (
-                self.task._palm_local_offset_from_wrist.to(self.learner_device)
-            )
             self._learner_motion_ref = self.bridge.motion_ref.clone_to(self.learner_device)
             t_mref = getattr(self.bridge, "teacher_motion_ref", None)
             if t_mref is None or t_mref is self.bridge.motion_ref:
@@ -761,6 +767,23 @@ class SuperMimicTrainer:
             ramp = max(0.0, min(1.0, float(iteration) / float(self.cfg.delay_warmup_iters)))
             return p1 * ramp, p2 * ramp
         return p1, p2
+
+    def current_cam_delay_probs(self, iteration: int) -> tuple[float, float, float]:
+        """Return `(p_20ms, p_40ms, p_60ms)` G1 onboard camera pose delay probs, ramped over `delay_warmup_iters`."""
+        if self.stage != "tracker":
+            return 0.0, 0.0, 0.0
+        c2 = max(0.0, float(self.cfg.cam_delay2_prob))
+        c3 = max(0.0, float(self.cfg.cam_delay3_prob))
+        if c2 <= 0.0 and c3 <= 0.0:
+            return 0.0, 0.0, 0.0
+        if c2 + c3 > 1.0:
+            s = c2 + c3
+            c2, c3 = c2 / s, c3 / s
+        c1 = max(0.0, 1.0 - c2 - c3)
+        if self.cfg.delay_warmup_iters > 0 and iteration < self.cfg.delay_warmup_iters:
+            ramp = max(0.0, min(1.0, float(iteration) / float(self.cfg.delay_warmup_iters)))
+            return c1 * ramp, c2 * ramp, c3 * ramp
+        return c1, c2, c3
 
     def current_bc_coef(self, iteration: int) -> float:
         if self.teacher_policy is None:
@@ -1450,6 +1473,11 @@ class SuperMimicTrainer:
         prev_exec_a: Tensor | None = None,
         pre_z: Tensor | None = None,
         skip_step_reward: bool = False,
+        grav_bias: Tensor | None = None,
+        cam_delayed_9: Tensor | None = None,
+        cam_w0: Tensor | None = None,
+        cam_bias_9: Tensor | None = None,
+        cam_occ_mask: Tensor | None = None,
     ) -> tuple[Any, ...]:
         """Single branchless 50Hz imagination step (policy + WM + FK + optional reward), ready for torch.compile."""
         l_fk = self._learner_fk
@@ -1507,6 +1535,7 @@ class SuperMimicTrainer:
         R_obj_cur = quat_to_rotmat(s_cur[..., 74:78])
 
         is_tracker = self.stage == "tracker"
+        cam_now_9: Tensor | None = None
         if is_tracker:
             hist_cur = TrackerHistoryState(
                 base_ang_vel=hist_ang,
@@ -1520,15 +1549,50 @@ class SuperMimicTrainer:
                 obs_crit_cur = l_task.build_privileged_obs(
                     s_cur.detach(), prev_a.detach(), ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur.detach()
                 )
+            override_obj_9: Tensor | None = None
+            if cam_delayed_9 is not None or cam_bias_9 is not None or cam_occ_mask is not None:
+                cam_now_9 = l_task.raw_camera_obj_9(
+                    s_cur, fk_res=fk_cur, obj_rotmat_w=R_obj_cur, cam_bias_9=cam_bias_9, add_jitter=True
+                )
+                if cam_delayed_9 is not None:
+                    override_obj_9 = (
+                        cam_delayed_9
+                        if cam_w0 is None
+                        else (cam_w0 * cam_now_9 + (1.0 - cam_w0) * cam_delayed_9)
+                    )
+                else:
+                    override_obj_9 = cam_now_9
+                if cam_occ_mask is not None:
+                    fk_pos_b, fk_ori_6d = l_task.estimate_box_pose_b_from_palms(fk_cur)
+                    fk_obj_9 = torch.cat([fk_pos_b, fk_ori_6d], dim=-1)
+                    box_dist_b = (s_cur[..., 71:74] - fk_cur.anchor_pos_w).norm(dim=-1, keepdim=True)
+                    use_fk_fb = (
+                        cam_occ_mask
+                        * (ref_contact.float().reshape(-1, 1) > 0.5).float()
+                        * (box_dist_b < 0.36).float()
+                    )
+                    override_obj_9 = use_fk_fb * fk_obj_9 + (1.0 - use_fk_fb) * override_obj_9
+
             if pre_z is not None and isinstance(self._raw_policy, EncDecSuperMimicPolicy):
                 state_474 = l_task.build_tracker_state_obs(
-                    s_cur, hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_cur
+                    s_cur,
+                    hist_cur,
+                    fk_res=fk_cur,
+                    add_noise=True,
+                    obj_rotmat_w=R_obj_cur,
+                    override_obj_9=override_obj_9,
                 )
                 a_mean, res_cur = self._raw_policy.forward_from_latent(pre_z, state_474, q_ref=ref_jpos)
             else:
                 cmd_36 = ref_cur.tracker_command_36()
                 obs_pol = l_task.build_tracker_obs(
-                    s_cur, cmd_36, hist_cur, fk_res=fk_cur, add_noise=True, obj_rotmat_w=R_obj_cur
+                    s_cur,
+                    cmd_36,
+                    hist_cur,
+                    fk_res=fk_cur,
+                    add_noise=True,
+                    obj_rotmat_w=R_obj_cur,
+                    override_obj_9=override_obj_9,
                 )
                 a_mean, res_cur = self._raw_policy.forward_mean_and_residual(obs_pol, update_rms=False)
         else:
@@ -1653,7 +1717,13 @@ class SuperMimicTrainer:
 
         if is_tracker:
             hist_next = l_task.advance_tracker_history(
-                hist_cur, s_next, a_cur, xi=xi, root_rotmat_w=fk_next.root_rotmat_w, add_noise=True
+                hist_cur,
+                s_next,
+                a_cur,
+                xi=xi,
+                root_rotmat_w=fk_next.root_rotmat_w,
+                add_noise=True,
+                grav_bias=grav_bias,
             )
             h_ang_n: Tensor | None = hist_next.base_ang_vel
             h_q_n: Tensor | None = hist_next.joint_pos_rel
@@ -1700,6 +1770,7 @@ class SuperMimicTrainer:
             obs_crit_cur,
             a_exec,
             c_logits,
+            cam_now_9,
         )
 
     def _batch_reward_and_term_core(
@@ -1935,9 +2006,18 @@ class SuperMimicTrainer:
                     m_ids = starts.motion_ids
                     t_0 = starts.time_steps
                     xi = starts.xi
+                    grav_bias = (
+                        (torch.rand((s_cur.shape[0], 3), device=ldev) * 2.0 - 1.0) * float(self.cfg.grav_bias_lim)
+                        if (is_tracker and float(self.cfg.grav_bias_lim) > 0.0)
+                        else None
+                    )
                     hist_cur = (
                         l_task.init_tracker_history_from_states(
-                            starts.hist_states, starts.hist_last_actions, xi=xi, add_noise=True
+                            starts.hist_states,
+                            starts.hist_last_actions,
+                            xi=xi,
+                            add_noise=True,
+                            grav_bias=grav_bias,
                         )
                         if is_tracker
                         else None
@@ -2000,9 +2080,18 @@ class SuperMimicTrainer:
                     feet_air_cur = starts.feet_air_time
                     prev_feet_gnd = (feet_air_cur <= 1e-4).float()
 
+                    grav_bias = (
+                        (torch.rand((s_cur.shape[0], 3), device=ldev) * 2.0 - 1.0) * float(self.cfg.grav_bias_lim)
+                        if (is_tracker and float(self.cfg.grav_bias_lim) > 0.0)
+                        else None
+                    )
                     hist_cur = (
                         l_task.init_tracker_history_from_states(
-                            starts.hist_states, starts.hist_last_actions, xi=xi, add_noise=True
+                            starts.hist_states,
+                            starts.hist_last_actions,
+                            xi=xi,
+                            add_noise=True,
+                            grav_bias=grav_bias,
                         )
                         if is_tracker
                         else None
@@ -2067,6 +2156,42 @@ class SuperMimicTrainer:
                     else:
                         action_delay_mask = None
                         action_delay2_mask = None
+
+                    # G1 onboard camera observation simulation (20/40/60ms async lag + 25Hz ZOH + extrinsic bias + palm-FK blindspot)
+                    p_c1, p_c2, p_c3 = self.current_cam_delay_probs(iteration)
+                    zoh_p = max(1, int(self.cfg.cam_zoh_period))
+                    use_cam_sim = is_tracker and (
+                        (p_c1 + p_c2 + p_c3 > 0.0)
+                        or (float(self.cfg.cam_pos_bias_lim) > 0.0)
+                        or (float(self.cfg.cam_ori_bias_lim) > 0.0)
+                        or (float(self.cfg.cam_occlusion_prob) > 0.0)
+                    )
+                    if use_cam_sim:
+                        cb_pos = (torch.rand((B, 3), device=ldev) * 2.0 - 1.0) * float(self.cfg.cam_pos_bias_lim)
+                        cb_ori = (torch.rand((B, 6), device=ldev) * 2.0 - 1.0) * float(self.cfg.cam_ori_bias_lim)
+                        cam_bias_9: Tensor | None = torch.cat([cb_pos, cb_ori], dim=-1)
+                        u_cam = torch.rand((B, 1), device=ldev)
+                        cam_w3 = (u_cam < p_c3).float()
+                        cam_w2 = ((u_cam >= p_c3) & (u_cam < (p_c3 + p_c2))).float()
+                        cam_w1 = ((u_cam >= (p_c3 + p_c2)) & (u_cam < (p_c3 + p_c2 + p_c1))).float()
+                        cam_w0: Tensor | None = (1.0 - cam_w1 - cam_w2 - cam_w3).clamp_min(0.0)
+                        if starts.hist_states is not None and starts.hist_states.shape[1] >= 3:
+                            cam_q3 = l_task.raw_camera_obj_9(starts.hist_states[:, -3], cam_bias_9=cam_bias_9)
+                            cam_q2 = l_task.raw_camera_obj_9(starts.hist_states[:, -2], cam_bias_9=cam_bias_9)
+                            cam_q1 = l_task.raw_camera_obj_9(starts.hist_states[:, -1], cam_bias_9=cam_bias_9)
+                        else:
+                            cam_q1 = l_task.raw_camera_obj_9(s_cur, fk_res=fk_cur, cam_bias_9=cam_bias_9)
+                            cam_q2 = cam_q1
+                            cam_q3 = cam_q1
+                        cam_latched_9: Tensor | None = cam_w1 * cam_q1 + cam_w2 * cam_q2 + cam_w3 * cam_q3
+                        cam_phase = torch.randint(0, zoh_p, (B, 1), device=ldev) if zoh_p > 1 else None
+                        p_occ = max(0.0, min(1.0, float(self.cfg.cam_occlusion_prob)))
+                        if self.cfg.delay_warmup_iters > 0 and iteration < self.cfg.delay_warmup_iters:
+                            p_occ = p_occ * (float(iteration) / float(self.cfg.delay_warmup_iters))
+                        cam_occ_mask: Tensor | None = (torch.rand((B, 1), device=ldev) < p_occ).float() if p_occ > 0.0 else None
+                    else:
+                        cam_bias_9 = cam_w0 = cam_latched_9 = cam_occ_mask = None
+                        cam_q1 = cam_q2 = cam_q3 = cam_w1 = cam_w2 = cam_w3 = cam_phase = None
 
                     # Build `(H, B)` -> `(H * B, ...)` flattened reference batch once before the 32-step loop:
                     # enables (1) loop-external batched `MotionEncoder` in Stage 3 Tracker, and
@@ -2275,6 +2400,7 @@ class SuperMimicTrainer:
                             obs_crit_cur,
                             a_exec_cur,
                             c_logits_cur,
+                            cam_now_9,
                         ) = self._img_step_fn(
                             s_cur,
                             prev_a,
@@ -2340,9 +2466,22 @@ class SuperMimicTrainer:
                             prev_exec_a,
                             pre_z_tau,
                             True,
+                            grav_bias,
+                            cam_latched_9,
+                            cam_w0,
+                            cam_bias_9,
+                            cam_occ_mask,
                         )
                         prev2_a = prev_a_before
                         prev_exec_a = a_exec_cur
+                        if use_cam_sim and cam_now_9 is not None:
+                            cam_q3, cam_q2, cam_q1 = cam_q2, cam_q1, cam_now_9
+                            arrived_next = cam_w1 * cam_q1 + cam_w2 * cam_q2 + cam_w3 * cam_q3
+                            if cam_phase is not None:
+                                ref_m = (((tau + 1 + cam_phase) % zoh_p) == 0).float()
+                                cam_latched_9 = ref_m * arrived_next + (1.0 - ref_m) * cam_latched_9
+                            else:
+                                cam_latched_9 = arrived_next
 
                         s_prev_list.append(s_cur_before)
                         s_next_list.append(s_next_raw)

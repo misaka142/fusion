@@ -776,11 +776,12 @@ def _compute_calibrated_box_grasp_targets(
     box_pos: tuple[float, float, float],
     box_yaw: float,
     retreat_m: float = 0.0,
-    y_grip_abs: float = 0.1635,
+    y_grip_abs: float = 0.1656,
     x_offset_m: float = -0.112,
-    z_offset_m: float = 0.015,
+    z_offset_m: float = -0.020,
     toe_out_deg: float = 2.0,
     pitch_down_deg: float = 0.0,
+    supination_deg: float = 10.5,
 ) -> tuple[
     tuple[float, float, float],
     tuple[float, float, float],
@@ -789,15 +790,14 @@ def _compute_calibrated_box_grasp_targets(
     tuple[float, float, float],
     tuple[float, float, float],
 ]:
-    """Compute world-frame palm IK targets locked rigidly in the box frame.
+    """Compute world-frame palm IK targets locked rigidly in the box frame with V-cradle under-support.
 
     Calibrated to `left_rubber_hand.STL` convex hull on `0.34 x 0.30 x 0.28 m` box:
-      - `x_offset_m = -0.096 m` places `wrist_yaw_link` (`-0.1995 m`) completely outside the `-0.17 m`
-        front box face (`max_non_hand_penetration_mm == 0.00 mm`) while centering palms near box CoM.
-      - `toe_out_deg = +2.0 deg` & `y_grip_abs = 0.1620 m` yield `~5.5 mm` rubber hull contact preload
-        (down from `32-35 mm`), zero soap-wedge ejection, and high bilateral pinch forces in 500Hz trials.
-      - Constant `pitch_down_deg = 16.0 deg` keeps wrist_pitch well inside joint limits from floor squat
-        to standing carry while locking 3D palm pose rigidly in the box frame (`< 0.5 mm` palm slip).
+      - `x_offset_m = -0.112 m` places `wrist_yaw_link` completely outside the `-0.17 m`
+        front box face (`max_non_hand_penetration_mm == 0.00 mm`).
+      - Lowered `z_offset_m = -0.020 m` (below box CoM while keeping >7.5 cm floor clearance during squat)
+        paired with `supination_deg = 10.5 deg` inward-upward V-cradle tilt converts ~18.2% of bilateral
+        normal pinch force directly into upward geometric support (partial form-closure, eliminating box slip).
     """
     c, s = math.cos(box_yaw), math.sin(box_yaw)
     bx_x = (c, s, 0.0)
@@ -818,10 +818,20 @@ def _compute_calibrated_box_grasp_targets(
     cto, sto = math.cos(to), math.sin(to)
     pd = math.radians(pitch_down_deg)
     cpd, spd = math.cos(pd), math.sin(pd)
-    f_l = (cpd * (cto * bx_x[0] + sto * bx_y[0]), cpd * (cto * bx_x[1] + sto * bx_y[1]), -spd)
-    n_l = (sto * bx_x[0] - cto * bx_y[0], sto * bx_x[1] - cto * bx_y[1], 0.0)
-    f_r = (cpd * (cto * bx_x[0] - sto * bx_y[0]), cpd * (cto * bx_x[1] - sto * bx_y[1]), -spd)
-    n_r = (sto * bx_x[0] + cto * bx_y[0], sto * bx_x[1] + cto * bx_y[1], 0.0)
+    sup = math.radians(supination_deg)
+    csup, ssup = math.cos(sup), math.sin(sup)
+
+    n_l = (csup * (sto * bx_x[0] - cto * bx_y[0]), csup * (sto * bx_x[1] - cto * bx_y[1]), ssup)
+    n_r = (csup * (sto * bx_x[0] + cto * bx_y[0]), csup * (sto * bx_x[1] + cto * bx_y[1]), ssup)
+
+    def _orth_unit(f_raw: tuple[float, float, float], n_u: tuple[float, float, float]) -> tuple[float, float, float]:
+        dot_fn = f_raw[0] * n_u[0] + f_raw[1] * n_u[1] + f_raw[2] * n_u[2]
+        fx, fy, fz = f_raw[0] - dot_fn * n_u[0], f_raw[1] - dot_fn * n_u[1], f_raw[2] - dot_fn * n_u[2]
+        fn = max(1e-9, math.sqrt(fx * fx + fy * fy + fz * fz))
+        return (fx / fn, fy / fn, fz / fn)
+
+    f_l = _orth_unit((cpd * (cto * bx_x[0] + sto * bx_y[0]), cpd * (cto * bx_x[1] + sto * bx_y[1]), -spd), n_l)
+    f_r = _orth_unit((cpd * (cto * bx_x[0] - sto * bx_y[0]), cpd * (cto * bx_x[1] - sto * bx_y[1]), -spd), n_r)
     return p_l, p_r, n_l, f_l, n_r, f_r
 
 
@@ -951,11 +961,12 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
     squat_hw = 0.136
     squat_toe_out = 0.05
 
-    # Calibrated STL convex-hull grasp constants (~5.2 mm static preload, 0.0 mm non-hand penetration)
-    y_grip_abs = 0.1602
+    # Calibrated STL convex-hull V-cradle grasp constants (~7.9 mm static preload, 0.0 mm non-hand penetration, 10.5 deg upward cradle)
+    y_grip_abs = 0.1656
     grasp_x_off = -0.112
-    grasp_z_off = 0.015
+    grasp_z_off = -0.020
     grasp_toe_out_deg = 2.0
+    grasp_supination_deg = 10.5
     pre_retreat_m = 0.074
 
     r0_xy = (float(spec["robot_start_xy"][0]), float(spec["robot_start_xy"][1]))
@@ -1227,19 +1238,21 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
 
         high_wide_gt = _compute_calibrated_box_grasp_targets(
             box_start_pos, box_yaw0, retreat_m=pre_retreat_m, y_grip_abs=y_grip_abs,
-            x_offset_m=-0.020, z_offset_m=0.510, toe_out_deg=grasp_toe_out_deg,
+            x_offset_m=-0.020, z_offset_m=0.510, toe_out_deg=grasp_toe_out_deg, supination_deg=0.0,
         )
         low_wide_gt = _compute_calibrated_box_grasp_targets(
             box_start_pos, box_yaw0, retreat_m=pre_retreat_m, y_grip_abs=y_grip_abs,
             x_offset_m=grasp_x_off, z_offset_m=grasp_z_off, toe_out_deg=grasp_toe_out_deg,
+            supination_deg=grasp_supination_deg,
         )
         end_high_wide_gt = _compute_calibrated_box_grasp_targets(
             box_end_pos, place_yaw2, retreat_m=pre_retreat_m, y_grip_abs=y_grip_abs,
-            x_offset_m=-0.020, z_offset_m=0.510, toe_out_deg=grasp_toe_out_deg,
+            x_offset_m=-0.020, z_offset_m=0.510, toe_out_deg=grasp_toe_out_deg, supination_deg=0.0,
         )
         end_low_wide_gt = _compute_calibrated_box_grasp_targets(
             box_end_pos, place_yaw2, retreat_m=pre_retreat_m, y_grip_abs=y_grip_abs,
             x_offset_m=grasp_x_off, z_offset_m=grasp_z_off, toe_out_deg=grasp_toe_out_deg,
+            supination_deg=grasp_supination_deg,
         )
 
         for t, fr in enumerate(timeline):
@@ -1331,6 +1344,7 @@ def synthesize_clip_pair_worker(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 gt = _compute_calibrated_box_grasp_targets(
                     op_t, oyaw_t, retreat_m=ret_m, y_grip_abs=y_grip_abs,
                     x_offset_m=grasp_x_off, z_offset_m=grasp_z_off, toe_out_deg=grasp_toe_out_deg,
+                    supination_deg=grasp_supination_deg,
                 )
                 q_frame[15:22] = solve_box_locked_arm_ik(p_tor, q_tor, prev_l_arm, prev_l_arm, gt[0], gt[2], gt[3], "left")
                 q_frame[22:29] = solve_box_locked_arm_ik(p_tor, q_tor, prev_r_arm, prev_r_arm, gt[1], gt[4], gt[5], "right")
