@@ -269,7 +269,12 @@ class MuJoCoRefinerRunner:
         self.mj_data.ctrl[self.pol_ctrl_ids] = q_target_np
         ov_adr = self.obj_dof_adr
         ang_damp = float(self.spec.angular_damping)
+        lin_damp = float(getattr(self.spec, "linear_damping", 0.0))
+        obj_mass_val = float(self.mj_model.body_mass[self.obj_body_id]) if self.obj_body_id >= 0 else 0.0
         for _ in range(self.decimation):
+            if lin_damp > 0.0 and obj_mass_val > 0.0:
+                v_obj_w = self.mj_data.qvel[ov_adr : ov_adr + 3]
+                self.mj_data.qfrc_applied[ov_adr : ov_adr + 3] = -lin_damp * obj_mass_val * v_obj_w
             if ang_damp > 0.0:
                 w_obj_b = self.mj_data.qvel[ov_adr + 3 : ov_adr + 6]
                 self.mj_data.qfrc_applied[ov_adr + 3 : ov_adr + 6] = -ang_damp * (self.obj_inertia_body_np @ w_obj_b)

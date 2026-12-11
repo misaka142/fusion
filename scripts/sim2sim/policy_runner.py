@@ -454,6 +454,7 @@ class MuJoCoSim2SimRunner:
         self.c4_box_quat_mul: Tensor | None = None
         self.last_cmd_jump_rad: float = 0.0
         self._action_delay_queue: list[np.ndarray] = []
+        self._action_delay_seeded: bool = False
         self._substep_q_delay_queue: list[np.ndarray] = []
         self._cam_obs_queue: list[tuple[Tensor, Tensor, Tensor]] = []
         self._latched_cam_obs: tuple[Tensor, Tensor, Tensor] | None = None
@@ -855,6 +856,7 @@ class MuJoCoSim2SimRunner:
         self._action_delay_queue = [
             np.zeros(29, dtype=np.float64) for _ in range(self.action_delay_steps)
         ]
+        self._action_delay_seeded = False
         q_init_pol = self.mj_data.qpos[self.pol_qpos_adrs].astype(np.float64, copy=True)
         self._substep_q_delay_queue = [
             q_init_pol.copy() for _ in range(self.action_delay_substeps)
@@ -1048,6 +1050,9 @@ class MuJoCoSim2SimRunner:
         raw_action = self.tracker.policy.act_inference(obs_510)
         raw_act_np = raw_action[0].detach().cpu().numpy().astype(np.float64)
         if self.action_delay_steps > 0:
+            if not self._action_delay_seeded:
+                self._action_delay_queue = [raw_act_np.copy() for _ in range(self.action_delay_steps)]
+                self._action_delay_seeded = True
             exec_act_np = self._action_delay_queue.pop(0)
             self._action_delay_queue.append(raw_act_np)
         else:
@@ -1065,6 +1070,8 @@ class MuJoCoSim2SimRunner:
         # 3. Step MuJoCo physics `decimation` times with 500Hz implicit PD (`ImplicitActuatorCfg` isomorphic)
         ov_adr = self.obj_dof_adr
         ang_damp = float(self.spec.angular_damping)
+        lin_damp = float(getattr(self.spec, "linear_damping", 0.0))
+        obj_mass_val = float(self.mj_model.body_mass[self.obj_body_id]) if self.obj_body_id >= 0 else 0.0
         use_interp = self.substep_interp and self.decimation > 1
         use_sub_delay = self.action_delay_substeps > 0
         if self._use_implicit_pos_actuators and not use_interp and not use_sub_delay:
@@ -1092,6 +1099,9 @@ class MuJoCoSim2SimRunner:
                     self.eff_np,
                 )
                 self.mj_data.ctrl[self.pol_ctrl_ids] = tau
+            if lin_damp > 0.0 and obj_mass_val > 0.0:
+                v_obj_w = self.mj_data.qvel[ov_adr : ov_adr + 3]
+                self.mj_data.qfrc_applied[ov_adr : ov_adr + 3] = -lin_damp * obj_mass_val * v_obj_w
             if ang_damp > 0.0:
                 w_obj_b = self.mj_data.qvel[ov_adr + 3 : ov_adr + 6]
                 self.mj_data.qfrc_applied[ov_adr + 3 : ov_adr + 6] = -ang_damp * (self.obj_inertia_body_np @ w_obj_b)

@@ -912,7 +912,9 @@ def test_8_sim2real_compliant_rubber_hand_and_onboard_cam_delay(tmp_path: Path) 
     tmp_dir = tmp_path
     xml_txt = build_mujoco_scene_xml("CarryBox", output_xml_path=tmp_dir / "cb_rubber.xml")[0].read_text(encoding="utf-8")
     assert 'solref="0.014 1.15"' in xml_txt and 'solimp="0.80 0.97 0.006 0.5 2"' in xml_txt
-    assert 'damping="0.35"' in xml_txt
+    assert 'condim="4"' in xml_txt and 'friction="1.2 0.045 0.002"' in xml_txt
+    assert 'damping="0.35"' not in xml_txt
+    assert 'name="obj_col_box"' in xml_txt and 'type="box"' in xml_txt
 
     trk_pt = _save_dummy_supermimic_tracker(
         tmp_dir / "tracker_dly.pt", G1_ISAACLAB_BFS_JOINT_NAMES, closed_loop_balance=True
@@ -934,7 +936,7 @@ def test_8_sim2real_compliant_rubber_hand_and_onboard_cam_delay(tmp_path: Path) 
     for _ in range(10):
         info = runner.step()
         assert np.isfinite(info["pelvis_z"]) and np.isfinite(info["obj_z"])
-    print("  -> Passed compliant 6mm rubber hand, 0.35 arm damping, 24ms substep delay & 25Hz onboard camera ZOH checks!")
+    print("  -> Passed compliant 6mm rubber hand (condim=4 torsional grip), analytic box manifold, 24ms substep delay & 25Hz camera ZOH checks!")
 
 
 def main() -> None:

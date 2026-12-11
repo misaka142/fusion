@@ -185,7 +185,7 @@ class Sim2SimTaskSpec:
     task_name: str
     object_subdir: str                                    # "small_box" | "big_box" | "bottle" | "chair"
     object_mass: float                                    # kg (from `sugar_rl/assets/objects/objects.py`)
-    angular_damping: float                                # N*m*s/rad
+    angular_damping: float                                # s^-1 (PhysX-isomorphic angular damping)
     friction: tuple[float, float, float]                  # (sliding, torsional, rolling)
     use_target_default: bool                              # Matches `train.sh` USE_TARGET
     default_half_extents: tuple[float, float, float]      # Fallback (hx, hy, hz) in meters
@@ -194,6 +194,9 @@ class Sim2SimTaskSpec:
     default_target_pos: tuple[float, float, float]
     default_target_quat: tuple[float, float, float, float]
     rgba: tuple[float, float, float, float]
+    linear_damping: float = 0.0                           # s^-1 (PhysX-isomorphic linear velocity damping)
+    floor_friction: float | None = None                   # Optional explicit floor-vs-object sliding friction
+    analytic_box_collision: bool = False                  # Use analytic `<geom type="box">` manifold when mesh is an OBB/AABB
 
 
 SIM2SIM_TASK_SPECS: dict[str, Sim2SimTaskSpec] = {
@@ -380,7 +383,7 @@ def _load_box_spec_mesh(
     spec: Sim2SimTaskSpec,
     spec_json: Path,
     cache_dir: Path,
-) -> tuple[Path, np.ndarray, np.ndarray, str, float | None]:
+) -> tuple[Path, np.ndarray, np.ndarray, str, dict[str, object]]:
     """Load dataset-local `box_spec.json` & convex-hull mesh without silent fallback."""
     meta = json.loads(spec_json.read_text(encoding="utf-8"))
     mesh_rel = meta.get("mesh_file", "obj_aligned.obj")
@@ -399,12 +402,33 @@ def _load_box_spec_mesh(
     center = 0.5 * (bounds[0] + bounds[1])
     half_ext = np.maximum(0.5 * (bounds[1] - bounds[0]), 0.01)
     ds_tag = str(meta.get("dataset", "custom")).lower()
-    mass_override = float(meta["mass_kg"]) if "mass_kg" in meta else None
+    overrides: dict[str, object] = {}
+    if "mass_kg" in meta:
+        overrides["object_mass"] = float(meta["mass_kg"])
+    if "angular_damping" in meta:
+        overrides["angular_damping"] = float(meta["angular_damping"])
+    if "linear_damping" in meta:
+        overrides["linear_damping"] = float(meta["linear_damping"])
+    if "mujoco_friction" in meta and len(meta["mujoco_friction"]) >= 3:
+        mf = meta["mujoco_friction"]
+        overrides["friction"] = (
+            float(mf[0]),
+            max(float(mf[1]), 0.045),
+            max(float(mf[2]), 0.002),
+        )
+    if "static_friction" in meta and "dynamic_friction" in meta:
+        overrides["floor_friction"] = 0.5 * (float(meta["static_friction"]) + float(meta["dynamic_friction"]))
+    box_vol = float(8.0 * half_ext[0] * half_ext[1] * half_ext[2])
+    hull_vol = float(getattr(hull, "volume", 0.0) or 0.0)
+    is_cuboid_hull = (box_vol > 1e-8) and (hull_vol > 0.0) and (abs(hull_vol - box_vol) / box_vol < 0.025)
+    if ("box_size_xyz" in meta or "size_m" in meta) and is_cuboid_hull:
+        overrides["analytic_box_collision"] = True
+
     stl_cache = cache_dir / f"{spec.object_subdir}_{ds_tag}.stl"
     if (not stl_cache.exists()) or (stl_cache.stat().st_mtime < local_mesh.stat().st_mtime):
         stl_cache.parent.mkdir(parents=True, exist_ok=True)
         hull.export(str(stl_cache))
-    return stl_cache.resolve(), center, half_ext, ds_tag, mass_override
+    return stl_cache.resolve(), center, half_ext, ds_tag, overrides
 
 
 def _discover_object_mesh(
@@ -412,8 +436,8 @@ def _discover_object_mesh(
     descriptions_dir: Path | None,
     cache_dir: Path,
     motion_folder: Path | None = None,
-) -> tuple[Path | None, np.ndarray | None, np.ndarray | None, str, float | None]:
-    """Find object `.obj`/`.stl`/`.ply` (or extract from `.usd`) and return `(mesh_path, center_xyz, half_extents, tag, mass_override)`."""
+) -> tuple[Path | None, np.ndarray | None, np.ndarray | None, str, dict[str, object]]:
+    """Find object `.obj`/`.stl`/`.ply` (or extract from `.usd`) and return `(mesh_path, center_xyz, half_extents, tag, spec_overrides)`."""
     # Priority 0: Dataset-local object override (`box_spec.json` / `obj_aligned.obj` inside `motion_folder`)
     if motion_folder is not None:
         m_dir = Path(motion_folder).resolve()
@@ -462,7 +486,7 @@ def _discover_object_mesh(
                 break
 
     if mesh_file is None:
-        return None, None, None, "default", None
+        return None, None, None, "default", {}
 
     try:
         import trimesh
@@ -479,9 +503,9 @@ def _discover_object_mesh(
                 stl_cache.parent.mkdir(parents=True, exist_ok=True)
                 loaded.export(str(stl_cache))
             mesh_file = stl_cache.resolve()
-        return mesh_file, center, half_ext, "sugar", None
+        return mesh_file, center, half_ext, "sugar", {}
     except Exception:
-        return None, None, None, "default", None
+        return None, None, None, "default", {}
 
 
 # -----------------------------------------------------------------------------
@@ -509,17 +533,17 @@ def _append_fallback_link_geoms(body_el: ET.Element, link_name: str, child_rows:
         return
     if link_name in ("left_rubber_hand", "right_rubber_hand"):
         sign = 1.0 if "left" in link_name else -1.0
-        # High-friction compliant 6mm rubber palm + curved finger pad matching real G1 rubber hand skin
+        # High-friction compliant 6mm rubber palm + torsional patch friction (`condim="4"`) matching G1 rubber hand
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_palm", type="box",
             size="0.048 0.016 0.040", pos=f"0.045 {0.006 * sign:.4f} 0.0",
-            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
             rgba="0.15 0.15 0.16 1",
         )
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_fingers", type="box",
             size="0.032 0.014 0.034", pos=f"0.105 {-0.008 * sign:.4f} 0.0",
-            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
             rgba="0.22 0.22 0.24 1",
         )
         return
@@ -566,17 +590,17 @@ def _append_mesh_link_geoms(body_el: ET.Element, link_name: str) -> None:
             friction="1.0 0.005 0.0001", rgba="0.2 0.2 0.2 0.0",
         )
     elif link_name in ("left_rubber_hand", "right_rubber_hand"):
-        # CRITICAL FIX over mocap XML: enable compliant 6mm rubber hand collision mesh + high-friction inner palm pad!
+        # CRITICAL FIX over mocap XML: enable compliant 6mm rubber hand collision mesh + torsional patch grip (`condim="4"`)!
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_col_mesh", type="mesh", mesh=link_name,
-            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
             rgba="0.22 0.23 0.25 1",
         )
         sign = 1.0 if "left" in link_name else -1.0
         ET.SubElement(
             body_el, "geom", name=f"{link_name}_palm_pad", type="box",
             size="0.042 0.012 0.034", pos=f"0.048 {0.005 * sign:.4f} 0.0",
-            friction="1.2 0.02 0.001", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
+            condim="4", friction="1.2 0.045 0.002", solref="0.014 1.15", solimp="0.80 0.97 0.006 0.5 2",
             rgba="0.2 0.2 0.2 0.0",
         )
     elif mesh_key is not None and link_name not in ("waist_yaw_link", "waist_roll_link", "pelvis_contour_link"):
@@ -629,9 +653,6 @@ def _build_g1_robot_tree(
                 "actuatorfrclimited": "true",
                 "actuatorfrcrange": f"{-effort:.6g} {effort:.6g}",
             }
-            if any(tok in joint_name for tok in ("shoulder_", "elbow_", "wrist_")):
-                # Passive gearbox/back-EMF viscous damping prevents zero-damping wrist chatter when 5 N*m PD saturates
-                j_attrib["damping"] = "0.35"
             ET.SubElement(body_el, "joint", **j_attrib)
 
         c_rows = children_map.get(link_name, [])
@@ -715,6 +736,7 @@ def _add_object_collision_and_visual(
         else {
             "contype": "1",
             "conaffinity": "1",
+            "condim": "4",
             "friction": _fmt_vec(spec.friction),
         }
     )
@@ -748,7 +770,7 @@ def _add_object_collision_and_visual(
     prim_rgba = rgba_str if visual_mesh_name is None else "0.5 0.5 0.5 0.0"
 
     if spec.object_subdir in ("small_box", "big_box"):
-        if visual_mesh_name is not None:
+        if visual_mesh_name is not None and not spec.analytic_box_collision:
             ET.SubElement(
                 parent_el,
                 "geom",
@@ -875,7 +897,7 @@ def build_mujoco_scene_xml(
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     g1_mesh_dir = _discover_g1_mesh_dir(desc_path)
-    obj_mesh_path, obj_center, obj_half_ext, obj_tag, mass_override = _discover_object_mesh(
+    obj_mesh_path, obj_center, obj_half_ext, obj_tag, spec_overrides = _discover_object_mesh(
         spec, desc_path, cache_dir / "meshes", motion_folder=motion_path
     )
 
@@ -885,9 +907,8 @@ def build_mujoco_scene_xml(
     else:
         spec_updates: dict[str, object] = {
             "default_half_extents": tuple(float(x) for x in obj_half_ext),
+            **spec_overrides,
         }
-        if mass_override is not None:
-            spec_updates["object_mass"] = float(mass_override)
         if spec.task_name != "StandBottle":
             rest_z = float(obj_half_ext[2] - obj_center[2])
             spec_updates["default_obj_pos"] = (spec.default_obj_pos[0], spec.default_obj_pos[1], rest_z)
@@ -979,9 +1000,9 @@ def build_mujoco_scene_xml(
     obj_col_geoms = _add_object_collision_and_visual(
         obj_body, spec, obj_center, obj_half_ext, vis_obj_mesh_name, is_ghost=False
     )
-    # Align object-vs-floor friction with IsaacLab `friction_combine_mode="multiply"` (`floor=1.0 * obj=spec.friction`)
-    # without lowering rubber-hand-vs-object grip (`max(1.2, spec.friction[0]) = 1.2`)
-    mu_s, mu_t, mu_r = float(spec.friction[0]), float(spec.friction[1]), float(spec.friction[2])
+    # Align object-vs-floor friction without lowering rubber-hand-vs-object torsional grip (`condim=4`)
+    mu_s = float(spec.floor_friction) if spec.floor_friction is not None else float(spec.friction[0])
+    mu_t, mu_r = float(spec.friction[1]), float(spec.friction[2])
     pair_fric_str = _fmt_vec((mu_s, mu_s, mu_t, mu_r, mu_r))
     for gname in obj_col_geoms:
         ET.SubElement(contact_el, "pair", geom1="floor", geom2=gname, condim="3", friction=pair_fric_str)
