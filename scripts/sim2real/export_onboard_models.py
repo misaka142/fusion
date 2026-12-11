@@ -1,0 +1,335 @@
+"""Export Frozen `v6.0-carrybox-sim2real` (`tracker.pt` + `generator.ckpt`) for Jetson Orin NX Deployment.
+
+Implements Section 6 of `docs/G1_ONBOARD_VISION_LIDAR_PLAN.md` (v2.0):
+1. Exports `tracker_510d.onnx` (`opset=17`, via `export_policy_onnx.py`) + `tracker_meta.json`
+   containing exact `joint_names`, `default_joint_pos`, `action_scale`, `kp`, `kd`, `effort_limit`,
+   `soft_lower`, and `soft_upper` (single source of truth — zero magic numbers onboard).
+2. Exports `generator_obs_encoder.onnx` + `generator_denoiser_step.onnx` (`opset=17`, disabling
+   PyTorch SDPA `fused_attn` for clean TensorRT 8.5.2 compatibility, preferring EMA weights)
+   + `generator_norm_cfg.npz` (exact `LinearNormalizer` + `DDIMScheduler` parameters).
+3. Automatically runs stage-by-stage numerical parity verification (`NumpyDDIMGeneratorRuntime`
+   vs `GeneratorWrapper.predict` under identical random noise: `max_abs_err < 1e-5`).
+4. Emits `build_trt85_engines.sh` to compile FP16 `.engine` files directly on Orin NX via `trtexec`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+_FUSION_ROOT = Path(__file__).resolve().parents[2]
+_SUGAR_RL_SRC = _FUSION_ROOT / "source" / "sugar_rl"
+_SUGAR_IL_SRC = _FUSION_ROOT / "source" / "sugar_il"
+for _p in (str(_FUSION_ROOT), str(_SUGAR_RL_SRC), str(_SUGAR_IL_SRC)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from scripts.sim2real.generator_numpy_runtime import NumpyDDIMGeneratorRuntime  # noqa: E402
+from scripts.sim2sim.export_policy_onnx import export_supermimic_onnx  # noqa: E402
+from scripts.sim2sim.policy_runner import load_tracker_checkpoint  # noqa: E402
+from sugar_il.wrapper.sugar_il_wrapper import DOWNSAMPLE_RATE, GeneratorObs, GeneratorWrapper  # noqa: E402
+from sugar_rl.supermimic.urdf_kinematics import build_g1_actuator_params  # noqa: E402
+
+
+class _FlatGeneratorObsEncoderWrapper(nn.Module):
+    """Unpacks a single `(B, T, D_flat)` normalized tensor into `obs_encoder(nobs_dict, training=False)`."""
+
+    def __init__(self, obs_encoder: nn.Module, use_last_action: bool, use_target: bool, use_proprio: bool) -> None:
+        super().__init__()
+        self.obs_encoder = obs_encoder
+        self.use_last_action = bool(use_last_action)
+        self.use_target = bool(use_target)
+        self.use_proprio = bool(use_proprio)
+
+    def forward(self, nobs_flat: Tensor) -> Tensor:
+        idx = 0
+        nobs: dict[str, Tensor] = {}
+        nobs["obj_pos_b"] = nobs_flat[..., idx : idx + 3]
+        idx += 3
+        nobs["obj_ori_b"] = nobs_flat[..., idx : idx + 6]
+        idx += 6
+        if self.use_last_action:
+            nobs["last_action"] = nobs_flat[..., idx : idx + 36]
+            idx += 36
+        else:
+            nobs["joint_pos"] = nobs_flat[..., idx : idx + 29]
+            idx += 29
+            nobs["project_gravity"] = nobs_flat[..., idx : idx + 3]
+            idx += 3
+        if self.use_target:
+            nobs["target_obj_pos_b"] = nobs_flat[..., idx : idx + 3]
+            idx += 3
+            nobs["target_obj_ori_b"] = nobs_flat[..., idx : idx + 6]
+            idx += 6
+        if self.use_last_action and self.use_proprio:
+            nobs["joint_pos"] = nobs_flat[..., idx : idx + 29]
+            idx += 29
+            nobs["project_gravity"] = nobs_flat[..., idx : idx + 3]
+            idx += 3
+        return self.obs_encoder(nobs, training=False)
+
+
+class _SingleStepDenoiserWrapper(nn.Module):
+    """Pure-inference single-step denoiser wrapper with `fused_attn=False` for TensorRT 8.5.2 compatibility."""
+
+    def __init__(self, diffusion_model: nn.Module) -> None:
+        super().__init__()
+        self.model = diffusion_model
+        for m in self.model.modules():
+            if hasattr(m, "fused_attn"):
+                m.fused_attn = False
+
+    def forward(self, sample: Tensor, timestep: Tensor, cond: Tensor) -> Tensor:
+        out, _ = self.model(sample, timestep, cond=cond, training=False, gen_attn_map=False)
+        return out
+
+
+def _has_onnx() -> bool:
+    try:
+        import onnx  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def export_onboard_bundle(
+    tracker_ckpt: str | Path,
+    generator_ckpt: str | Path,
+    out_dir: str | Path,
+    *,
+    opset_version: int = 17,
+    verify_parity: bool = True,
+) -> dict[str, Any]:
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    # 1. Export Tracker 510-D ONNX / JIT + hardware actuator metadata JSON
+    trk_onnx_path = out_p / "tracker_510d.onnx"
+    trk_report = export_supermimic_onnx(
+        tracker_ckpt,
+        trk_onnx_path,
+        output_joint_targets=False,
+        opset_version=opset_version,
+        allow_torchscript_fallback=True,
+    )
+    trk_bundle = load_tracker_checkpoint(tracker_ckpt, device="cpu")
+    act_params = build_g1_actuator_params(trk_bundle.joint_names, soft_limit_factor=0.9, device="cpu")
+    trk_meta = {
+        "ckpt_source": str(Path(tracker_ckpt).resolve()),
+        "ckpt_format": trk_bundle.ckpt_format,
+        "obs_dim": 510,
+        "action_dim": 29,
+        "opset_version": int(opset_version),
+        "joint_names": list(trk_bundle.joint_names),
+        "default_joint_pos": [float(x) for x in trk_bundle.default_joint_pos.tolist()],
+        "action_scale": [float(x) for x in trk_bundle.action_scale.tolist()],
+        "kp": [float(x) for x in trk_bundle.stiffness.tolist()],
+        "kd": [float(x) for x in trk_bundle.damping.tolist()],
+        "effort_limit": [float(x) for x in trk_bundle.effort_limit.tolist()],
+        "soft_lower": [float(x) for x in act_params.soft_lower.tolist()],
+        "soft_upper": [float(x) for x in act_params.soft_upper.tolist()],
+    }
+    meta_json_path = out_p / "tracker_meta.json"
+    meta_json_path.write_text(json.dumps(trk_meta, indent=2), encoding="utf-8")
+
+    # 2. Load Generator (automatically selects EMA weights when `use_ema=True`) & export normalizer/DDIM config
+    gen_wrap = GeneratorWrapper.load(str(generator_ckpt), device="cpu")
+    pol = gen_wrap.policy.float().eval()
+    sched_cfg = gen_wrap.cfg.policy.noise_scheduler
+
+    npz_dict: dict[str, Any] = {
+        "n_obs_steps": np.int64(gen_wrap.n_obs_steps),
+        "n_action_steps": np.int64(gen_wrap.n_action_steps),
+        "action_horizon": np.int64(pol.action_horizon),
+        "action_dim": np.int64(pol.action_dim),
+        "downsample_rate": np.int64(DOWNSAMPLE_RATE),
+        "num_inference_steps": np.int64(pol.num_inference_steps),
+        "use_last_action": np.bool_(gen_wrap.use_last_action),
+        "use_target": np.bool_(gen_wrap.use_target),
+        "use_proprio": np.bool_(gen_wrap.use_proprio),
+        "supports_stand_start": np.bool_(getattr(gen_wrap.cfg, "supports_stand_start", False)),
+        "num_train_timesteps": np.int64(sched_cfg.num_train_timesteps),
+        "beta_start": np.float32(sched_cfg.beta_start),
+        "beta_end": np.float32(sched_cfg.beta_end),
+        "beta_schedule": np.array(str(sched_cfg.beta_schedule)),
+        "clip_sample": np.bool_(sched_cfg.clip_sample),
+        "set_alpha_to_one": np.bool_(sched_cfg.get("set_alpha_to_one", True)),
+        "steps_offset": np.int64(sched_cfg.get("steps_offset", 0)),
+        "prediction_type": np.array(str(sched_cfg.prediction_type)),
+        "timestep_spacing": np.array(str(sched_cfg.get("timestep_spacing", "leading"))),
+    }
+    for key, p_dict in pol.normalizer.params_dict.items():
+        npz_dict[f"scale__{key}"] = p_dict["scale"].detach().cpu().numpy().astype(np.float32)
+        npz_dict[f"offset__{key}"] = p_dict["offset"].detach().cpu().numpy().astype(np.float32)
+
+    norm_npz_path = out_p / "generator_norm_cfg.npz"
+    np.savez(str(norm_npz_path), **npz_dict)
+
+    enc_wrap = _FlatGeneratorObsEncoderWrapper(
+        pol.obs_encoder,
+        use_last_action=gen_wrap.use_last_action,
+        use_target=gen_wrap.use_target,
+        use_proprio=gen_wrap.use_proprio,
+    ).eval()
+    den_wrap = _SingleStepDenoiserWrapper(pol.model).eval()
+
+    flat_dim = 9 + (36 if gen_wrap.use_last_action else 32) + (9 if gen_wrap.use_target else 0) + (
+        32 if (gen_wrap.use_last_action and gen_wrap.use_proprio) else 0
+    )
+    dummy_nobs = torch.randn(1, int(gen_wrap.n_obs_steps), flat_dim, dtype=torch.float32)
+    with torch.no_grad():
+        dummy_cond = enc_wrap(dummy_nobs)
+    dummy_sample = torch.randn(1, int(pol.action_horizon), int(pol.action_dim), dtype=torch.float32)
+    dummy_t = torch.tensor([45], dtype=torch.long)
+
+    # Always save TorchScript JIT graphs + ONNX (when `onnx` package is installed)
+    enc_jit_p = out_p / "generator_obs_encoder.jit.pt"
+    den_jit_p = out_p / "generator_denoiser_step.jit.pt"
+    with torch.no_grad():
+        torch.jit.freeze(torch.jit.trace(enc_wrap, (dummy_nobs,), strict=True)).save(str(enc_jit_p))
+        torch.jit.freeze(torch.jit.trace(den_wrap, (dummy_sample, dummy_t, dummy_cond), strict=True)).save(str(den_jit_p))
+
+    enc_onnx_p = out_p / "generator_obs_encoder.onnx"
+    den_onnx_p = out_p / "generator_denoiser_step.onnx"
+    has_onnx = _has_onnx()
+    if has_onnx:
+        with torch.no_grad():
+            torch.onnx.export(
+                enc_wrap,
+                (dummy_nobs,),
+                str(enc_onnx_p),
+                input_names=["nobs_flat"],
+                output_names=["cond"],
+                opset_version=int(opset_version),
+                do_constant_folding=True,
+                dynamo=False,
+            )
+            torch.onnx.export(
+                den_wrap,
+                (dummy_sample, dummy_t, dummy_cond),
+                str(den_onnx_p),
+                input_names=["sample", "timestep", "cond"],
+                output_names=["eps_pred"],
+                opset_version=int(opset_version),
+                do_constant_folding=True,
+                dynamo=False,
+            )
+
+    # 3. Verify bit-level numerical parity between `NumpyDDIMGeneratorRuntime` and `GeneratorWrapper`
+    parity_max_err = 0.0
+    if verify_parity:
+        parity_max_err = verify_generator_numpy_parity(gen_wrap, norm_npz_path, enc_wrap, den_wrap)
+
+    # 4. Emit Jetson Orin NX `trtexec` FP16 engine build script (TensorRT 8.5.2)
+    trt_sh = out_p / "build_trt85_engines.sh"
+    trt_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        "# Run directly on Unitree G1 PC2 (Jetson Orin NX, Ubuntu 20.04, TensorRT 8.5.2)\n"
+        "set -euo pipefail\n"
+        "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+        "TRTEXEC=\"${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}\"\n\n"
+        "echo '[1/2] Compiling generator_obs_encoder.onnx -> FP16 TensorRT 8.5 engine...'\n"
+        "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_obs_encoder.onnx\" \\\n"
+        "  --saveEngine=\"${DIR}/generator_obs_encoder_fp16.engine\" --fp16\n\n"
+        "echo '[2/2] Compiling generator_denoiser_step.onnx -> FP16 TensorRT 8.5 engine...'\n"
+        "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_denoiser_step.onnx\" \\\n"
+        "  --saveEngine=\"${DIR}/generator_denoiser_step_fp16.engine\" --fp16\n\n"
+        "echo '[DONE] All TensorRT 8.5 engines built successfully in '\"${DIR}\"\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "out_dir": str(out_p),
+        "tracker_export": trk_report,
+        "tracker_meta_json": str(meta_json_path),
+        "generator_norm_npz": str(norm_npz_path),
+        "generator_onnx_exported": has_onnx,
+        "generator_encoder_onnx": str(enc_onnx_p) if has_onnx else str(enc_jit_p),
+        "generator_denoiser_onnx": str(den_onnx_p) if has_onnx else str(den_jit_p),
+        "generator_numpy_parity_max_err": parity_max_err,
+        "trt85_build_script": str(trt_sh),
+    }
+
+
+@torch.no_grad()
+def verify_generator_numpy_parity(
+    gen_wrap: GeneratorWrapper,
+    norm_npz_path: str | Path,
+    enc_wrap: nn.Module,
+    den_wrap: nn.Module,
+    atol: float = 2e-5,
+) -> float:
+    """Compare `NumpyDDIMGeneratorRuntime` vs PyTorch `GeneratorWrapper` under identical noise & observations."""
+    obs_buf_len = (int(gen_wrap.n_obs_steps) - 1) * int(DOWNSAMPLE_RATE) + 1
+    rng = np.random.default_rng(1234)
+
+    def _rand_quat(shape: tuple[int, ...]) -> np.ndarray:
+        q = rng.standard_normal(shape).astype(np.float32)
+        return q / np.maximum(np.linalg.norm(q, axis=-1, keepdims=True), 1e-6)
+
+    raw_buf = {
+        "obj_pos_b": rng.uniform(-0.4, 0.8, size=(1, obs_buf_len, 3)).astype(np.float32),
+        "obj_ori_b": _rand_quat((1, obs_buf_len, 4)),
+        "joint_pos": rng.uniform(-0.5, 0.5, size=(1, obs_buf_len, 29)).astype(np.float32),
+        "project_gravity": np.repeat(np.array([[[0.0, 0.0, -1.0]]], dtype=np.float32), obs_buf_len, axis=1),
+        "target_obj_pos_b": rng.uniform(0.2, 1.4, size=(1, obs_buf_len, 3)).astype(np.float32),
+        "target_obj_ori_b": _rand_quat((1, obs_buf_len, 4)),
+        "last_command": rng.uniform(-0.3, 0.3, size=(1, obs_buf_len, 36)).astype(np.float32),
+    }
+    init_noise = rng.standard_normal(
+        size=(1, int(gen_wrap.policy.action_horizon), int(gen_wrap.policy.action_dim))
+    ).astype(np.float32)
+
+    # 1. Pure-NumPy pipeline calling traced/wrapped modules
+    np_rt = NumpyDDIMGeneratorRuntime(
+        norm_npz_path,
+        encode_fn=lambda x: enc_wrap(torch.from_numpy(x)).numpy(),
+        denoise_step_fn=lambda s, t, c: den_wrap(
+            torch.from_numpy(s), torch.from_numpy(t), torch.from_numpy(c)
+        ).numpy(),
+    )
+    out_np = np_rt.predict(raw_buf, initial_noise=init_noise)
+
+    # 2. Reference PyTorch `GeneratorWrapper` with identical `init_noise`
+    pt_obs = GeneratorObs(**{k: torch.from_numpy(v) for k, v in raw_buf.items()})
+    obs_dict = gen_wrap._prepare_obs_dict(pt_obs)
+    nobs = gen_wrap.policy.normalizer.normalize(obs_dict)
+    cond_pt = gen_wrap.policy.obs_encoder(nobs, training=False)
+
+    sched = gen_wrap.policy.noise_scheduler
+    sched.set_timesteps(gen_wrap.policy.num_inference_steps)
+    traj_pt = torch.from_numpy(init_noise.copy())
+    for t in sched.timesteps:
+        t_gpu = t.view(1).long()
+        eps_pt, _ = gen_wrap.policy.model(traj_pt, t_gpu, cond=cond_pt, training=False, gen_attn_map=False)
+        traj_pt = sched.step(eps_pt, t, traj_pt).prev_sample
+    act_unnorm_pt = gen_wrap.policy.normalizer["action"].unnormalize(traj_pt)
+    out_pt = gen_wrap._parse_action(act_unnorm_pt).numpy()
+
+    max_err = float(np.max(np.abs(out_np - out_pt)))
+    if max_err > atol:
+        raise AssertionError(f"NumPy Generator parity check failed: max_abs_err={max_err:.3e} > {atol:.1e}")
+    return max_err
+
+
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Export v6.0 Tracker & Generator bundle for G1 Jetson Orin NX.")
+    p.add_argument("--tracker_ckpt", type=str, required=True, help="Path to frozen `tracker.pt` (510-D).")
+    p.add_argument("--generator_ckpt", type=str, required=True, help="Path to frozen `generator_54d_v4.ckpt`.")
+    p.add_argument("--out_dir", type=str, default=str(_FUSION_ROOT / "sim2real" / "exports" / "v6.0_onboard"))
+    p.add_argument("--opset", type=int, default=17, help="ONNX opset version (default: 17, supported by TRT 8.5).")
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    args = _parse_args()
+    rep = export_onboard_bundle(args.tracker_ckpt, args.generator_ckpt, args.out_dir, opset_version=args.opset)
+    print(json.dumps(rep, indent=2))

@@ -661,6 +661,27 @@ def _build_g1_robot_tree(
         else:
             _append_fallback_link_geoms(body_el, link_name, c_rows)
 
+        if link_name == "torso_link":
+            # Mount native Unitree G1_edu_u2 head D435i depth camera (`87°x58°`, URDF `d435_link`:
+            # xyz=(0.05762, 0.01753, 0.42987), pitch=+0.8307767 rad) & Mid-360 LiDAR site (`mid360_link`)
+            p_cam = 0.8307767239493009
+            ET.SubElement(
+                body_el,
+                "camera",
+                name="d435_depth",
+                pos="0.05762 0.01753 0.42987",
+                xyaxes=f"0 -1 0 {math.sin(p_cam):.7f} 0 {math.cos(p_cam):.7f}",
+                fovy="58",
+            )
+            ET.SubElement(
+                body_el,
+                "site",
+                name="mid360_link",
+                pos="0.00028 0.00003 0.41618",
+                size="0.012",
+                rgba="0.2 0.6 0.9 0.0",
+            )
+
         for crow in c_rows:
             _add_node(body_el, crow)
 
@@ -730,8 +751,9 @@ def _add_object_collision_and_visual(
     """Populate collision/visual geoms for `obj` (physical) or `target_vis` (ghost mocap marker)."""
     col_geom_names: list[str] = []
     rgba_str = "0.18 0.88 0.38 0.32" if is_ghost else _fmt_vec(spec.rgba)
+    ghost_grp = {"group": "2"} if is_ghost else {}
     col_kwargs = (
-        {"contype": "0", "conaffinity": "0", "mass": "0"}
+        {"contype": "0", "conaffinity": "0", "mass": "0", "group": "2"}
         if is_ghost
         else {
             "contype": "1",
@@ -758,6 +780,7 @@ def _add_object_collision_and_visual(
             conaffinity="0",
             mass="0",
             rgba=rgba_str,
+            **ghost_grp,
         )
 
     hx, hy, hz = float(half_ext[0]), float(half_ext[1]), float(half_ext[2])

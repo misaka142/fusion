@@ -52,6 +52,19 @@ from .scene_builder import (  # noqa: E402
     Sim2SimTaskSpec,
     build_mujoco_scene_xml,
 )
+from scripts.sim2real.depth_box_perception import (  # noqa: E402
+    BoxDetectionResult,
+    DepthBoxEstimator,
+    DepthIntrinsics,
+)
+from scripts.sim2real.kinematics_np import (  # noqa: E402
+    G1NumpyKinematics,
+    build_joint_permutation,
+    make_se3,
+    quat_to_rotmat_np,
+    rotmat_to_quat_np as _np_rotmat_to_quat,
+)
+from scripts.sim2real.pose_fusion_fsm import BoxPoseFusionFSM  # noqa: E402
 
 
 # -----------------------------------------------------------------------------
@@ -310,6 +323,9 @@ class MuJoCoSim2SimRunner:
         action_delay_ms: float = 0.0,
         cam_delay_steps: int = 0,
         cam_zoh_period: int = 1,
+        gen_async_delay_steps: int = 0,
+        onboard_depth_sim: bool = False,
+        lio_zoh_period: int = 5,
         action_ema_alpha: float = 1.0,
         substep_interp: bool = False,
         obj_mass_kg: float | None = None,
@@ -353,6 +369,9 @@ class MuJoCoSim2SimRunner:
         )
         self.cam_delay_steps = max(0, int(cam_delay_steps))
         self.cam_zoh_period = max(1, int(cam_zoh_period))
+        self.gen_async_delay_steps = max(0, int(gen_async_delay_steps))
+        self.onboard_depth_sim = bool(onboard_depth_sim)
+        self.lio_zoh_period = max(1, int(lio_zoh_period))
         self.action_ema_alpha = max(1e-3, min(1.0, float(action_ema_alpha)))
         self.substep_interp = bool(substep_interp)
         self.obj_mass_kg = float(obj_mass_kg) if obj_mass_kg is not None else None
@@ -462,6 +481,24 @@ class MuJoCoSim2SimRunner:
         self._prev_q_target_np: np.ndarray | None = None
         self._obs_noise_rng = np.random.default_rng(0)
         self._cur_obs_st: dict[str, Tensor] | None = None
+        self.is_safe_standing: bool = False
+        self._pending_async_gen: tuple[int, int, Tensor] | None = None  # (trigger_step, ready_step, raw_pred_bfs)
+
+        # Stage-0 virtual onboard D435i pure-depth perception + blind-zone palm FK + 10Hz LIO ZOH
+        self._d435_renderer: mujoco.Renderer | None = None
+        self._d435_scene_opt: mujoco.MjvOption | None = None
+        self._d435_intr = DepthIntrinsics.from_fovy(width=424, height=240, fovy_deg=58.0)
+        self._kin_np = G1NumpyKinematics()
+        self._pol_to_sdk_np = build_joint_permutation(self.tracker.joint_names, G1_29DOF_SDK_JOINT_NAMES)
+        box_dims = tuple(2.0 * float(h) for h in self.spec.default_half_extents)
+        self._depth_estimator = DepthBoxEstimator(box_dims_xyz=box_dims)
+        self._fusion_fsm = BoxPoseFusionFSM(box_rest_z_m=self.rest_obj_z, fk_entry_dist_m=0.36)
+        self._depth_det_queue: list[BoxDetectionResult | None] = []
+        self._latched_lio_anchor: tuple[Tensor, Tensor, np.ndarray] | None = None
+        self.last_fusion_state: str = "ONBOARD_INIT" if self.onboard_depth_sim else "GT"
+        self.last_vision_pos_err_m: float = 0.0
+        if self.onboard_depth_sim:
+            self._init_d435_depth_renderer()
 
     def _setup_mujoco_indices(self) -> None:
         """Build exact index permutations between MuJoCo qpos/qvel/ctrl and Policy 29-DoF joint order."""
@@ -550,6 +587,102 @@ class MuJoCoSim2SimRunner:
         I_diag = np.asarray(self.mj_model.body_inertia[self.obj_body_id], dtype=np.float64)
         self.obj_inertia_body_np = (R_iq * I_diag[None, :]) @ R_iq.T
         self._torso_vel6_buf = np.zeros(6, dtype=np.float64)
+
+    def _init_d435_depth_renderer(self) -> None:
+        """Create offscreen `d435_depth` renderer (`424x240`, `88.2°x58°`) hiding group-2 ghost `target_vis`."""
+        if self._d435_renderer is not None:
+            return
+        cam_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_CAMERA, "d435_depth")
+        if cam_id < 0:
+            raise RuntimeError("MuJoCo scene XML is missing `<camera name='d435_depth'/>` on `torso_link`.")
+        self._d435_renderer = mujoco.Renderer(self.mj_model, height=self._d435_intr.height, width=self._d435_intr.width)
+        self._d435_renderer.enable_depth_rendering()
+        opt = mujoco.MjvOption()
+        opt.geomgroup[2] = 0  # Hide semi-transparent green `target_vis` ghost marker from depth sensor!
+        opt.sitegroup[:] = 0  # Hide coordinate triad sites
+        self._d435_scene_opt = opt
+
+    def close(self) -> None:
+        if self._d435_renderer is not None:
+            self._d435_renderer.close()
+            self._d435_renderer = None
+
+    def _render_and_fuse_onboard_sensors(
+        self,
+        st_gt: dict[str, Tensor],
+        *,
+        contact_intent: float,
+        is_reset: bool = False,
+    ) -> dict[str, Tensor]:
+        """Run real onboard pure-depth geometry + 500Hz leg/waist FK + blind-zone palm FK FSM on virtual D435i."""
+        assert self._d435_renderer is not None and self._d435_scene_opt is not None
+        q_pol_np = st_gt["q"][0].detach().cpu().numpy().astype(np.float64)
+        q_sdk_np = q_pol_np[self._pol_to_sdk_np]
+        p_grav_np = st_gt["project_gravity"][0].detach().cpu().numpy().astype(np.float64)
+        kin_st = self._kin_np.compute_state(q_sdk_np, project_gravity_pelvis=p_grav_np)
+
+        # 10Hz (`lio_zoh_period=5`) ZOH odometry snapshot for world target projection & release ground latch
+        if is_reset or self._latched_lio_anchor is None or (self.step_count % self.lio_zoh_period == 0):
+            anc_p = st_gt["anchor_pos_w"].clone()
+            anc_q = st_gt["anchor_quat_w"].clone()
+            T_W_t = make_se3(
+                quat_to_rotmat_np(anc_q[0].detach().cpu().numpy()),
+                anc_p[0].detach().cpu().numpy(),
+            )
+            self._latched_lio_anchor = (anc_p, anc_q, T_W_t)
+        lio_anc_p, lio_anc_q, T_W_torso = self._latched_lio_anchor
+
+        # Render virtual D435i depth frame at `cam_zoh_period` (e.g. 2 = 25Hz; includes real robot arm occlusion!)
+        should_capture = is_reset or (self.step_count % self.cam_zoh_period == 0)
+        raw_det: BoxDetectionResult | None = None
+        if should_capture:
+            self._d435_renderer.update_scene(self.mj_data, camera="d435_depth", scene_option=self._d435_scene_opt)
+            depth_img = self._d435_renderer.render()
+            prev_hint = None if is_reset else self._fusion_fsm._last_pos_b
+            raw_det = self._depth_estimator.detect(depth_img, self._d435_intr, kin_st, prev_obj_pos_b=prev_hint)
+
+        if is_reset:
+            init_pos = raw_det.obj_pos_b if (raw_det is not None and raw_det.valid) else st_gt["obj_pos_b"][0].detach().cpu().numpy()
+            init_quat = raw_det.obj_quat_b if (raw_det is not None and raw_det.valid) else st_gt["obj_quat_b"][0].detach().cpu().numpy()
+            ref_fwd_q = _np_rotmat_to_quat(kin_st.R_g_torso.T)
+            self._fusion_fsm.reset(init_pos_b=init_pos, init_quat_b=init_quat, ref_forward_quat_b=ref_fwd_q)
+            self._depth_det_queue = [raw_det for _ in range(max(1, self.cam_delay_steps))]
+
+        has_arrived_frame = should_capture
+        arrived_det = raw_det
+        if self.cam_delay_steps > 0:
+            if should_capture:
+                arrived_det = self._depth_det_queue.pop(0)
+                self._depth_det_queue.append(raw_det)
+                has_arrived_frame = arrived_det is not None
+            else:
+                has_arrived_frame = False
+                arrived_det = None
+
+        fused = self._fusion_fsm.update(
+            vision_det=arrived_det,
+            has_new_vision_frame=has_arrived_frame,
+            kin=kin_st,
+            contact_intent=contact_intent,
+            T_W_torso=T_W_torso,
+        )
+        self.last_fusion_state = fused.state
+        gt_pos_b = st_gt["obj_pos_b"][0].detach().cpu().numpy()
+        self.last_vision_pos_err_m = float(np.linalg.norm(fused.tracker_obj_pos_b - gt_pos_b))
+
+        out = dict(st_gt)
+        out["obj_pos_b"] = torch.as_tensor(fused.tracker_obj_pos_b, dtype=torch.float32, device=self.device).view(1, 3)
+        out["obj_quat_b"] = torch.as_tensor(fused.tracker_obj_quat_b, dtype=torch.float32, device=self.device).view(1, 4)
+        out["obj_ori_6d"] = torch.as_tensor(fused.tracker_obj_ori_6d, dtype=torch.float32, device=self.device).view(1, 6)
+        out["gen_obj_pos_b"] = torch.as_tensor(fused.gen_obj_pos_b, dtype=torch.float32, device=self.device).view(1, 3)
+        out["gen_obj_quat_b"] = torch.as_tensor(fused.gen_obj_quat_b, dtype=torch.float32, device=self.device).view(1, 4)
+        out["lio_anchor_pos_w"] = lio_anc_p
+        out["lio_anchor_quat_w"] = lio_anc_q
+        out["onboard_pelvis_z"] = float(kin_st.pelvis_height_above_floor_m)
+        out["onboard_max_ankle_z"] = float(kin_st.max_ankle_height_m)
+        out["onboard_obj_z"] = float(fused.est_obj_z_above_floor_m)
+        out["onboard_obj_speed"] = float(fused.est_obj_speed_mps)
+        return out
 
     # ------------------------------------------------------------------
     # State Reading & Coordinate Conversions
@@ -880,6 +1013,11 @@ class MuJoCoSim2SimRunner:
 
         st = self._read_mujoco_tensors()
         st_obs = self._noisy_obs_state(st)
+        self.is_safe_standing = False
+        self._pending_async_gen = None
+        self._latched_lio_anchor = None
+        if self.onboard_depth_sim:
+            st_obs = self._render_and_fuse_onboard_sensors(st_obs, contact_intent=0.0, is_reset=True)
         init_cam = (st_obs["obj_pos_b"].clone(), st_obs["obj_quat_b"].clone(), st_obs["obj_ori_6d"].clone())
         self._cam_obs_queue = [init_cam for _ in range(max(1, self.cam_delay_steps))]
         self._latched_cam_obs = init_cam
@@ -946,14 +1084,16 @@ class MuJoCoSim2SimRunner:
             if self.c4_box_quat_mul is not None
             else self.target_quat_w
         )
+        anc_p = st.get("lio_anchor_pos_w", st["anchor_pos_w"])
+        anc_q = st.get("lio_anchor_quat_w", st["anchor_quat_w"])
         t_pos_b, t_ori_b = subtract_frame_transforms(
-            st["anchor_pos_w"], st["anchor_quat_w"], self.target_pos_w, tgt_q_w
+            anc_p, anc_q, self.target_pos_w, tgt_q_w
         )
         # Generator always expects 29-DoF joints in IsaacLab BFS order (`robot_joint_pos`)
         q_bfs = st["q"][:, self.pol_to_bfs_idx]
         return {
-            "obj_pos_b": st["obj_pos_b"],
-            "obj_ori_b": st["obj_quat_b"],
+            "obj_pos_b": st.get("gen_obj_pos_b", st["obj_pos_b"]),
+            "obj_ori_b": st.get("gen_obj_quat_b", st["obj_quat_b"]),
             "joint_pos": q_bfs,
             "project_gravity": st["project_gravity"],
             "target_obj_pos_b": t_pos_b,
@@ -974,7 +1114,7 @@ class MuJoCoSim2SimRunner:
                 self.gen_obs_buffer[k][:, :-1] = self.gen_obs_buffer[k][:, 1:].clone()
             self.gen_obs_buffer[k][:, -1] = val
 
-    def _run_generator_inference(self, old_tail_bfs: Tensor | None = None) -> None:
+    def _predict_raw_generator_plan(self) -> Tensor:
         gen_obs = self._GeneratorObs(
             obj_pos_b=self.gen_obs_buffer["obj_pos_b"],
             obj_ori_b=self.gen_obs_buffer["obj_ori_b"],
@@ -984,19 +1124,52 @@ class MuJoCoSim2SimRunner:
             target_obj_ori_b=self.gen_obs_buffer["target_obj_ori_b"],
             last_command=self.gen_obs_buffer["last_command"],
         )
-        pred_bfs = self.generator.predict(gen_obs)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
-        # M1.2: Short-window cross-fade on continuous dims [:35] at block boundaries (preserve contact bit [35])
+        return self.generator.predict(gen_obs)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
+
+    def _install_generator_plan(
+        self,
+        pred_bfs: Tensor,
+        *,
+        delta_k: int = 0,
+        old_tail_bfs: Tensor | None = None,
+    ) -> None:
+        """Install plan with optional async phase offset `delta_k` & aligned cross-fade on `[:35]`."""
+        pred_bfs = pred_bfs.clone()
+        dk = min(max(0, int(delta_k)), int(pred_bfs.shape[1]) - 1)
         if old_tail_bfs is not None and old_tail_bfs.shape[1] > 0:
-            k_fade = min(int(old_tail_bfs.shape[1]), int(pred_bfs.shape[1]))
-            alphas = torch.arange(1, k_fade + 1, dtype=pred_bfs.dtype, device=pred_bfs.device).view(1, k_fade, 1) / float(
-                k_fade + 1
-            )
-            pred_bfs = pred_bfs.clone()
-            pred_bfs[:, :k_fade, :35] = (1.0 - alphas) * old_tail_bfs[:, :k_fade, :35] + alphas * pred_bfs[:, :k_fade, :35]
+            rem_new = int(pred_bfs.shape[1]) - dk
+            k_fade = min(int(old_tail_bfs.shape[1]), rem_new)
+            if k_fade > 0:
+                alphas = torch.arange(1, k_fade + 1, dtype=pred_bfs.dtype, device=pred_bfs.device).view(1, k_fade, 1) / float(
+                    k_fade + 1
+                )
+                pred_bfs[:, dk : dk + k_fade, :35] = (
+                    (1.0 - alphas) * old_tail_bfs[:, :k_fade, :35] + alphas * pred_bfs[:, dk : dk + k_fade, :35]
+                )
         self.gen_cmd_buffer_bfs = pred_bfs
-        # Permute first 29 joint command dims into `self.tracker.joint_names` order if needed
         q_cmd_pol = pred_bfs[..., :29][:, :, self.bfs_to_pol_idx]
         self.gen_cmd_buffer = torch.cat([q_cmd_pol, pred_bfs[..., 29:]], dim=-1)
+
+    def _run_generator_inference(self, old_tail_bfs: Tensor | None = None) -> None:
+        pred_bfs = self._predict_raw_generator_plan()
+        self._install_generator_plan(pred_bfs, delta_k=0, old_tail_bfs=old_tail_bfs)
+
+    def trigger_safe_stand(self) -> None:
+        """Enter `TRACKER_SAFE_STAND` (Review #5): keep 50Hz Tracker active while smoothly ramping to symmetric stand."""
+        if self.is_safe_standing:
+            return
+        self.is_safe_standing = True
+        self.is_latched = True
+        self.latch_step = self.step_count
+        self._pending_async_gen = None
+        self.latched_target_xy = self.target_pos_w[0, :2].clone()
+        self.latched_goal_dist_xy = 999.0
+        self.latched_q_pol = self.prev_exec_cmd_36[:, :29].clone()
+        self.latched_q_bfs = self.current_cmd_36_bfs[:, :29].clone()
+        q_def_pol = self.tracker.default_joint_pos.unsqueeze(0)
+        self.latched_target_q_pol = q_def_pol.clone()
+        self.latched_target_q_bfs = q_def_pol[:, self.pol_to_bfs_idx].clone()
+        self.latched_start_cmd_bfs = self.current_cmd_36_bfs.clone()
 
     # ------------------------------------------------------------------
     # 50Hz Control Step + 500Hz Inner MuJoCo Physics Substeps
@@ -1008,7 +1181,8 @@ class MuJoCoSim2SimRunner:
         assert self.history is not None
         self.sync_target_from_viewer_mocap()
         has_obs_mod = (
-            self.obj_pos_noise_std > 0.0
+            self.onboard_depth_sim
+            or self.obj_pos_noise_std > 0.0
             or self.obj_ori_noise_deg > 0.0
             or self.imu_ang_vel_noise_std > 0.0
             or self.cam_delay_steps > 0
@@ -1113,7 +1287,13 @@ class MuJoCoSim2SimRunner:
         self.last_action = raw_action.clone()
         st_next = self._read_mujoco_tensors()
         st_next_obs = self._noisy_obs_state(st_next)
-        if self.cam_delay_steps > 0 or self.cam_zoh_period > 1:
+        if self.onboard_depth_sim:
+            st_next_obs = self._render_and_fuse_onboard_sensors(
+                st_next_obs,
+                contact_intent=float(executed_cmd_36_bfs[0, 35].item()),
+                is_reset=False,
+            )
+        elif self.cam_delay_steps > 0 or self.cam_zoh_period > 1:
             raw_cam = (
                 st_next_obs["obj_pos_b"].clone(),
                 st_next_obs["obj_quat_b"].clone(),
@@ -1177,7 +1357,7 @@ class MuJoCoSim2SimRunner:
             box_pushed_away = goal_dist_xy > max(
                 self.settle_latch_xy_thresh + 0.12, self.latched_goal_dist_xy + 0.18
             )
-            if self.is_latched and (target_moved or box_pushed_away):
+            if self.is_latched and (not self.is_safe_standing) and (target_moved or box_pushed_away):
                 self.is_latched = False
                 self.settle_counter = 0
                 self.has_lifted_box = False
@@ -1218,20 +1398,24 @@ class MuJoCoSim2SimRunner:
                 if self.enable_settle_latch and self.spec.task_name == "CarryBox":
                     contact_val = float(executed_cmd_36_bfs[0, 35].item())
                     proj_grav_z = float(st_next["project_gravity"][0, 2].item())
-                    pel_z = float(st_next["root_pos_w"][0, 2].item())
+                    pel_z = float(st_next_obs.get("onboard_pelvis_z", st_next["root_pos_w"][0, 2].item()))
+                    ankle_z_chk = float(st_next_obs.get("onboard_max_ankle_z", st_next["max_ankle_z"]))
+                    obj_z_chk = float(st_next_obs.get("onboard_obj_z", obj_z))
+                    obj_spd_chk = float(st_next_obs.get("onboard_obj_speed", obj_speed))
+                    spd_lim = 0.15 if self.onboard_depth_sim else 0.06
                     effective_lift = self.max_obj_z > (self.rest_obj_z + 0.15)
                     cond_box = (
                         self.has_lifted_box
                         and effective_lift
-                        and (obj_z < self.rest_obj_z + 0.04)
-                        and (obj_speed < 0.06)
+                        and (obj_z_chk < self.rest_obj_z + 0.04)
+                        and (obj_spd_chk < spd_lim)
                         and (goal_dist_xy < self.settle_latch_xy_thresh)
                     )
                     cond_rel = contact_val < 0.25
                     cond_rob = (
                         (pel_z >= 0.58)
                         and (proj_grav_z <= -0.90)
-                        and (st_next["max_ankle_z"] <= 0.085)
+                        and (ankle_z_chk <= 0.085)
                     )
                     if cond_box and cond_rel and cond_rob:
                         self.settle_counter += 1
@@ -1286,17 +1470,48 @@ class MuJoCoSim2SimRunner:
                     self.current_cmd_36 = torch.cat([self.latched_q_pol, tail_cmd], dim=-1)
                     self.current_cmd_36_bfs = torch.cat([self.latched_q_bfs, tail_cmd], dim=-1)
                 elif not escaped_this_step:
-                    if (self.step_count - self.gen_plan_step) >= self.generator_call_interval:
-                        old_tail_bfs: Tensor | None = None
-                        if self.crossfade_steps > 0:
-                            s0 = self.generator_call_interval
-                            s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + self.crossfade_steps)
-                            if s1 > s0:
-                                old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
-                        self._run_generator_inference(old_tail_bfs=old_tail_bfs)
-                        self.gen_plan_step = self.step_count
-                        self._replanned_prev_step = True
-                    cmd_idx = self.step_count - self.gen_plan_step
+                    # Deliver pending simulated-async Generator plan once `gen_async_delay_steps` elapsed
+                    if self._pending_async_gen is not None:
+                        trig_s, ready_s, pred_async = self._pending_async_gen
+                        if self.step_count >= ready_s:
+                            self._pending_async_gen = None
+                            dk = self.step_count - trig_s
+                            old_tail_bfs: Tensor | None = None
+                            if self.crossfade_steps > 0:
+                                s0 = min(int(self.step_count - self.gen_plan_step), int(self.gen_cmd_buffer_bfs.shape[1]))
+                                s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + self.crossfade_steps)
+                                if s1 > s0:
+                                    old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
+                            self._install_generator_plan(pred_async, delta_k=dk, old_tail_bfs=old_tail_bfs)
+                            self.gen_plan_step = trig_s
+                            self._replanned_prev_step = True
+
+                    if (
+                        self._pending_async_gen is None
+                        and (self.step_count - self.gen_plan_step) >= self.generator_call_interval
+                    ):
+                        if self.gen_async_delay_steps <= 0:
+                            old_tail_bfs = None
+                            if self.crossfade_steps > 0:
+                                s0 = self.generator_call_interval
+                                s1 = min(int(self.gen_cmd_buffer_bfs.shape[1]), s0 + self.crossfade_steps)
+                                if s1 > s0:
+                                    old_tail_bfs = self.gen_cmd_buffer_bfs[:, s0:s1, :].clone()
+                            self._run_generator_inference(old_tail_bfs=old_tail_bfs)
+                            self.gen_plan_step = self.step_count
+                            self._replanned_prev_step = True
+                        else:
+                            pred_future = self._predict_raw_generator_plan()
+                            self._pending_async_gen = (
+                                self.step_count,
+                                self.step_count + self.gen_async_delay_steps,
+                                pred_future,
+                            )
+
+                    cmd_idx = min(
+                        max(0, int(self.step_count - self.gen_plan_step)),
+                        int(self.gen_cmd_buffer.shape[1]) - 1,
+                    )
                     self.current_cmd_36 = self.gen_cmd_buffer[:, cmd_idx, :].clone()
                     self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[:, cmd_idx, :].clone()
         else:
@@ -1320,6 +1535,9 @@ class MuJoCoSim2SimRunner:
             "qvel_norm": qvel_norm,
             "pitch_rate_rads": st_next["torso_pitch_rate"],
             "is_latched": float(self.is_latched),
+            "is_safe_standing": float(self.is_safe_standing),
             "has_lifted_box": float(self.has_lifted_box),
             "settled_xy_err_m": float(self.placement_err_xy_at_settle),
+            "fusion_state": self.last_fusion_state,
+            "vision_pos_err_m": float(self.last_vision_pos_err_m),
         }

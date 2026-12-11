@@ -33,7 +33,7 @@
    - `S2` 左斜向 `+0.35 m`：**通过**，落点误差 **`14.8 cm`**，`box_tilt=0.0°`，末端直立锁存 `0.756 m`；
    - `S3` 右斜向 `-0.35 m`：**通过**，落点误差 **`8.7 cm`**，`box_tilt=0.0°`，末端直立锁存 `0.755 m`；
    - `S4` 偏位起点 + 跨侧 1.2 m：**通过**，落点误差 **`13.4 cm`**，`box_tilt=0.0°`，末端直立锁存 `0.755 m`；
-   - `S6` **Sim2Real 真机压力测试（20ms 动作延迟 + 40ms/25Hz 机载相机 ZOH，斜向目标）**：**通过**，落点误差 **`6.2 cm`**，`box_tilt=0.0°`，末端直立锁存 `0.756 m`。
+   - `S6` **Sim2Real 真机压力测试（Python API 注入 `action_delay_steps=1` + `cam_delay_steps=2` + `cam_zoh_period=2`，斜向目标；注：尚未接入盲区 FK 切换，且 CLI 暂未暴露相机延迟参数）**：**通过**，落点误差 **`6.2 cm`**，`box_tilt=0.0°`，末端直立锁存 `0.756 m`。
 
 ---
 
@@ -51,7 +51,7 @@
   --seed 42
 ```
 
-### 2. 开启真机延迟与 25Hz 机载相机 ZOH 压力测试
+### 2. 开启 20ms 动作延迟压力测试（注：`cam_delay_steps / cam_zoh_period` 暂仅在 `MuJoCoSim2SimRunner` Python API 中支持，将在机载改造 Phase 1 暴露至 CLI）
 ```powershell
 & 'D:\anaconda\envs\DRL_env\python.exe' d:\robot\rework\fusion\scripts\sim2sim\run_sim2sim.py `
   --task CarryBox `

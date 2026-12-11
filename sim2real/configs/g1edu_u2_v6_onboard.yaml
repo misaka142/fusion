@@ -1,0 +1,76 @@
+# Unitree G1_edu_u2 (29-DoF + Official Rubber Hand) Full Onboard Config (v6.0-carrybox-sim2real)
+# Corresponds to `docs/G1_ONBOARD_VISION_LIDAR_PLAN.md` (v2.0)
+
+release_baseline:
+  tag: "v6.0-carrybox-sim2real"
+  tracker_ckpt: "outputs/releases/v6.0-carrybox-sim2real/ckpts/tracker.pt"
+  generator_ckpt: "outputs/releases/v6.0-carrybox-sim2real/ckpts/generator_54d_v4.ckpt"
+  export_dir: "sim2real/exports/v6.0_onboard"
+  opset_version: 17
+
+hardware:
+  robot_model: "G1_edu_u2"
+  end_effector: "rubber_hand"          # 170 g/hand passive rubber palm
+  pc2_board: "Jetson Orin NX 16GB"     # Ubuntu 20.04.6, CUDA 11.4, TensorRT 8.5.2, Python 3.8.10
+  eth_interface: "eth0"                # PC2: 192.168.123.164, PC1: 192.168.123.161, Mid-360: 192.168.123.120
+
+box_spec:
+  dimensions_xyz_m: [0.34, 0.30, 0.28]
+  nominal_mass_kg: 0.75
+  first_test_mass_range_kg: [0.40, 0.75]
+  rest_center_z_m: 0.14
+  safe_initial_workspace:
+    x_range_m: [0.50, 1.20]
+    y_range_m: [-0.35, 0.35]
+    initial_yaw_deg: 0.0
+
+sensors:
+  d435i_depth:
+    mode: "pure_depth_top_rect_with_lshape_fallback"   # Zero YOLO / Zero LIO dependency for obj_pos_b
+    width: 424
+    height: 240
+    fps: 30
+    native_fov_deg: [87.0, 58.0]
+    urdf_pos_in_torso_m: [0.05762, 0.01753, 0.42987]
+    urdf_rpy_in_torso_rad: [0.0, 0.83078, 0.0]
+    calib_delta_rpy_deg: [0.0, 0.0, 0.0]               # Fill after `--check_ground_calib`
+    calib_delta_xyz_m: [0.0, 0.0, 0.0]
+  mid360_fastlio2:
+    default_ip: "192.168.123.120"
+    physical_upside_down_roll_pi: true                 # Verify first via `fastlio_udp_bridge.py --check_inversion_npy`
+    urdf_pos_in_torso_m: [0.00028, 0.00003, 0.41618]
+    urdf_rpy_in_torso_rad: [0.0, 0.04014, 0.0]
+    livox_imu_extrinsic_T_m: [-0.011, -0.02329, 0.04412]
+    extrinsic_est_en: false
+    blind_radius_m: 0.55
+    udp_host: "127.0.0.1"
+    udp_port: 28510
+    ros2_foxy_domain_id: 42                            # Must NOT be 0 (Unitree DDS uses Domain 0)
+
+fusion_fsm:
+  fk_entry_contact_thresh: 0.50
+  fk_entry_dist_m: 0.36                                # Aligned with `trainer.py` L1569-1573
+  fk_exit_contact_thresh: 0.25                         # Immediate exit to `RELEASE_HOLD` ground snapshot
+  reacquire_vision_frames: 3
+  max_vision_dropout_steps: 20                         # 0.4s -> `TRACKER_SAFE_STAND`
+  generator_obs_ema_alpha: 0.40
+
+runtime:
+  tracker_hz: 50
+  generator_interval_steps: 20                         # Strict 2.5 Hz
+  cmd_lag_steps: 5
+  crossfade_steps: 4                                   # Continuous dims [:35] only
+  init_cmd_mode: "auto"
+  start_blend_steps: 10
+  settle_latch_xy_thresh_m: 0.55
+  settle_latch_pelvis_z_min_m: 0.58
+  settle_latch_ankle_z_max_m: 0.085
+
+safety:
+  startup_ramp_sec: 2.5
+  soft_joint_limit_factor: 0.90
+  max_roll_deg: 45.0
+  min_pitch_deg: -35.0
+  max_pitch_deg: 95.0                                  # Asymmetric forward stoop allowance (70-85 deg normal)
+  min_pelvis_height_fk_m: 0.36                         # Normal deep squat for 0.28m box reaches ~0.43m
+  lowstate_timeout_ms: 40.0
