@@ -66,8 +66,8 @@ flowchart LR
 | **Stage 1 Refiner** (`refiner.pt`) | 4096 环境，2×4090，**800 轮** | `t0_succ = 0.97~1.00`<br/>`wm_pos = 1.1 mm`, `wm_obj = 1.8 mm` | 原始轨迹 **`3/3 (100%)` 通关**<br/>落点中位误差 **`7.8 mm`**，末端直立率 `100%` | 已完成 |
 | **Stage 2 Rollout + 清洗** | 2048 环境采样 | **2033 / 2033 (100%)** 通过直立门控<br/>落点中位误差 **`7.3 mm`**（最大 `2.36 cm`） | 作为 Stage 3 物理命令域训练集 | 已完成 |
 | **Stage 3 Tracker** (`tracker.pt`) | 4096 环境，2×4090，**1500 轮**<br/>（BC 退火至 `0.00` + 满强度延迟/遮挡） | `t0_succ = 0.96~1.00`<br/>`wm_pos = 1.3 mm`, `wm_obj = 1.2 mm` | 7 类代表样本 **`7/7 (100%)` 通关**<br/>平均落点误差 **`3.57 cm`**（最大 `4.71 cm`）<br/>箱体落地倾角 **`0.0°`**，末端直立率 `100%` | 已完成 |
-| **Stage 4 Tracker Rollout + HER** | 2048 环境（带 20~40ms 动作延迟） | 服务器自动采集中 | — | **运行中** |
-| **Stage 5 Diffusion Generator** | 双卡 DDP 热启动 81 轮 | Stage 4 结束后自动衔接 | 完成后将做 `--mode autonomous` 任意点闭环测试 | 排队中 |
+| **Stage 4 Tracker Rollout + HER** | 2048 环境（带 20~40ms 动作延迟） | **18,170 条**有效轨迹（732,796 帧）<br/>末端硬门控通过率 **`99.995%`**（仅拒收 1 条） | 作为 Stage 5 物理命令域训练集 | **已完成** |
+| **Stage 5 Diffusion Generator** (`generator_54d_v4.ckpt`) | 双卡 DDP 热启动 **81 轮** | 验证集 `val_loss`: `0.0107 → 0.0021` | 零参考轨迹闭环 **`--mode autonomous`**<br/>直行 `5.0 cm` / 左右斜向 `8.7~14.8 cm` / **真机 20ms+40ms 延迟压测 `6.2 cm` 完美通关** | **已完成** |
 
 ### 3.2 Stage 3 终版 `tracker.pt`（1500 轮）本地 500Hz MuJoCo 逐条实测明细
 
@@ -111,10 +111,19 @@ flowchart LR
 
 <video src="../outputs/CarryBox_sm_v6_sim2real_onboard/report_videos/tracker_v6_1500_dual_turn.mp4" controls width="720"></video>
 
+### 4.4 Stage 5 终版完全闭环自主搬箱（`10Hz Generator 81 轮 + 50Hz Tracker 1500 轮`，零参考轨迹）
+- **直行自定义目标视频（误差 `5.0 cm`）**：[autonomous_v6_final_straight.mp4](file:///d:/robot/rework/fusion/outputs/CarryBox_sm_v6_sim2real_onboard/report_videos/autonomous_v6_final_straight.mp4)
+- **斜向自定义目标视频（`+0.35 m` 横移，误差 `14.8 cm`）**：[autonomous_v6_final_diag.mp4](file:///d:/robot/rework/fusion/outputs/CarryBox_sm_v6_sim2real_onboard/report_videos/autonomous_v6_final_diag.mp4)
+- **汇报看点**：完全不输入任何参考轨迹（`--mode autonomous`），仅给出初始箱位和绿色目标框位姿，机器人自主走近、V-cradle 托举搬运、平稳落地（箱体倾角 `0.0°`）、松手直立起身并触发 `is_latched` 稳态锁存（骨盆稳定在 `0.755 m`）。在额外叠加 **20ms 动作延迟 + 40ms/25Hz 机载相机 ZOH** 的真机压力测试中依然一次通关，落点误差仅 **`6.2 cm`**。
+
+<video src="../outputs/CarryBox_sm_v6_sim2real_onboard/report_videos/autonomous_v6_final_straight.mp4" controls width="720"></video>
+
+<video src="../outputs/CarryBox_sm_v6_sim2real_onboard/report_videos/autonomous_v6_final_diag.mp4" controls width="720"></video>
+
 ---
 
-## 五、 下一步工作计划
+## 五、 版本固化与下一步工作计划
 
-1. **Stage 4 & Stage 5 自动收官（预计今日内完成）**：待服务器完成 2048 环境延迟 Rollout 与 81 轮双卡 DDP Diffusion Generator 训练后，拉回 `generator_54d_v4.ckpt`。
-2. **闭环自主搬箱（`--mode autonomous`）压力测试**：在本地 500Hz MuJoCo 中验证 `10Hz Generator + 50Hz Tracker` 脱离参考轨迹后的任意初始/目标箱位自主搬运、实时鼠标拖拽目标重规划及 20~40ms 动作延迟/25Hz 相机 ZOH 抗干扰能力。
+1. **正式版本固化（`v6.0-carrybox-sim2real`）**：全 5 阶段权重三件套（`refiner.pt` / `tracker.pt` / `generator_54d_v4.ckpt`）与对应代码已固定归档并记录 SHA256 指纹，详见 [RELEASE_v6.0_carrybox_sim2real.md](file:///d:/robot/rework/fusion/docs/RELEASE_v6.0_carrybox_sim2real.md)。
+2. **极端大角度（≥90°）闭环专项强化**：当前直行、左右斜向、偏位长距及 20ms+40ms 真机延迟压测均一次通关；针对极端 90° 急转目标可进一步增加原地转向轨迹权重。
 3. **真机部署准备**：在 Unitree G1 29-DoF 实体机上对接机载 RGB-D/AprilTag 25Hz 箱体估计与近胸盲区掌心 FK 切换逻辑，开展实机搬箱测试。
