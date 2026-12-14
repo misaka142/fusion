@@ -28,7 +28,7 @@ def check(out):
         raise SystemExit("Check the board version. This deployment targets TensorRT 8.5.x")
     if (ROOT / "SHA256SUMS").is_file():
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=ROOT, check=True)
-    for test in ("test_onboard_faults", "test_yoloe_pickup", "test_real_entry"):
+    for test in ("test_onboard_faults", "test_yoloe_pickup", "test_real_entry", "test_depth_equivalence"):
         print("Offline tests:", test)
         subprocess.run([sys.executable, "-B", str(ROOT / "tests" / (test + ".py"))],
                        stdout=subprocess.DEVNULL, check=True)
@@ -50,6 +50,12 @@ def check(out):
         text = json.dumps(report, indent=2, allow_nan=False)
         (out / "orin_summary.json").write_text(text, encoding="utf-8")
         print(text)
+
+
+def valid_depth_sample(det):
+    """All 40 bundled frames contain a trackable visible box."""
+    return (det is not None and det.valid and 0.35 <= det.confidence <= 1.0
+            and np.isfinite(det.obj_pos_b).all() and np.isfinite(det.obj_quat_b).all())
 
 
 def measure(out, report):
@@ -108,15 +114,19 @@ def measure(out, report):
     )
     kin = app.G1NumpyKinematics()
     depths = []
+    invalid = []
     with np.load(export / "sim_depth.npz", allow_pickle=False) as samples:
         for i, (img, q, quat, hint) in enumerate(
             zip(*(samples[n] for n in ("depth", "q", "quat", "hint")))
         ):
             state = kin.compute_state(q, pelvis_quat_wxyz=quat)
             cam.update_kinematics(state, prev_obj_pos_b=hint if i >= 3 else None)
-            cam.process_frame_once(img)
+            if not valid_depth_sample(cam.process_frame_once(img)):
+                invalid.append(i)
             depths.append(cam.read_latest_detection()[2])
     report["synthetic_depth_frames"] = len(depths)
+    report["synthetic_depth_invalid_indices"] = invalid
+    report["synthetic_depth_median_ms"] = float(np.median(depths))
     report["synthetic_depth_p99_ms"] = float(np.percentile(depths, 99))
     report["synthetic_depth_max_ms"] = float(max(depths))
 
@@ -132,7 +142,7 @@ def measure(out, report):
         "tracker": report["tracker_dummy_p99_ms"] < 3.5,
         "generator": max(times) < 80 and report["max_worker_ms"] < 80,
         "trajectory": max_err < 0.005,
-        "depth": len(depths) == 40 and max(depths) < 12,
+        "depth": len(depths) == 40 and not invalid and all(0 < dt < 12 for dt in depths),
         "loop": report["loop_compute_p99_ms"] < 5,
         "dry_run": report["ticks"] == 200
         and not report["fault_reason"]

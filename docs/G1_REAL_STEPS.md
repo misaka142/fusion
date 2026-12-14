@@ -1,6 +1,6 @@
 # Fusion G1 搬箱分级测试手册
 
-适用 `feat/g1-real-test-runner` · G1 EDU U2 · 29 关节、橡胶手、Orin NX、D435i、倒装 Mid-360
+适用 `feat/g1-depth-latency` · G1 EDU U2 · 29 关节、橡胶手、Orin NX、D435i、倒装 Mid-360
 
 **首次到场建议先做到第 6 步。** 前六步不发送关节指令。第 7 至 10 步会接管实机，每次只运行一级。请逐段执行，核对结果再继续。
 
@@ -79,9 +79,11 @@ bash run_real.sh check
 |---|---|
 | 推理 | Tracker P99 < 3.5 ms，Generator 工作线程最大值 < 80 ms |
 | 一致性 | 三组同噪声输出最大绝对差 < 0.005 |
-| 深度、主循环 | 40 帧深度最大值 < 12 ms，控制计算 P99 < 5 ms |
+| 深度、主循环 | 40 帧深度全部有效，最大值 < 12 ms，控制计算 P99 < 5 ms |
 | 自主模拟 | 200 步，至少两次规划交付，进入视觉跟踪且无故障 |
 | 悬空模拟 | 进入 `HANGING_HOLD`，默认目标保持稳定，核对 `handoff_max_deg` |
+
+查看 `orin_summary.json`。确认 `synthetic_depth_invalid_indices` 为空数组，`synthetic_depth_frames` 为 40，`synthetic_depth_max_ms` 小于 12。这项计时覆盖模拟深度帧的几何处理。现场图像传输、YOLOE 首次选箱和控制器读到结果前的等待还需单独验证。更新本版后重新运行预检。
 
 可单独用 `bash run_real.sh dry-hanging` 复查悬空指令。旧版在悬空软启动结束后启用落地 Tracker，离线发现左髋目标跳变 16.59°。本版悬空保持默认姿态，原条件复测为 0°，实际响应仍待测。Windows CPU 功能测试不能替代板端计时。未通过时暂停实机动作，保留日志，仍可独立做只读排查。
 

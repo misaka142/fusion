@@ -24,8 +24,10 @@ from typing import Sequence
 
 import cv2
 import numpy as np
+from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
 
 from .kinematics_np import (
     LIVOX_MID360_EXT_T_IMU,
@@ -76,8 +78,12 @@ def deproject_depth_to_optical_points(
     min_depth_m: float = 0.25,
     max_depth_m: float = 2.40,
     border_crop_px: int = 3,
+    height_band: tuple[np.ndarray, float, float] | None = None,
 ) -> np.ndarray:
-    """Deproject `depth_m` (H, W) into optical-frame 3D points `(N, 3)` (`+Z` forward, `+X` right, `+Y` down)."""
+    """Deproject depth to optical XYZ (+Z forward, +X right, +Y down).
+
+    Optional height_band is (optical up vector, low, high) relative to the camera.
+    """
     H, W = depth_m.shape[:2]
     b = max(0, int(border_crop_px))
     s = max(1, int(stride))
@@ -86,13 +92,19 @@ def deproject_depth_to_optical_points(
     if not np.any(valid):
         return np.zeros((0, 3), dtype=np.float64)
 
-    vs = np.arange(b, H - b, s, dtype=np.float64)
-    us = np.arange(b, W - b, s, dtype=np.float64)
-    uu, vv = np.meshgrid(us, vs)
-
-    z = sub[valid].astype(np.float64)
-    x = (uu[valid] - intr.cx) * z / intr.fx
-    y = (vv[valid] - intr.cy) * z / intr.fy
+    vs = np.arange(b, H - b, s, dtype=np.float64) - intr.cy
+    us = np.arange(b, W - b, s, dtype=np.float64) - intr.cx
+    if height_band is not None:
+        # Project just the vertical component first. Both the tracking and
+        # ground-recovery windows are included. Exact XYZ checks follow.
+        up, low, high = height_band
+        height = (up[0] / intr.fx) * us + ((up[1] / intr.fy) * vs + up[2])[:, None]
+        np.multiply(height, sub, out=height, where=valid)
+        valid &= (height >= low - 1e-6) & (height <= high + 1e-6)
+    rows, cols = np.nonzero(valid)
+    z = sub[rows, cols].astype(np.float64)
+    x = us[cols] * z / intr.fx
+    y = vs[rows] * z / intr.fy
     return np.column_stack([x, y, z])
 
 
@@ -220,6 +232,86 @@ def _cluster_2d_points(xy: np.ndarray, radius_m: float = 0.045, min_pts: int = 2
     return [xy[labels == cid] for cid in np.flatnonzero(counts >= min_pts)]
 
 
+def _ordered_labels(labels: np.ndarray) -> np.ndarray:
+    """Stable cluster scoring needs consecutive IDs in order of first appearance."""
+    _, first, ids = np.unique(labels, return_index=True, return_inverse=True)
+    return np.argsort(np.argsort(first))[ids]
+
+
+def _neighbor_distances_sq(points: np.ndarray) -> np.ndarray:
+    # Match the KD-tree's x, y, z summation order, even at exactly 55 mm.
+    delta = np.diff(points, axis=0)
+    x2, y2, z2 = np.square(delta).T
+    return x2 + y2 + z2
+
+
+def _radius_labels(points: np.ndarray) -> np.ndarray:
+    """Exact 55 mm components, in first-point order, for raster-ordered depth samples."""
+    radius = 0.055
+    max_breaks = 384  # bound the adjacency matrices used for chains
+
+    def find_breaks(p):
+        return np.flatnonzero(_neighbor_distances_sq(p) > radius**2) + 1
+
+    breaks = find_breaks(points)
+    if len(breaks) <= max_breaks:
+        return _chain_labels(points, breaks, radius)
+
+    # Interleaved surfaces: group points by 31.25 mm cells (diagonal < 55 mm).
+    # Only their traversal order changes. Do not replace any point by a centroid.
+    order = np.lexsort(np.floor(points.T * 32.0))
+    ordered = points[order]
+    breaks = find_breaks(ordered)
+    if len(breaks) <= max_breaks:
+        labels = np.empty(len(points), dtype=np.int32)
+        labels[order] = _chain_labels(ordered, breaks, radius)
+        return _ordered_labels(labels)
+
+    # Highly scattered points: retain the original sparse radius graph.
+    tree = cKDTree(points)
+    graph = tree.sparse_distance_matrix(tree, max_distance=radius, output_type="coo_matrix")
+    return connected_components(graph, directed=False)[1]
+
+
+def _chain_labels(points: np.ndarray, breaks: np.ndarray, radius: float) -> np.ndarray:
+    """Contract connected chains, retaining every point for possible interior links."""
+    r2 = radius * radius
+    n = len(points)
+    if not len(breaks):
+        return np.zeros(n, dtype=np.int32)
+    starts = np.r_[0, breaks]
+    stops = np.r_[breaks, n]
+    first, last = points[starts], points[stops - 1]
+    # A continuous surface usually links each scanline to the next.
+    if np.all((_neighbor_distances_sq(first) <= r2) | (_neighbor_distances_sq(last) <= r2)):
+        return np.zeros(n, dtype=np.int32)
+    edges = cdist(first, first, "sqeuclidean") <= r2
+    edges |= cdist(last, last, "sqeuclidean") <= r2
+    count, labels = connected_components(csr_matrix(edges), directed=False)
+    if count == 1:
+        return np.zeros(n, dtype=np.int32)
+
+    # Endpoints alone cannot exclude a contact. Skip a pair only if already
+    # joined or if its bounding boxes are separated along at least one axis.
+    lo = np.minimum.reduceat(points, starts, axis=0)
+    hi = np.maximum.reduceat(points, starts, axis=0)
+    possible = labels[:, None] != labels
+    for k in range(3):
+        close = lo[:, k, None] - hi[:, k] <= radius
+        possible &= close & close.T
+    left, right = np.nonzero(np.triu(possible, 1))
+    for i, j in zip(left, right):
+        if labels[i] == labels[j]:
+            continue
+        a = points[starts[i]:stops[i]]
+        b = points[starts[j]:stops[j]]
+        if np.min(cdist(a, b, "sqeuclidean")) <= r2:
+            labels[labels == labels[j]] = labels[i]
+    if len(left):
+        labels = _ordered_labels(labels)
+    return np.repeat(labels, stops - starts)
+
+
 class DepthBoxEstimator:
     """Zero-tag pure-depth box pose estimator directly in `torso_link` frame (no LIO round-trip)."""
 
@@ -260,9 +352,8 @@ class DepthBoxEstimator:
             return pts_torso
         # 1. Core torso/pelvis cylinder exclusion (`x < 0.13m` and `|y| < 0.17m`)
         keep = ~((pts_torso[:, 0] < 0.13) & (np.abs(pts_torso[:, 1]) < 0.17))
-        pts = pts_torso[keep]
-        if pts.shape[0] == 0 or arm_spheres_torso.shape[0] == 0:
-            return pts
+        if arm_spheres_torso.shape[0] == 0:
+            return pts_torso[keep]
 
         # 2. Sphere + forearm segment midpoint exclusion around all arm FK joints/palms
         # Interpolate midpoints along left (0..3, 8) and right (4..7, 9) kinematic chains so forearms don't leak
@@ -273,10 +364,20 @@ class DepthBoxEstimator:
             centers.append(0.5 * (l_chain[:-1] + l_chain[1:]))
             centers.append(0.5 * (r_chain[:-1] + r_chain[1:]))
         all_c = np.vstack(centers)  # (M, 3)
+        if not np.isfinite(all_c).all():
+            return pts_torso[:0]
 
-        diff = pts[:, None, :] - all_c[None, :, :]
-        min_d2 = np.min(np.sum(diff * diff, axis=-1), axis=1)
-        return pts[min_d2 > self.arm_filter_radius_sq]
+        # Reject only points inside a sphere. Bound the exact distance work to
+        # their combined envelope, preserving the original order and radius.
+        radius = math.sqrt(self.arm_filter_radius_sq) + 1e-12  # conservative bounds, exact test below
+        lo, hi = all_c.min(axis=0) - radius, all_c.max(axis=0) + radius
+        x, y, z = pts_torso.T
+        near = (keep & (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1])
+                & (z >= lo[2]) & (z <= hi[2]))
+        if near.any():
+            dist_sq = cdist(all_c, pts_torso[near], "sqeuclidean")
+            keep[near] = dist_sq.min(axis=0) > self.arm_filter_radius_sq
+        return pts_torso[keep]
 
     def _fit_known_box_xy(
         self,
@@ -303,8 +404,10 @@ class DepthBoxEstimator:
             c, s = math.cos(yaw), math.sin(yaw)
             u = c * xy[:, 0] + s * xy[:, 1]
             v = -s * xy[:, 0] + c * xy[:, 1]
-            uc = 0.5 * float(np.percentile(u, 2.0) + np.percentile(u, 98.0))
-            vc = 0.5 * float(np.percentile(v, 2.0) + np.percentile(v, 98.0))
+            u_lo, u_hi = np.percentile(u, [2., 98.], overwrite_input=True)
+            v_lo, v_hi = np.percentile(v, [2., 98.], overwrite_input=True)
+            uc = 0.5 * float(u_lo + u_hi)
+            vc = 0.5 * float(v_lo + v_hi)
             xc = c * uc - s * vc
             yc = s * uc + c * vc
             size_err = abs(w_max - self.lx) + abs(w_min - self.ly)
@@ -318,10 +421,8 @@ class DepthBoxEstimator:
         U = np.outer(cos_t, xy[:, 0]) + np.outer(sin_t, xy[:, 1])   # (K, N)
         V = np.outer(-sin_t, xy[:, 0]) + np.outer(cos_t, xy[:, 1])  # (K, N)
 
-        u_lo = np.percentile(U, 3.0, axis=1)
-        u_hi = np.percentile(U, 97.0, axis=1)
-        v_lo = np.percentile(V, 3.0, axis=1)
-        v_hi = np.percentile(V, 97.0, axis=1)
+        u_lo, u_hi = np.percentile(U, [3., 97.], axis=1)
+        v_lo, v_hi = np.percentile(V, [3., 97.], axis=1)
         span_u = u_hi - u_lo
         span_v = v_hi - v_lo
 
@@ -404,14 +505,31 @@ class DepthBoxEstimator:
             mode="none",
         )
 
-        pts_opt = deproject_depth_to_optical_points(depth_m, intr, stride=self.stride)
-        if pts_opt.shape[0] < 35:
-            return empty
+        prev_gt = (kin.R_g_torso @ np.asarray(prev_obj_pos_b, dtype=np.float64)) if prev_obj_pos_b is not None else None
+        prev_xy_gt = prev_gt[:2] if prev_gt is not None else None
+        floor_hi = self.lz + 0.08
+        z_lo, z_hi = 0.045, floor_hi
+        if prev_gt is not None:
+            expected = max(0.5 * self.lz, float(prev_gt[2] - kin.z_floor_in_g_torso))
+            z_lo = max(0.045, expected - 0.5 * self.lz - 0.12)
+            z_hi = min(1.05, expected + 0.5 * self.lz + 0.14)
 
-        pts_torso = (pts_opt @ self.T_torso_opt[:3, :3].T) + self.T_torso_opt[:3, 3]
-        pts_torso = self._filter_self_arms_in_torso(pts_torso, kin.arm_sphere_centers_torso)
-        if pts_torso.shape[0] < 35:
+        rot, trans = self.T_torso_opt[:3, :3], self.T_torso_opt[:3, 3]
+        up = kin.R_g_torso[2]
+        cam_height = float(up @ trans) - kin.z_floor_in_g_torso
+        band = (up @ rot, 0.045 - cam_height, max(floor_hi, z_hi) - cam_height)
+        pts_opt = deproject_depth_to_optical_points(depth_m, intr, stride=self.stride, height_band=band)
+        if len(pts_opt) < 30:
             return empty
+        arms = kin.arm_sphere_centers_torso
+        pts_torso = self._filter_self_arms_in_torso(pts_opt @ rot.T + trans, arms)
+        if len(pts_torso) < 30:
+            return empty
+        if pts_torso.shape[0] < 35:
+            # The original 35-point validity gate counts even off-height points.
+            full = deproject_depth_to_optical_points(depth_m, intr, stride=self.stride)
+            if len(self._filter_self_arms_in_torso(full @ rot.T + trans, arms)) < 35:
+                return empty
 
         # Transform into 500Hz gravity-aligned torso frame (+Z strictly vertical up) & compute height above floor
         pts_gt = pts_torso @ kin.R_g_torso.T
@@ -435,8 +553,6 @@ class DepthBoxEstimator:
 
         # Robot body origin in gravity-aligned torso XY is `(0, 0)` (always behind the front box face even when head pitches 80° over box!)
         ref_origin_xy = np.zeros(2, dtype=np.float64)
-        prev_gt = (kin.R_g_torso @ np.asarray(prev_obj_pos_b, dtype=np.float64)) if prev_obj_pos_b is not None else None
-        prev_xy_gt = prev_gt[:2] if prev_gt is not None else None
 
         def _pick_best_cluster_3d(pts_sub: np.ndarray, min_pts: int = 30, max_span: float = 0.52) -> np.ndarray | None:
             if pts_sub.shape[0] < min_pts:
@@ -444,10 +560,8 @@ class DepthBoxEstimator:
             if pts_sub.shape[0] > 1400:
                 step = max(1, pts_sub.shape[0] // 1400)
                 pts_sub = pts_sub[::step]
-            tree = cKDTree(pts_sub)
-            adj = tree.sparse_distance_matrix(tree, max_distance=0.055, output_type="coo_matrix")
-            n_comp, labels = connected_components(adj, directed=False)
-            counts = np.bincount(labels, minlength=n_comp)
+            labels = _radius_labels(pts_sub)
+            counts = np.bincount(labels)
             clusters_idx = [pts_sub[labels == cid] for cid in np.flatnonzero(counts >= min_pts)]
 
             valid_c: list[tuple[float, np.ndarray]] = []
@@ -469,18 +583,11 @@ class DepthBoxEstimator:
             valid_c.sort(key=lambda item: item[0], reverse=True)
             return valid_c[0][1]
 
-        # Track box both on the floor (`z_above in [0.05, 0.34]m`) AND while lifted in mid-air (`z_above` up to `0.95m`)!
-        if prev_gt is not None:
-            exp_z_above = max(0.5 * self.lz, float(prev_gt[2] - kin.z_floor_in_g_torso))
-            z_lo = max(0.045, exp_z_above - 0.5 * self.lz - 0.12)
-            z_hi = min(1.05, exp_z_above + 0.5 * self.lz + 0.14)
-        else:
-            z_lo, z_hi = 0.045, self.lz + 0.08
         cand_pts = pts_gt[(z_above >= z_lo) & (z_above <= z_hi)]
         box_3d = _pick_best_cluster_3d(cand_pts, min_pts=30)
         if box_3d is None and prev_gt is not None:
             # Wide recovery window if box dropped back to floor
-            cand_pts = pts_gt[(z_above >= 0.045) & (z_above <= self.lz + 0.08)]
+            cand_pts = pts_gt[(z_above >= 0.045) & (z_above <= floor_hi)]
             box_3d = _pick_best_cluster_3d(cand_pts, min_pts=30)
         if box_3d is None:
             return empty
