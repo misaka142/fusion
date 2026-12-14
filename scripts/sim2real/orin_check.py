@@ -1,0 +1,142 @@
+"""Orin offline screen. No hardware publishers, sensors or motion options."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import json
+import platform
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+from . import deploy_g1_onboard as app
+from .real_test import ROOT, EXPORT, YOLO
+
+
+def check(out):
+    if platform.system() != "Linux" or platform.machine() != "aarch64":
+        raise SystemExit("check requires Linux aarch64 on the target Orin. For offline use: dry-hanging")
+    if sys.version_info < (3, 8):
+        raise SystemExit("Python 3.8+ required")
+    for name in ("unitree_sdk2py", "pyrealsense2", "onnxruntime", "tensorrt", "pycuda.driver"):
+        if importlib.util.find_spec(name) is None:
+            raise SystemExit(f"Missing {name} in the current environment")
+    import tensorrt as trt
+    if not str(trt.__version__).startswith("8.5."):
+        raise SystemExit("Check the board version. This deployment targets TensorRT 8.5.x")
+    if (ROOT / "SHA256SUMS").is_file():
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=ROOT, check=True)
+    for test in ("test_onboard_faults", "test_yoloe_pickup", "test_real_entry"):
+        print("Offline tests:", test)
+        subprocess.run([sys.executable, "-B", str(ROOT / "tests" / (test + ".py"))],
+                       stdout=subprocess.DEVNULL, check=True)
+    app.CartonMasks(YOLO)
+    if not (EXPORT / "sim_depth.npz").is_file():
+        raise SystemExit("Use the deployment bundle with sim_depth.npz in the export directory")
+    engines = [EXPORT / (name + "_fp16.engine") for name in ("generator_obs_encoder", "generator_denoiser_step")]
+    if not any(e.exists() for e in engines):
+        subprocess.run(["bash", str(EXPORT / "build_trt85_engines.sh")], check=True)
+    if not all(e.is_file() and e.stat().st_size for e in engines):
+        raise SystemExit("Incomplete TensorRT build. Rebuild in a fresh bundle.")
+    report = {"tensorrt": str(trt.__version__), "offline_screen_pass": False}
+    try:
+        measure(out, report)
+        if not all(report["checks"].values()):
+            raise SystemExit("Offline budget or output check failed")
+        report["offline_screen_pass"] = True
+    finally:
+        text = json.dumps(report, indent=2, allow_nan=False)
+        (out / "orin_summary.json").write_text(text, encoding="utf-8")
+        print(text)
+
+
+def measure(out, report):
+    export = EXPORT
+    meta, tracker, gen, _ = app.build_inference_backends(export, None, None, True)
+    tracker_obs = np.zeros((1, 510), dtype=np.float32)
+    times = []
+    for _ in range(500):
+        start = time.perf_counter()
+        y = tracker(tracker_obs)
+        times.append((time.perf_counter() - start) * 1000)
+        if not np.isfinite(y).all():
+            raise RuntimeError("Invalid tracker output")
+    report["tracker_dummy_p99_ms"] = float(np.percentile(times, 99))
+    enc, den = app._load_onnxruntime_generator_fns(
+        export / "generator_obs_encoder.onnx", export / "generator_denoiser_step.onnx"
+    )
+    ref = app.NumpyDDIMGeneratorRuntime(
+        export / "generator_norm_cfg.npz", encode_fn=enc, denoise_step_fn=den
+    )
+
+    def v(x):
+        return np.asarray(x, np.float32).reshape(1, 1, -1)
+
+    max_err = 0.0
+    times = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(gen.worker_warmup).result(timeout=30)
+        for k, p in enumerate(
+            ([0.55, 0.0, -0.63], [0.4, 0.05, -0.1], [0.5, -0.08, -0.58])
+        ):
+            obs = dict(
+                obj_pos_b=v(p),
+                obj_ori_b=v([1, 0, 0, 0]),
+                joint_pos=v(meta["default_joint_pos"]),
+                project_gravity=v([0, 0, -1]),
+                target_obj_pos_b=v([1.25, 0, -0.63]),
+                target_obj_ori_b=v([1, 0, 0, 0]),
+                last_command=v(np.zeros(36)),
+            )
+            pred = pool.submit(gen, obs, 42 + k).result(timeout=30)
+            ref_pred = ref.predict(obs, seed=42 + k)
+            if (
+                pred.shape != (1, 36, 36)
+                or not np.isfinite(pred).all()
+                or not np.isfinite(ref_pred).all()
+            ):
+                raise RuntimeError("Invalid plan")
+            max_err = max(max_err, float(np.max(abs(pred - ref_pred))))
+        for _ in range(30):
+            times.append(pool.submit(gen.worker_warmup).result(timeout=30) * 1000)
+    report["plan_max_abs_error_3_probes"] = max_err
+    report["generator_dummy_max_ms"] = max(times)
+    cam = app.RealSenseDepthThread(
+        width=424, height=240, fps=30, box_estimator=app.DepthBoxEstimator()
+    )
+    kin = app.G1NumpyKinematics()
+    depths = []
+    with np.load(export / "sim_depth.npz", allow_pickle=False) as samples:
+        for i, (img, q, quat, hint) in enumerate(
+            zip(*(samples[n] for n in ("depth", "q", "quat", "hint")))
+        ):
+            state = kin.compute_state(q, pelvis_quat_wxyz=quat)
+            cam.update_kinematics(state, prev_obj_pos_b=hint if i >= 3 else None)
+            cam.process_frame_once(img)
+            depths.append(cam.read_latest_detection()[2])
+    report["synthetic_depth_frames"] = len(depths)
+    report["synthetic_depth_p99_ms"] = float(np.percentile(depths, 99))
+    report["synthetic_depth_max_ms"] = float(max(depths))
+
+    logfile = out / "dry_auto.npz"
+    app.main(["--dry_run", "--level", "4_autonomous", "--max_steps", "200", "--log_out", str(logfile)])
+    with np.load(logfile, allow_pickle=False) as data:
+        report.update(fault_reason=str(data["fault_reason"]), ticks=int(data["t"].size),
+                      loop_compute_p99_ms=float(np.percentile(data["loop_dt_ms"], 99)),
+                      plans_delivered=int(data["planner_delivery_ms"].size),
+                      max_worker_ms=float(max(data["planner_worker_ms"], default=0.0)),
+                      active_frames=int(np.sum(data["fsm_state"] == "VISION_TRACK")))
+    checks = {
+        "tracker": report["tracker_dummy_p99_ms"] < 3.5,
+        "generator": max(times) < 80 and report["max_worker_ms"] < 80,
+        "trajectory": max_err < 0.005,
+        "depth": len(depths) == 40 and max(depths) < 12,
+        "loop": report["loop_compute_p99_ms"] < 5,
+        "dry_run": report["ticks"] == 200
+        and not report["fault_reason"]
+        and report["plans_delivered"] >= 2
+        and report["active_frames"] > 0,
+    }
+    report["checks"] = checks

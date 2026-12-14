@@ -333,7 +333,7 @@ class RealSenseDepthThread:
             _, q, _, quat, _ = sdk.read_state()
             self.update_kinematics(kin_engine.compute_state(q, pelvis_quat_wxyz=quat))
 
-    def require_carton(self, kin: OnboardKinematicsState, timeout: float) -> None:
+    def require_carton(self, kin: OnboardKinematicsState, timeout: float) -> dict:
         _, det, _ = self.read_latest_detection()
         now = time.monotonic()
         if (not self._acquired.is_set() or camera_fault(self, now, timeout)
@@ -345,6 +345,10 @@ class RealSenseDepthThread:
             raise RuntimeError("Confirmed carton left pickup area")
         xyz[2] -= kin.z_floor_in_g_torso
         print(f"[YOLOE] Confirmed pickup (forward, left, above floor) m: {xyz.round(3).tolist()}")
+        axis = kin.R_g_torso @ quat_to_rotmat_np(det.obj_quat_b)[:, 0]
+        yaw = math.degrees(math.atan2(axis[1], axis[0]))
+        return {"center_m": xyz.tolist(), "long_axis_deg": (yaw + 90) % 180 - 90,
+                "geometry_score": float(det.confidence), "frame_age_ms": (now - det.capture_sec) * 1000}
 
     def read_latest(self) -> tuple[int, np.ndarray | None]:
         with self._lock:
@@ -897,7 +901,7 @@ def build_inference_backends(
 # Main 50Hz Real-Time Lifecycle Controller
 # -----------------------------------------------------------------------------
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Unitree G1_edu_u2 ROS-Free 50Hz Onboard Controller (v6.0).")
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_YAML), help="Path to `g1edu_u2_v6_onboard.yaml`.")
     p.add_argument("--level", choices=["1_hanging", "2_stand", "3_stand_vision", "4_autonomous"], default="2_stand")
@@ -921,7 +925,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--log_out", type=str, default=str(_FUSION_ROOT / "sim2real" / "logs" / "onboard_run.npz"))
     p.add_argument("--check_ground_calib", action="store_true", help="Run zero-tool ground RANSAC vs FK extrinsic check & exit.")
     p.add_argument("--dry_run", action="store_true", help="Run offline loop verification without physical hardware.")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _resolve_repo_path(raw_path: str | Path) -> Path:
@@ -929,8 +933,8 @@ def _resolve_repo_path(raw_path: str | Path) -> Path:
     return p if p.is_absolute() else (_FUSION_ROOT / p)
 
 
-def main() -> None:
-    args = _parse_args()
+def main(argv=None) -> dict | None:
+    args = _parse_args(argv)
     cfg_yaml = load_onboard_yaml_config(args.config)
 
     rel_cfg = cfg_yaml.get("release_baseline", {})
@@ -1012,21 +1016,25 @@ def main() -> None:
             time.sleep(0.4)
             rx_sec, q_sdk, _, quat_p, _ = sdk_ro.read_state()
             kin0 = kin_engine.compute_state(q_sdk, pelvis_quat_wxyz=quat_p)
+            if not 0 <= time.monotonic() - rx_sec <= float(safe_yaml.get("lowstate_timeout_ms", 40.0)) / 1000:
+                raise RuntimeError("LowState expired during sensor check")
+            timeout = int(fsm_cfg.get("max_vision_dropout_steps", 20)) * control_dt
             if args.check_box:
-                if not 0 <= time.monotonic() - rx_sec <= float(safe_yaml.get("lowstate_timeout_ms", 40.0)) / 1000:
-                    raise RuntimeError("LowState expired during box check")
-                cam_ro.require_carton(kin0, int(fsm_cfg.get("max_vision_dropout_steps", 20)) * control_dt)
-                return
+                return cam_ro.require_carton(kin0, timeout)
+            error = camera_fault(cam_ro, time.monotonic(), timeout)
+            if error:
+                raise RuntimeError(error)
             _, dep = cam_ro.read_latest()
             if dep is None:
                 raise RuntimeError("No depth frame received from D435i.")
             rep = calibrate_d435_from_ground_plane(dep, cam_ro.intr, kin0, T_torso_opt)
             print(json.dumps(rep.__dict__, indent=2))
+            if not (rep.valid and rep.tilt_error_deg < 1.0 and abs(rep.height_error_m) < 0.015):
+                raise RuntimeError("Ground calibration outside project limits")
+            return rep.__dict__
         finally:
             cam_ro.stop()
             sdk_ro.stop()
-        return
-
     meta, tracker_fn, gen_fn, supports_stand = build_inference_backends(
         export_dir,
         args.tracker_ckpt,
@@ -1324,6 +1332,9 @@ def main() -> None:
             vision_stale = now_ramp_check - last_good_camera >= camera_timeout
             if vision_stale:
                 camera_streak = 0
+                if args.level == "3_stand_vision" and masks is not None and t_tick - t_ramp_start >= camera_timeout:
+                    # Missing the box invalidates this test, but keep balancing until normal shutdown.
+                    fault = fault or "vision_timeout"
             in_startup_ramp = (
                 (not safety.fault_latched)
                 and (safety._startup_t0 is not None)
@@ -1332,9 +1343,9 @@ def main() -> None:
             )
 
             # Throughout `STARTUP_RAMP`: keep `Generator` STRICTLY FROZEN!
-            # - Hanging (`1_hanging`): open-loop cosine interpolation to `def_q_sdk`.
+            # - Hanging: interpolate to default, then hold. A suspended G1 must not start balancing.
             # - Grounded (`2_stand..4_autonomous`): closed-loop 50Hz `Tracker` symmetric standing balance.
-            if in_startup_ramp:
+            if in_startup_ramp or not is_grounded_mode:
                 if is_grounded_mode:
                     assert safety._startup_t0 is not None
                     u_r = min(1.0, max(0.0, (now_ramp_check - safety._startup_t0) / max(1e-3, safety_cfg.startup_ramp_sec)))
@@ -1396,7 +1407,8 @@ def main() -> None:
                 logs["q_sdk"].append(q_sdk.astype(np.float32))
                 logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
                 logs["obj_pos_b"].append(logged_pos_b)
-                logs["fsm_state"].append("STARTUP_RAMP")
+                holding = not is_grounded_mode and safe_cmd.mode == "ACTIVE"
+                logs["fsm_state"].append("HANGING_HOLD" if holding else "STARTUP_RAMP")
                 logs["safety_mode"].append(safe_cmd.mode)
 
                 if safe_cmd.mode == "DAMPING_FAULT":
@@ -1485,8 +1497,6 @@ def main() -> None:
                         rt_obs, previous_action, override_next_cmd_bfs=runtime.build_stand_cmd_bfs(def_q_pol)
                     )
                     runtime.step_count = 0
-            elif not is_grounded_mode:
-                runtime.reset(rt_obs, initial_fixed_cmd_bfs=fixed_stand_bfs)
 
             if not runtime_active:
                 if planner is not None and not hold_safe_stand_no_box:
@@ -1569,6 +1579,8 @@ def main() -> None:
             out_npz.parent.mkdir(parents=True, exist_ok=True)
             np.savez_compressed(
                 str(out_npz),
+                level=np.asarray(args.level),
+                dry_run=np.asarray(args.dry_run),
                 fault_reason=np.asarray(fault),
                 damping_writes=np.asarray(damped_frames),
                 write_failures=np.asarray(getattr(sdk, "write_failures", 0)),
