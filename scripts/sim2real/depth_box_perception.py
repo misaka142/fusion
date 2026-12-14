@@ -36,6 +36,7 @@ from .kinematics_np import (
     gravity_alignment_rotmat,
     invert_se3,
     make_se3,
+    quat_to_rotmat_np,
     rotmat_to_quat_np,
     rpy_to_rotmat_np,
     subtract_frame_transforms_np,
@@ -222,6 +223,8 @@ def _cluster_2d_points(xy: np.ndarray, radius_m: float = 0.045, min_pts: int = 2
 class DepthBoxEstimator:
     """Zero-tag pure-depth box pose estimator directly in `torso_link` frame (no LIO round-trip)."""
 
+    MAX_LOCK_STEP_M = 0.12  # Reject jumps to a different object after semantic pickup acquisition.
+
     def __init__(
         self,
         box_dims_xyz: tuple[float, float, float] = (0.34, 0.30, 0.28),
@@ -388,6 +391,7 @@ class DepthBoxEstimator:
         kin: OnboardKinematicsState,
         *,
         prev_obj_pos_b: np.ndarray | None = None,
+        locked_box: BoxDetectionResult | None = None,
     ) -> BoxDetectionResult:
         """Estimate `(obj_pos_b, obj_quat_b, obj_ori_6d)` directly in `torso_link` from a single depth frame."""
         empty = BoxDetectionResult(
@@ -418,6 +422,12 @@ class DepthBoxEstimator:
             & (pts_gt[:, 0] <= self.work_x_range[1])
             & (np.abs(pts_gt[:, 1]) <= self.work_y_limit)
         )
+        if locked_box is not None:
+            # Crop before clustering: nearby cartons can be closer than the 55 mm cluster radius.
+            focus_gt = kin.R_g_torso @ (locked_box.obj_pos_b if prev_obj_pos_b is None else prev_obj_pos_b)
+            axes = kin.R_g_torso @ quat_to_rotmat_np(locked_box.obj_quat_b)
+            local_xy = (pts_gt[:, :2] - focus_gt[:2]) @ axes[:2, :2]
+            in_work &= (np.abs(local_xy[:, 0]) <= self.lx / 2 + 0.01) & (np.abs(local_xy[:, 1]) <= self.ly / 2 + 0.01)
         pts_gt = pts_gt[in_work]
         z_above = z_above[in_work]
         if pts_gt.shape[0] < 30:
@@ -494,6 +504,8 @@ class DepthBoxEstimator:
                     or max(abs(a - b) for a, b in zip(spans, sorted((self.lx, self.ly)))) > 0.065):
                 return empty
         center_gt = np.array([center_xy_gt[0], center_xy_gt[1], z_center_gt], dtype=np.float64)
+        if locked_box is not None and np.linalg.norm(center_gt - focus_gt) > self.MAX_LOCK_STEP_M:
+            return empty
         R_gt_box = rpy_to_rotmat_np(0.0, 0.0, yaw_gt)
 
         pos_b = kin.R_g_torso.T @ center_gt

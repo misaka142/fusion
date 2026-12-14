@@ -58,6 +58,7 @@ from scripts.sim2real.pose_fusion_fsm import (  # noqa: E402
     canonicalize_c4_quat_continuity,
 )
 from scripts.sim2real.safety_guard import SafetyConfig, SafetyGuard  # noqa: E402
+from scripts.sim2real.yoloe_pickup import CartonMasks  # noqa: E402
 
 
 DEFAULT_CONFIG_YAML = _FUSION_ROOT / "sim2real" / "configs" / "g1edu_u2_v6_onboard.yaml"
@@ -155,6 +156,9 @@ class RealSenseDepthThread:
         fps: int = 30,
         fovy_deg: float = 58.0,
         box_estimator: DepthBoxEstimator | None = None,
+        carton_masks: CartonMasks | None = None,
+        pickup_xy: np.ndarray | None = None,
+        box_spec: dict | None = None,
     ) -> None:
         self.width = int(width)
         self.height = int(height)
@@ -162,6 +166,12 @@ class RealSenseDepthThread:
         self.intr = DepthIntrinsics.from_fovy(self.width, self.height, fovy_deg=float(fovy_deg))
         self.lens_offset_in_link = (0.0, 0.0, 0.0)
         self.box_estimator = box_estimator
+        self.carton_masks = carton_masks
+        self.pickup_xy = pickup_xy
+        self.box_spec = box_spec or {}
+        self._focus: BoxDetectionResult | None = None
+        self._agree = 0
+        self._acquired = threading.Event()
         self._lock = threading.Lock()
         self._latest_kin: OnboardKinematicsState | None = None
         self._latest_prev_pos_b: np.ndarray | None = None
@@ -186,9 +196,38 @@ class RealSenseDepthThread:
             self._latest_kin = kin
             self._latest_prev_pos_b = prev_copy
 
-    def process_frame_once(self, dep_m: np.ndarray) -> BoxDetectionResult | None:
+    def _acquire(
+        self, dep_m: np.ndarray, rgb: np.ndarray, kin: OnboardKinematicsState,
+    ) -> BoxDetectionResult | None:
+        """Confirm one stationary, grounded carton on three independent RGB-D pairs."""
+        if rgb is None or rgb.shape != (*dep_m.shape, 3):
+            raise ValueError("Expected RGB aligned to the native depth grid")
+        candidates = []
+        for mask in self.carton_masks(rgb):
+            if mask.shape != dep_m.shape:
+                raise ValueError("RGB-D mask must match native depth")
+            det = self.box_estimator.detect(np.where(mask, dep_m, 0.0), self.intr, kin)
+            if not valid_start_box(det, kin, self.box_spec):
+                continue
+            xy = (kin.R_g_torso @ det.obj_pos_b)[:2]
+            if self.pickup_xy is None or np.linalg.norm(xy - self.pickup_xy) <= 0.10:
+                candidates.append(det)
+        if len(candidates) != 1:
+            self._agree = 0
+            return None
+        det = candidates[0]
+        if not self._agree or np.linalg.norm(det.obj_pos_b - self._focus.obj_pos_b) > 0.03:
+            self._focus = det
+            self._agree = 0
+        self._agree += 1
+        return det if self._agree >= 3 else None
+
+    def process_frame_once(
+        self, dep_m: np.ndarray, rgb: np.ndarray | None = None, capture_sec: float | None = None,
+    ) -> BoxDetectionResult | None:
         """Compute a detection, preserving receipt time rather than completion time."""
-        capture_sec = time.monotonic()
+        if capture_sec is None:
+            capture_sec = time.monotonic()
         with self._lock:
             kin_snap = self._latest_kin
             prev_pos_snap = self._latest_prev_pos_b
@@ -197,8 +236,21 @@ class RealSenseDepthThread:
         det_ms = 0.0
         if self.box_estimator is not None and kin_snap is not None:
             t0 = time.perf_counter()
-            det = self.box_estimator.detect(dep_m, self.intr, kin_snap, prev_obj_pos_b=prev_pos_snap)
-            det.capture_sec = capture_sec
+            if self.carton_masks is not None and not self._acquired.is_set():
+                det = self._acquire(dep_m, rgb, kin_snap)
+            else:
+                det = self.box_estimator.detect(dep_m, self.intr, kin_snap, prev_obj_pos_b=prev_pos_snap)
+                if self._focus is not None:
+                    # Keep the original fit when it agrees. Cropping a moving box biases its edges.
+                    center = self._focus.obj_pos_b if prev_pos_snap is None else prev_pos_snap
+                    if not det.valid or np.linalg.norm(det.obj_pos_b - center) > DepthBoxEstimator.MAX_LOCK_STEP_M:
+                        det = self.box_estimator.detect(
+                            dep_m, self.intr, kin_snap, prev_obj_pos_b=prev_pos_snap, locked_box=self._focus,
+                        )
+                    if det.valid and det.confidence >= 0.35:
+                        self._focus = det
+            if det is not None:
+                det.capture_sec = capture_sec
             det_ms = (time.perf_counter() - t0) * 1000.0
 
         with self._lock:
@@ -207,6 +259,8 @@ class RealSenseDepthThread:
             self._latest_det_ms = det_ms
             self.last_capture_sec = capture_sec
             self._latest_seq += 1
+            if self.carton_masks is not None and det is not None and not self._acquired.is_set():
+                self._acquired.set()
             self._frame_ready.set()
         return det
 
@@ -216,6 +270,9 @@ class RealSenseDepthThread:
         pipe = rs.pipeline()
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth, self.width, self.height, rs.format.z16, self.fps)
+        if self.carton_masks is not None:
+            cfg.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, self.fps)
+            align = rs.align(rs.stream.depth)
         prof = pipe.start(cfg)
         d_sensor = prof.get_device().first_depth_sensor()
         depth_scale = float(d_sensor.get_depth_scale())
@@ -232,14 +289,30 @@ class RealSenseDepthThread:
         )
 
         def _loop() -> None:
+            last_depth = last_color = -1
             try:
                 while not self._stop_evt.is_set():
                     frames = pipe.wait_for_frames(timeout_ms=200)
+                    received = time.monotonic()
                     d_frame = frames.get_depth_frame()
                     if not d_frame:
                         continue
+                    rgb = None
+                    if self.carton_masks is not None:
+                        if d_frame.get_frame_number() <= last_depth:
+                            continue
+                        last_depth = d_frame.get_frame_number()
+                        if not self._acquired.is_set():
+                            color = frames.get_color_frame()
+                            if (not color or color.get_frame_number() <= last_color
+                                    or color.get_frame_timestamp_domain() != d_frame.get_frame_timestamp_domain()
+                                    or not abs(color.get_timestamp() - d_frame.get_timestamp()) <= 500.0 / self.fps):
+                                continue
+                            last_color = color.get_frame_number()
+                            aligned = align.process(frames).get_color_frame()
+                            rgb = np.asanyarray(aligned.get_data())
                     dep_m = np.asanyarray(d_frame.get_data()).astype(np.float32) * depth_scale
-                    self.process_frame_once(dep_m)
+                    self.process_frame_once(dep_m, rgb, received)
             except Exception as exc:
                 self.error = f"camera_worker({type(exc).__name__})"
             finally:
@@ -250,6 +323,28 @@ class RealSenseDepthThread:
         if not self._frame_ready.wait(timeout=2.0):
             self.stop()
             raise RuntimeError(self.error or "Camera did not deliver a frame")
+
+    def wait_for_carton(self, sdk, kin_engine: G1NumpyKinematics, timeout: float = 10.0) -> None:
+        """Only called with LowState, before any motion takeover."""
+        deadline = time.monotonic() + timeout
+        while not self._acquired.wait(0.02):
+            if self.error or time.monotonic() >= deadline:
+                raise RuntimeError(self.error or "No unique, stable YOLOE carton in pickup area")
+            _, q, _, quat, _ = sdk.read_state()
+            self.update_kinematics(kin_engine.compute_state(q, pelvis_quat_wxyz=quat))
+
+    def require_carton(self, kin: OnboardKinematicsState, timeout: float) -> None:
+        _, det, _ = self.read_latest_detection()
+        now = time.monotonic()
+        if (not self._acquired.is_set() or camera_fault(self, now, timeout)
+                or not valid_start_box(det, kin, self.box_spec) or det.capture_sec is None
+                or not 0 <= now - det.capture_sec < timeout):
+            raise RuntimeError("YOLOE pickup lost during depth confirmation")
+        xyz = kin.R_g_torso @ det.obj_pos_b
+        if self.pickup_xy is not None and np.linalg.norm(xyz[:2] - self.pickup_xy) > 0.10:
+            raise RuntimeError("Confirmed carton left pickup area")
+        xyz[2] -= kin.z_floor_in_g_torso
+        print(f"[YOLOE] Confirmed pickup (forward, left, above floor) m: {xyz.round(3).tolist()}")
 
     def read_latest(self) -> tuple[int, np.ndarray | None]:
         with self._lock:
@@ -813,6 +908,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--release_motion_switcher", action="store_true", help="Explicitly release Unitree native motion controller.")
     p.add_argument("--target_pos_w", type=float, nargs=3, default=[1.25, 0.0, 0.14], metavar=("X", "Y", "Z"))
     p.add_argument("--target_yaw_deg", type=float, default=0.0)
+    p.add_argument("--yoloe", help="Frozen single-class YOLOE-11s-seg .onnx or .engine for preflight pickup")
+    p.add_argument("--pickup_xy", type=float, nargs=2, metavar=("X", "Y"),
+                   help="Optional pickup center in initial gravity-aligned torso frame (m), radius 0.10 m")
+    p.add_argument("--check_box", action="store_true", help="Read-only YOLOE and depth check, no LowCmd")
     p.add_argument("--calib_d435_rpy_deg", type=float, nargs=3, default=None)
     p.add_argument("--calib_d435_xyz_m", type=float, nargs=3, default=None)
     p.add_argument("--lio_udp_port", type=int, default=None)
@@ -874,29 +973,50 @@ def main() -> None:
     enable_gen = args.level == "4_autonomous"
     enable_cam = (args.level in ("3_stand_vision", "4_autonomous") or args.check_ground_calib) and (not args.dry_run)
 
-    # `--check_ground_calib` is pure perception/FK self-check under Unitree native controller (no policy needed unless present)
-    if args.check_ground_calib:
-        palm_off = box_cfg.get("box_center_from_palm_mid_m", [0.1054, 0.0, 0.0962])
-        kin_engine = G1NumpyKinematics(box_center_from_palm_mid=palm_off)
-        T_torso_opt = build_d435_optical_to_torso(
-            calib_rpy_rad=tuple(math.radians(float(v)) for v in calib_rpy_deg),
-            calib_xyz_m=tuple(float(v) for v in calib_xyz_m),
-        )
-        sdk_ro = UnitreeG1LowLevelBridge(net_if, dry_run=args.dry_run)
-        sdk_ro.start(release_motion_switcher=False, read_only=True)
-        fov_pair = d435_cfg.get("native_fov_deg", [87.0, 58.0])
-        cam_ro = RealSenseDepthThread(
+    if not args.yoloe and (args.pickup_xy is not None or args.check_box):
+        raise ValueError("--pickup_xy and --check_box require --yoloe")
+    if args.yoloe and (args.dry_run or args.check_ground_calib or not (enable_cam or args.check_box)):
+        raise ValueError("Use --yoloe with --check_box or a live vision level")
+    pickup_xy = None if args.pickup_xy is None else np.asarray(args.pickup_xy)
+    if pickup_xy is not None and not np.isfinite(pickup_xy).all():
+        raise ValueError("Nonfinite pickup center")
+    masks = CartonMasks(_resolve_repo_path(args.yoloe)) if args.yoloe else None
+    box_dims = tuple(float(v) for v in box_cfg.get("dimensions_xyz_m", [0.34, 0.30, 0.28]))
+    kin_engine = G1NumpyKinematics(box_center_from_palm_mid=box_cfg.get(
+        "box_center_from_palm_mid_m", [0.1054, 0.0, 0.0962]))
+    T_torso_opt = build_d435_optical_to_torso(
+        calib_rpy_rad=tuple(math.radians(float(v)) for v in calib_rpy_deg),
+        calib_xyz_m=tuple(float(v) for v in calib_xyz_m),
+    )
+    box_estimator = DepthBoxEstimator(box_dims_xyz=box_dims, T_torso_from_opt=T_torso_opt)
+
+    def make_camera() -> RealSenseDepthThread:
+        return RealSenseDepthThread(
             width=int(d435_cfg.get("width", 424)),
             height=int(d435_cfg.get("height", 240)),
             fps=int(d435_cfg.get("fps", 30)),
-            fovy_deg=float(fov_pair[1]),
-            box_estimator=None,
+            fovy_deg=float(d435_cfg.get("native_fov_deg", [87.0, 58.0])[1]),
+            box_estimator=None if args.check_ground_calib else box_estimator,
+            carton_masks=masks, pickup_xy=pickup_xy, box_spec=box_cfg,
         )
-        cam_ro.start()
+
+    # Both checks use LowState only, without loading policies or activating LowCmd.
+    if args.check_ground_calib or args.check_box:
+        sdk_ro = UnitreeG1LowLevelBridge(net_if, dry_run=args.dry_run)
+        cam_ro = make_camera()
         try:
+            sdk_ro.start(release_motion_switcher=False, read_only=True)
+            cam_ro.start()
+            if args.check_box:
+                cam_ro.wait_for_carton(sdk_ro, kin_engine)
             time.sleep(0.4)
-            _, q_sdk, _, quat_p, _ = sdk_ro.read_state()
+            rx_sec, q_sdk, _, quat_p, _ = sdk_ro.read_state()
             kin0 = kin_engine.compute_state(q_sdk, pelvis_quat_wxyz=quat_p)
+            if args.check_box:
+                if not 0 <= time.monotonic() - rx_sec <= float(safe_yaml.get("lowstate_timeout_ms", 40.0)) / 1000:
+                    raise RuntimeError("LowState expired during box check")
+                cam_ro.require_carton(kin0, int(fsm_cfg.get("max_vision_dropout_steps", 20)) * control_dt)
+                return
             _, dep = cam_ro.read_latest()
             if dep is None:
                 raise RuntimeError("No depth frame received from D435i.")
@@ -928,16 +1048,7 @@ def main() -> None:
     lo_sdk = np.asarray(meta["soft_lower"], dtype=np.float64)[pol_to_sdk]
     hi_sdk = np.asarray(meta["soft_upper"], dtype=np.float64)[pol_to_sdk]
 
-    box_dims = tuple(float(v) for v in box_cfg.get("dimensions_xyz_m", [0.34, 0.30, 0.28]))
     box_rest_z = float(box_cfg.get("rest_center_z_m", 0.14))
-    palm_box_offset = tuple(float(v) for v in box_cfg.get("box_center_from_palm_mid_m", [0.1054, 0.0, 0.0962]))
-
-    kin_engine = G1NumpyKinematics(box_center_from_palm_mid=palm_box_offset)
-    T_torso_opt = build_d435_optical_to_torso(
-        calib_rpy_rad=tuple(math.radians(float(v)) for v in calib_rpy_deg),
-        calib_xyz_m=tuple(float(v) for v in calib_xyz_m),
-    )
-    box_estimator = DepthBoxEstimator(box_dims_xyz=box_dims, T_torso_from_opt=T_torso_opt)
     fusion_fsm = BoxPoseFusionFSM(
         box_rest_z_m=box_rest_z,
         fk_entry_dist_m=float(fsm_cfg.get("fk_entry_dist_m", 0.36)),
@@ -1064,16 +1175,11 @@ def main() -> None:
         kin_st = kin_engine.compute_state(q_sdk, project_gravity_pelvis=proj_grav)
 
         if enable_cam:
-            fov_pair = d435_cfg.get("native_fov_deg", [87.0, 58.0])
-            cam_thread = RealSenseDepthThread(
-                width=int(d435_cfg.get("width", 424)),
-                height=int(d435_cfg.get("height", 240)),
-                fps=int(d435_cfg.get("fps", 30)),
-                fovy_deg=float(fov_pair[1]),
-                box_estimator=box_estimator,
-            )
+            cam_thread = make_camera()
             cam_thread.update_kinematics(kin_st, prev_obj_pos_b=None)
             cam_thread.start()
+            if masks is not None:
+                cam_thread.wait_for_carton(sdk, kin_engine)
             time.sleep(0.4)
 
         if enable_gen and (not args.dry_run):
@@ -1098,6 +1204,8 @@ def main() -> None:
             camera_error = camera_fault(cam_thread, time.monotonic(), camera_timeout)
             if camera_error:
                 raise RuntimeError(camera_error)
+            if masks is not None:
+                cam_thread.require_carton(kin_st, camera_timeout)
         rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
         if enable_gen and not args.dry_run and time.monotonic() - last_lio_rx_sec >= lio_watchdog_timeout_sec:
             raise RuntimeError("LIO expired before takeover")
