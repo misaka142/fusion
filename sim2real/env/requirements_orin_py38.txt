@@ -1,0 +1,17 @@
+# Unitree G1 EDU U2 PC2 (Jetson Orin NX 16GB)
+# OS: Ubuntu 20.04.6 LTS | L4T R35.3.1 / JetPack 5.1.1 | CUDA 11.4 | TensorRT 8.5.2.2
+# Python: /usr/bin/python3 (3.8.10) with `--system-site-packages`
+#
+# System-provided packages inherited via `--system-site-packages` (do NOT overwrite via pip):
+#   - tensorrt==8.5.2.2      (apt: python3-libnvinfer)
+#   - opencv-python (cv2 4.2.0, apt: python3-opencv)
+#   - PyYAML==5.3.1          (apt: python3-yaml)
+#
+# Pip packages installed inside the isolated `~/fusion-venv`:
+numpy==1.23.5
+scipy==1.10.1
+onnxruntime==1.19.2
+pycuda==2024.1.2
+pyrealsense2==2.55.1.6486
+cyclonedds==0.10.2
+unitree_sdk2py==1.0.1
