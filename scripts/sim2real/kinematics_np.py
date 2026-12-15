@@ -236,6 +236,20 @@ def rpy_to_rotmat_np(roll: float, pitch: float, yaw: float) -> np.ndarray:
     return Rz @ Ry @ Rx
 
 
+def rotmat_to_rpy_np(R: np.ndarray) -> tuple[float, float, float]:
+    """Exact inverse of `rpy_to_rotmat_np` (`R = Rz(yaw) @ Ry(pitch) @ Rx(roll)`)."""
+    R = np.asarray(R, dtype=np.float64)
+    sp = max(-1.0, min(1.0, -float(R[2, 0])))
+    pitch = math.asin(sp)
+    if abs(sp) < 1.0 - 1e-9:
+        roll = math.atan2(float(R[2, 1]), float(R[2, 2]))
+        yaw = math.atan2(float(R[1, 0]), float(R[0, 0]))
+    else:
+        roll = 0.0
+        yaw = math.atan2(-float(R[0, 1]), float(R[1, 1]))
+    return roll, pitch, yaw
+
+
 def sugar_rot6d_from_rotmat_np(R: np.ndarray) -> np.ndarray:
     """Match `sugar_rot6d_from_mat` / `quat_to_6d_rotation_col`: `[r00, r01, r10, r11, r20, r21]`."""
     return np.array([R[0, 0], R[0, 1], R[1, 0], R[1, 1], R[2, 0], R[2, 1]], dtype=np.float64)
@@ -418,7 +432,7 @@ class G1NumpyKinematics:
             else np.asarray(box_center_from_palm_mid, dtype=np.float64).reshape(3)
         )
         self.sdk_name_to_idx = {n: i for i, n in enumerate(G1_29DOF_SDK_JOINT_NAMES)}
-        self._nodes: list[tuple[str | None, str, int | None, np.ndarray, np.ndarray, np.ndarray]] = []
+        self._nodes: list[tuple[str | None, str, int | None, int, np.ndarray, np.ndarray, np.ndarray]] = []
         self.joint_lower_sdk = np.zeros(29, dtype=np.float64)
         self.joint_upper_sdk = np.zeros(29, dtype=np.float64)
 
@@ -430,21 +444,52 @@ class G1NumpyKinematics:
             pos_np = np.zeros(3, dtype=np.float64) if parent is None else np.asarray(pos_xyz, dtype=np.float64)
             rot_np = np.eye(3, dtype=np.float64) if parent is None else quat_to_rotmat_np(np.asarray(quat_wxyz, dtype=np.float64))
             ax_np = np.asarray(axis_xyz, dtype=np.float64)
-            self._nodes.append((parent, link, j_idx, pos_np, rot_np, ax_np))
+            ax_code = -1
+            if j_idx is not None:
+                if ax_np[0] == 1.0 and ax_np[1] == 0.0 and ax_np[2] == 0.0:
+                    ax_code = 0
+                elif ax_np[0] == 0.0 and ax_np[1] == 1.0 and ax_np[2] == 0.0:
+                    ax_code = 1
+                elif ax_np[0] == 0.0 and ax_np[1] == 0.0 and ax_np[2] == 1.0:
+                    ax_code = 2
+            self._nodes.append((parent, link, j_idx, ax_code, pos_np, rot_np, ax_np))
 
     def forward_kinematics_in_pelvis(self, q_sdk: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Compute `(pos_in_pelvis, rot_in_pelvis)` for every link given 29-DoF `q_sdk`."""
         q = np.asarray(q_sdk, dtype=np.float64).reshape(29)
+        cos_q = np.cos(q)
+        sin_q = np.sin(q)
         pos_map: dict[str, np.ndarray] = {}
         rot_map: dict[str, np.ndarray] = {}
-        for parent, link, j_idx, p_off, R_off, axis in self._nodes:
+        for parent, link, j_idx, ax_code, p_off, R_off, axis in self._nodes:
             if parent is None:
                 pos_map[link] = np.zeros(3, dtype=np.float64)
                 rot_map[link] = np.eye(3, dtype=np.float64)
                 continue
             p_par = pos_map[parent]
             R_par = rot_map[parent]
-            R_j = R_off @ axis_angle_to_rotmat_np(axis, float(q[j_idx])) if j_idx is not None else R_off
+            if j_idx is None:
+                R_j = R_off
+            elif ax_code == 0:
+                c, s = float(cos_q[j_idx]), float(sin_q[j_idx])
+                R_j = np.empty((3, 3), dtype=np.float64)
+                R_j[:, 0] = R_off[:, 0]
+                R_j[:, 1] = c * R_off[:, 1] + s * R_off[:, 2]
+                R_j[:, 2] = -s * R_off[:, 1] + c * R_off[:, 2]
+            elif ax_code == 1:
+                c, s = float(cos_q[j_idx]), float(sin_q[j_idx])
+                R_j = np.empty((3, 3), dtype=np.float64)
+                R_j[:, 0] = c * R_off[:, 0] - s * R_off[:, 2]
+                R_j[:, 1] = R_off[:, 1]
+                R_j[:, 2] = s * R_off[:, 0] + c * R_off[:, 2]
+            elif ax_code == 2:
+                c, s = float(cos_q[j_idx]), float(sin_q[j_idx])
+                R_j = np.empty((3, 3), dtype=np.float64)
+                R_j[:, 0] = c * R_off[:, 0] + s * R_off[:, 1]
+                R_j[:, 1] = -s * R_off[:, 0] + c * R_off[:, 1]
+                R_j[:, 2] = R_off[:, 2]
+            else:
+                R_j = R_off @ axis_angle_to_rotmat_np(axis, float(q[j_idx]))
             pos_map[link] = p_par + R_par @ p_off
             rot_map[link] = R_par @ R_j
         return pos_map, rot_map

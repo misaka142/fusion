@@ -20,8 +20,21 @@ ROOT = Path(__file__).resolve().parents[2]
 LOGS = ROOT / "sim2real/logs/real"
 EXPORT = ROOT / "sim2real/exports/v6.0_onboard"
 YOLO = EXPORT.parent / "yoloe-11s-seg.onnx"
+YOLO_ENGINE = EXPORT.parent / "yoloe-11s-seg_trt85_fp16.engine"
+LOCAL_CALIB = ROOT / "sim2real/configs/local_calib_override.yaml"
+MAX_HANDOFF_DEG = 25.0
+MAX_COMPUTE_P99_MS = 5.0
+MAX_WORKER_MS = 80.0
+MAX_PERIOD_MS = 35.0
 LEVELS = {"hanging": ("1_hanging", 300), "stand": ("2_stand", 500),
           "stand-vision": ("3_stand_vision", 500), "carry": ("4_autonomous", 1500)}
+
+
+def resolve_yolo_model() -> Path:
+    """Prefer an on-board compiled TensorRT 8.5 FP16 `.engine` (~19 ms) when present, else `.onnx`."""
+    if YOLO_ENGINE.is_file() and YOLO_ENGINE.stat().st_size > 0:
+        return YOLO_ENGINE
+    return YOLO
 
 
 def finite(value):
@@ -43,6 +56,9 @@ def parse(argv):
         p = sub.add_parser(name, help=text, allow_abbrev=False)
         if name in LEVELS or name in ("ground", "vision"):
             p.add_argument("--net_if", default=os.getenv("G1_IFACE"))
+        if name == "ground":
+            p.add_argument("--write_local_calib", action="store_true",
+                           help="Write recommended D435i RPY calibration to local_calib_override.yaml")
         if name in ("vision", "stand-vision", "carry"):
             p.add_argument("--pickup_xy", nargs=2, type=finite, metavar=("X", "Y"))
         if name in LEVELS:
@@ -68,11 +84,14 @@ def controller(args, log):
         return ["--dry_run", "--level", "1_hanging", "--max_steps", "200", "--log_out", str(log)]
     cmd = ["--net_if", args.net_if]
     if stage in ("vision", "stand-vision", "carry"):
-        cmd += ["--yoloe", str(YOLO)]
+        cmd += ["--yoloe", str(resolve_yolo_model())]
         if args.pickup_xy is not None:
             cmd += ["--pickup_xy", *map(str, args.pickup_xy)]
     if stage in ("ground", "vision"):
-        return cmd + ["--check_box" if stage == "vision" else "--check_ground_calib"]
+        extra = ["--check_box"] if stage == "vision" else ["--check_ground_calib"]
+        if stage == "ground" and getattr(args, "write_local_calib", False):
+            extra.append("--write_local_calib")
+        return cmd + extra
     level, steps = LEVELS[stage]
     cmd += ["--level", level, "--max_steps", str(steps), "--log_out", str(log)]
     if stage == "carry":
@@ -110,18 +129,33 @@ def summary(path, stage):
         jump = np.degrees(abs(z["q_cmd"][i] - z["q_cmd"][i - 1])) if i else None
         fault = str(z["fault_reason"])
         latched = bool(z["task_latched"])
+        ticks = len(z["t"])
+        handoff_deg = float(jump.max()) if i else None
+        worst_period = float(1000 * np.max(np.diff(z["t"]))) if ticks > 1 else None
+        compute_p99 = float(np.percentile(z["loop_dt_ms"], 99)) if len(z["loop_dt_ms"]) else math.inf
+        max_worker = float(max(z["planner_worker_ms"], default=0.0))
+        expected_ticks_ok = True
+        if "expected_steps" in z and stage not in ("carry", "dry-carry"):
+            expected_ticks_ok = ticks >= int(z["expected_steps"])
+        timing_ok = (
+            compute_p99 < MAX_COMPUTE_P99_MS
+            and max_worker < MAX_WORKER_MS
+            and (worst_period is None or (0.0 < worst_period < MAX_PERIOD_MS))
+        )
+        handoff_ok = handoff_deg is not None and handoff_deg <= MAX_HANDOFF_DEG
         ok = (i > 0 and not fault and not int(z["write_failures"]) and int(z["damping_writes"]) > 0
-              and np.isfinite(z["q_cmd"]).all() and (stage != "carry" or latched))
+              and np.isfinite(z["q_cmd"]).all() and (stage != "carry" or latched)
+              and expected_ticks_ok and timing_ok and handoff_ok)
         if stage in ("hanging", "dry-hanging"):
             ok = (ok and np.all(z["fsm_state"][active] == "HANGING_HOLD")
                   and np.allclose(z["q_cmd"][active], z["q_cmd"][i], atol=1e-6))
-        return dict(stage=stage, passed=bool(ok), ticks=len(z["t"]), fault_reason=fault, task_latched=latched,
+        return dict(stage=stage, passed=bool(ok), ticks=ticks, fault_reason=fault, task_latched=latched,
                     write_failures=int(z["write_failures"]), damping_writes=int(z["damping_writes"]),
-                    handoff_max_deg=float(jump.max()) if i else None,
+                    handoff_max_deg=handoff_deg,
                     handoff_joint_sdk=int(jump.argmax()) if i else None,
-                    worst_period_ms=float(1000 * np.max(np.diff(z["t"]))) if len(z["t"]) > 1 else None,
-                    compute_p99_ms=float(np.percentile(z["loop_dt_ms"], 99)),
-                    max_worker_ms=float(max(z["planner_worker_ms"], default=0.0)))
+                    worst_period_ms=worst_period,
+                    compute_p99_ms=compute_p99,
+                    max_worker_ms=max_worker)
 
 
 def write_report(directory, data):
@@ -131,13 +165,17 @@ def write_report(directory, data):
 
 
 def fingerprint():
-    """Tie an offline pass to the board, source, config and inference files."""
+    """Tie an offline pass to the board, source, config, optional local calibration and inference files."""
     h = hashlib.sha256()
     files = [Path("/etc/machine-id"), ROOT / "run_real.sh", ROOT / "sim2real/configs/g1edu_u2_v6_onboard.yaml", YOLO,
              *sorted(Path(__file__).resolve().parent.glob("*.py")), EXPORT / "tracker_510d.onnx",
              EXPORT / "generator_obs_encoder.onnx", EXPORT / "generator_denoiser_step.onnx",
              EXPORT / "tracker_meta.json", EXPORT / "generator_norm_cfg.npz",
              *(EXPORT / name for name in GENERATOR_TRT_ENGINES)]
+    if YOLO_ENGINE.is_file():
+        files.append(YOLO_ENGINE)
+    if LOCAL_CALIB.is_file():
+        files.append(LOCAL_CALIB)
     for path in files:
         h.update(path.name.encode())
         with path.open("rb") as src:
@@ -155,7 +193,7 @@ def run_controller(args, output):
         if os.environ.get("ROS_DOMAIN_ID", "0") != "0":
             raise SystemExit("Use a separate non-ROS terminal for Unitree")
         socket.if_nametoindex(args.net_if)
-        if "--yoloe" in cmd and not YOLO.is_file():
+        if "--yoloe" in cmd and not resolve_yolo_model().is_file():
             raise SystemExit(f"Missing {YOLO}")
     print("Stage:", stage, "Arguments:", cmd)
     if stage in LEVELS:

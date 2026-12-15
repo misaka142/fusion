@@ -32,6 +32,8 @@ from scipy.spatial.distance import cdist
 from .kinematics_np import (
     LIVOX_MID360_EXT_T_IMU,
     OnboardKinematicsState,
+    R_LINK_FROM_OPTICAL,
+    T_TORSO_D435_LINK,
     T_TORSO_MID360_LINK,
     T_TORSO_MID360_RAW_INVERTED,
     build_d435_optical_to_torso,
@@ -40,6 +42,7 @@ from .kinematics_np import (
     make_se3,
     quat_to_rotmat_np,
     rotmat_to_quat_np,
+    rotmat_to_rpy_np,
     rpy_to_rotmat_np,
     subtract_frame_transforms_np,
     sugar_rot6d_from_rotmat_np,
@@ -122,6 +125,8 @@ class GroundCalibrationReport:
     tilt_error_deg: float
     suggested_delta_roll_rad: float
     suggested_delta_pitch_rad: float
+    tilt_corrected_height_error_m: float = 0.0
+    recommended_calib_delta_rpy_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 def calibrate_d435_from_ground_plane(
@@ -135,7 +140,7 @@ def calibrate_d435_from_ground_plane(
     seed: int = 42,
 ) -> GroundCalibrationReport:
     """Compare RANSAC ground plane from raw depth against 500Hz `pelvis IMU + leg/waist FK` floor prediction."""
-    T_t_opt = build_d435_optical_to_torso() if T_torso_from_opt is None else T_torso_from_opt
+    T_t_opt = build_d435_optical_to_torso() if T_torso_from_opt is None else np.asarray(T_torso_from_opt, dtype=np.float64)
     pts_opt = deproject_depth_to_optical_points(depth_m, intr, stride=3, min_depth_m=0.35, max_depth_m=2.20)
     if pts_opt.shape[0] < 100:
         return GroundCalibrationReport(False, 0, 0.0, kin.z_floor_in_g_torso, 0.0, 999.0, 0.0, 0.0)
@@ -183,9 +188,49 @@ def calibrate_d435_from_ground_plane(
     tilt_err_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(normal[2])))))
     meas_z = float(centroid[2])
     h_err = meas_z - kin.z_floor_in_g_torso
-    # Small-angle residual tilt in gravity-aligned torso frame: normal ~ [-d_pitch, d_roll, 1]
-    d_pitch = float(math.atan2(normal[0], normal[2]))
-    d_roll = float(-math.atan2(normal[1], normal[2]))
+
+    # Exact closed-form solution in the 47.6-deg pitched `d435_link` frame (`T_TORSO_D435_LINK @ T_calib`):
+    # Solve `R_g_torso @ R_torso_link @ Rz(cur_yaw) @ Ry(new_pitch) @ Rx(new_roll) @ R_link_opt @ n_opt == [0, 0, 1]`
+    # while holding `cur_yaw` fixed (unobservable from a horizontal plane).
+    R_torso_link = T_TORSO_D435_LINK[:3, :3]
+    R_calib_cur = R_torso_link.T @ T_t_opt[:3, :3] @ R_LINK_FROM_OPTICAL.T
+    cur_roll, cur_pitch, cur_yaw = rotmat_to_rpy_np(R_calib_cur)
+
+    n_opt = (kin.R_g_torso @ T_t_opt[:3, :3]).T @ normal
+    v = R_LINK_FROM_OPTICAL @ n_opt
+    v_norm = float(np.linalg.norm(v))
+    if v_norm > 1e-9:
+        v = v / v_norm
+    R_prefix = kin.R_g_torso @ R_torso_link @ rpy_to_rotmat_np(0.0, 0.0, cur_yaw)
+    u = R_prefix.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    rho = math.hypot(float(v[1]), float(v[2]))
+    if rho > 1e-9:
+        uy = max(-rho, min(rho, float(u[1])))
+        wz_pos = math.sqrt(max(0.0, rho * rho - uy * uy))
+        new_roll = math.atan2(wz_pos, uy) - math.atan2(float(v[2]), float(v[1]))
+        new_roll = math.atan2(math.sin(new_roll), math.cos(new_roll))
+    else:
+        new_roll = cur_roll
+    cr, sr = math.cos(new_roll), math.sin(new_roll)
+    wx = float(v[0])
+    wz = float(v[1]) * sr + float(v[2]) * cr
+    new_pitch = math.atan2(wz * float(u[0]) - wx * float(u[2]), float(u[0]) * wx + float(u[2]) * wz)
+
+    d_roll = math.atan2(math.sin(new_roll - cur_roll), math.cos(new_roll - cur_roll))
+    d_pitch = math.atan2(math.sin(new_pitch - cur_pitch), math.cos(new_pitch - cur_pitch))
+
+    # Reproject the same inliers with tilt removed so lever-arm pitch no longer masquerades as height offset.
+    R_t_opt_fixed = R_torso_link @ rpy_to_rotmat_np(new_roll, new_pitch, cur_yaw) @ R_LINK_FROM_OPTICAL
+    inl_pts_opt = pts_opt[cand_mask][best_inliers]
+    fixed_z_gt = ((inl_pts_opt @ R_t_opt_fixed.T) + T_t_opt[:3, 3]) @ kin.R_g_torso[2]
+    corrected_h_err = float(np.mean(fixed_z_gt)) - kin.z_floor_in_g_torso
+    rec_deg = (
+        round(math.degrees(new_roll), 4),
+        round(math.degrees(new_pitch), 4),
+        round(math.degrees(cur_yaw), 4),
+    )
+
     return GroundCalibrationReport(
         valid=True,
         num_inliers=int(best_inliers.size),
@@ -193,8 +238,10 @@ def calibrate_d435_from_ground_plane(
         fk_floor_z_in_g_torso=kin.z_floor_in_g_torso,
         height_error_m=h_err,
         tilt_error_deg=tilt_err_deg,
-        suggested_delta_roll_rad=d_roll,
-        suggested_delta_pitch_rad=d_pitch,
+        suggested_delta_roll_rad=float(d_roll),
+        suggested_delta_pitch_rad=float(d_pitch),
+        tilt_corrected_height_error_m=corrected_h_err,
+        recommended_calib_delta_rpy_deg=rec_deg,
     )
 
 

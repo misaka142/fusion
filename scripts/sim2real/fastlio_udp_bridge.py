@@ -155,6 +155,11 @@ def _run_ros2_foxy_bridge(args: argparse.Namespace) -> None:
         ts = float(msg.header.stamp.sec) + 1e-9 * float(msg.header.stamp.nanosec)
         if not np.isfinite(ts) or ts <= 0.0:
             return  # No synthetic freshness for missing source stamps.
+        now_ros = float(node.get_clock().now().nanoseconds) * 1e-9
+        if args.max_odom_age_sec > 0.0 and now_ros > 1.0:
+            age = now_ros - ts
+            if args.max_odom_age_sec < age < 86400.0:
+                return  # Drop stale/backlog ROS odometry frames in the same clock domain.
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
         quat = np.array([q.w, q.x, q.y, q.z], dtype=np.float64)
@@ -183,6 +188,11 @@ def _run_ros1_noetic_bridge(args: argparse.Namespace) -> None:
         ts = float(msg.header.stamp.to_sec())
         if not np.isfinite(ts) or ts <= 0.0:
             return  # No synthetic freshness for missing source stamps.
+        now_ros = float(rospy.Time.now().to_sec())
+        if args.max_odom_age_sec > 0.0 and now_ros > 1.0:
+            age = now_ros - ts
+            if args.max_odom_age_sec < age < 86400.0:
+                return
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
         quat = np.array([q.w, q.x, q.y, q.z], dtype=np.float64)
@@ -203,6 +213,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--odom_topic", type=str, default="/Odometry")
     p.add_argument("--udp_host", type=str, default="127.0.0.1")
     p.add_argument("--udp_port", type=int, default=28510)
+    p.add_argument("--max_odom_age_sec", type=float, default=0.50,
+                   help="Reject upstream Odometry messages older than this threshold in ROS clock domain.")
     p.add_argument("--emit_fastlio_yaml", type=str, default=None, help="Write calibrated FAST-LIO2 Mid-360 YAML and exit.")
     p.add_argument("--check_inversion_npy", type=str, default=None, help="Verify upside-down Roll=180° from a saved `(N,3)` raw pointcloud `.npy`.")
     return p.parse_args()

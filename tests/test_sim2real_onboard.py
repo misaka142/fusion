@@ -325,11 +325,29 @@ def test_3_mid360_real_gravity_startup_calib_and_udp(tmp_dir: Path) -> None:
 
         tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
+            # 1) A stale queued datagram from an inactive sender MUST be drained and rejected!
+            stale_pkt = pack_lio_udp_packet(1.23, T_wlio_mid_init[:3, 3], rotmat_to_quat_np(T_wlio_mid_init[:3, :3]))
+            tx_sock.sendto(stale_pkt, ("127.0.0.1", port))
+            time.sleep(0.02)
+            stale_rejected = False
+            try:
+                wait_for_initial_lio_packet(rx_sock, timeout_sec=0.06)
+            except TimeoutError:
+                stale_rejected = True
+            assert stale_rejected, "Expected stale queued UDP packet to be drained and rejected!"
+
+            # 2) An active producer delivering a fresh packet after waiting begins MUST succeed!
             pkt = pack_lio_udp_packet(9.87, T_wlio_mid_init[:3, 3], rotmat_to_quat_np(T_wlio_mid_init[:3, :3]))
-            tx_sock.sendto(pkt, ("127.0.0.1", port))
+            def _send_live() -> None:
+                time.sleep(0.025)
+                tx_sock.sendto(pkt, ("127.0.0.1", port))
+
+            sender = threading.Thread(target=_send_live, daemon=True)
+            sender.start()
+            ts, T_rx = wait_for_initial_lio_packet(rx_sock, timeout_sec=0.5)
+            sender.join(timeout=1.0)
         finally:
             tx_sock.close()
-        ts, T_rx = wait_for_initial_lio_packet(rx_sock, timeout_sec=0.5)
         assert abs(ts - 9.87) < 1e-9 and np.allclose(T_rx, T_wlio_mid_init, atol=1e-6)
     finally:
         rx_sock.close()
@@ -519,9 +537,9 @@ def test_6_startup_ramp_freeze_async_phase_export_and_dry_run(tmp_dir: Path) -> 
         assert max_err < 2e-5, f"Generator NumPy parity error too high: {max_err}"
         script = Path(rep["trt85_build_script"]).read_bytes()
         assert b"\r" not in script
-        assert b"--fp16" not in script and script.count(b"--noTF32") == 2
-        assert b"generator_obs_encoder_fp32.engine" in script
-        assert b"generator_denoiser_step_fp32.engine" in script
+        assert script.count(b"--fp16") >= 2
+        assert b"generator_obs_encoder_trt85_fp16.engine" in script
+        assert b"generator_denoiser_step_trt85_fp16.engine" in script
         if rep["generator_onnx_exported"]:
             import onnx
             from onnx.reference import ReferenceEvaluator

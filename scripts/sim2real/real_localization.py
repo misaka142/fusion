@@ -20,14 +20,25 @@ def packet_report(received, stamps):
     dt, ds = np.diff(received), np.diff(stamps)
     if stamps[0] <= 0 or min(ds) <= 0 or min(dt) <= 0 or max(max(dt), max(ds)) >= 0.50:
         raise ValueError("Invalid odometry sequence or >=0.50 s gap")
+    rx_span = float(received[-1] - received[0])
+    src_span = float(stamps[-1] - stamps[0])
+    if abs(src_span - rx_span) >= 0.50:
+        raise ValueError("Odometry source/receive elapsed time drift >=0.50 s (queued burst or stalled replay)")
     return dict(packets=len(stamps), receive_hz=float(1/np.mean(dt)),
-                max_gap_s=float(max(dt)), max_source_gap_s=float(max(ds)))
+                max_gap_s=float(max(dt)), max_source_gap_s=float(max(ds)),
+                elapsed_drift_s=float(src_span - rx_span))
 
 
 def check_udp():
     received, stamps, positions = [], [], []
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 28510))
+        sock.setblocking(False)
+        for _ in range(4096):
+            try:
+                sock.recv(256)
+            except BlockingIOError:
+                break
         sock.settimeout(3.)
         while len(stamps) < 100:
             packet = unpack_lio_udp_packet(sock.recv(256))

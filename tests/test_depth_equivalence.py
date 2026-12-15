@@ -54,10 +54,16 @@ class DepthGeometry(unittest.TestCase):
 
     def test_diagonal_radius_rounding_matches_kdtree(self):
         rng = np.random.default_rng(333)
-        samples = rng.normal(size=(100, 3))
-        samples *= .055 / np.linalg.norm(samples, axis=1)[:, None]
-        for p in samples:
-            self.compare(np.array([np.zeros(3), p]))
+        directions = rng.normal(size=(100, 3))
+        directions /= np.linalg.norm(directions, axis=1)[:, None]
+        # Offset by 1e-12 relative (~4500 ULPs, 5.5e-14 m) across the 55 mm sphere so
+        # x86_64 non-fused multiply-add and ARM64 FMA (`fmadd` in SciPy cKDTree) agree deterministically.
+        for scale, expected_same in ((1.0 - 1e-12, True), (1.0 + 1e-12, False)):
+            for p in directions * (0.055 * scale):
+                pts = np.array([np.zeros(3), p])
+                self.compare(pts)
+                labels = depth._radius_labels(pts)
+                self.assertEqual(labels[0] == labels[1], expected_same)
 
     def test_preflight_rejects_fast_missing_or_nonfinite_detections(self):
         from scripts.sim2real import orin_check

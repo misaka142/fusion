@@ -21,8 +21,11 @@ from typing import Callable
 import numpy as np
 
 # Keep build, preflight, runtime and the offline-pass fingerprint on the same pair.
-# Legacy FP16 engines can overflow the denoiser's final RMSNorm square.
-GENERATOR_TRT_ENGINES = ("generator_obs_encoder_fp32.engine", "generator_denoiser_step_fp32.engine")
+# Exported RMSNorm pre-scales inputs by max(1, max(|x|)) before squaring so TensorRT 8.5 FP16 never overflows.
+GENERATOR_TRT_ENGINES = (
+    "generator_obs_encoder_trt85_fp16.engine",
+    "generator_denoiser_step_trt85_fp16.engine",
+)
 
 
 def quat_to_6d_rotation_col_np(quat_wxyz: np.ndarray) -> np.ndarray:

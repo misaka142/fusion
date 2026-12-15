@@ -115,6 +115,74 @@ class ControlFaults(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.validate_lowstate(Q, Q, quat, Q[:3])
 
+    def test_publisher_failure_never_releases_native_controller(self):
+        calls = []
+
+        class Switch:
+            def SetTimeout(self, _): pass
+            def Init(self): pass
+            def CheckMode(self): return (0, {"name": "ai"})
+            def ReleaseMode(self):
+                calls.append("released")
+                return (0, None)
+
+        class BadPublisher:
+            def __init__(self, *_): pass
+            def Init(self):
+                calls.append("pub_init_failed")
+                raise RuntimeError("dds_pub_error")
+
+        imports = {
+            "unitree_sdk2py.comm.motion_switcher.motion_switcher_client": SimpleNamespace(MotionSwitcherClient=Switch),
+            "unitree_sdk2py.core.channel": SimpleNamespace(ChannelPublisher=BadPublisher),
+            "unitree_sdk2py.idl.default": SimpleNamespace(unitree_hg_msg_dds__LowCmd_=lambda: SimpleNamespace(mode_pr=0)),
+            "unitree_sdk2py.idl.unitree_hg.msg.dds_": SimpleNamespace(LowCmd_=object),
+            "unitree_sdk2py.utils.crc": SimpleNamespace(CRC=lambda: SimpleNamespace(Crc=lambda _: 0)),
+        }
+        with patch.dict(sys.modules, imports):
+            bridge = app.UnitreeG1LowLevelBridge(network_interface="MOCK")
+            bridge._lowstate_connected = True
+            with self.assertRaisesRegex(RuntimeError, "dds_pub_error"):
+                bridge.activate_lowcmd(release_motion_switcher=True)
+            self.assertEqual(calls, ["pub_init_failed"])
+            self.assertFalse(bridge._lowcmd_active)
+
+    def test_post_release_failure_still_allows_damping_hold(self):
+        calls = []
+
+        class StuckSwitch:
+            def SetTimeout(self, _): pass
+            def Init(self): pass
+            def CheckMode(self): return (0, {"name": "ai"})
+            def ReleaseMode(self):
+                calls.append("released")
+                return (0, None)
+
+        class GoodPublisher:
+            def __init__(self, *_): pass
+            def Init(self): calls.append("pub_ready")
+            def Write(self, _): return True
+
+        def fake_cmd():
+            return SimpleNamespace(mode_pr=0, mode_machine=0, crc=0,
+                                   motor_cmd=[SimpleNamespace() for _ in range(29)])
+
+        imports = {
+            "unitree_sdk2py.comm.motion_switcher.motion_switcher_client": SimpleNamespace(MotionSwitcherClient=StuckSwitch),
+            "unitree_sdk2py.core.channel": SimpleNamespace(ChannelPublisher=GoodPublisher),
+            "unitree_sdk2py.idl.default": SimpleNamespace(unitree_hg_msg_dds__LowCmd_=fake_cmd),
+            "unitree_sdk2py.idl.unitree_hg.msg.dds_": SimpleNamespace(LowCmd_=object),
+            "unitree_sdk2py.utils.crc": SimpleNamespace(CRC=lambda: SimpleNamespace(Crc=lambda _: 0)),
+        }
+        with patch.dict(sys.modules, imports), patch.object(app.time, "sleep"):
+            bridge = app.UnitreeG1LowLevelBridge(network_interface="MOCK")
+            bridge._lowstate_connected = True
+            with self.assertRaisesRegex(RuntimeError, "still active after release"):
+                bridge.activate_lowcmd(release_motion_switcher=True)
+            self.assertEqual(calls, ["pub_ready", "released"])
+            self.assertTrue(bridge._lowcmd_active)
+            self.assertGreater(bridge.enter_damping_and_hold(0.01), 0)
+
 
 class InferenceFaults(unittest.TestCase):
     def test_cuda_context_released_on_error(self):
@@ -296,6 +364,76 @@ class SensorFaults(unittest.TestCase):
                 "ros__parameters"
             ]
             self.assertEqual(params["preprocess"]["blind"], 0.65)
+
+    def test_camera_slow_first_frame_and_domain_mismatch_diagnostics(self):
+        timeouts = []
+
+        class Frame:
+            def __init__(self, n, dom): self.n, self.dom = n, dom
+            def get_frame_number(self): return self.n
+            def get_frame_timestamp_domain(self): return self.dom
+            def get_timestamp(self): return self.n * 33.0
+            def get_data(self): return np.ones((240, 424), dtype=np.uint16)
+
+        def make_rs(mode):
+            class Pipe:
+                def __init__(self): self.n = 0
+                def start(self, _):
+                    intr = SimpleNamespace(width=424, height=240, fx=212., fy=212., ppx=211., ppy=119.)
+                    return SimpleNamespace(
+                        get_device=lambda: SimpleNamespace(first_depth_sensor=lambda: SimpleNamespace(get_depth_scale=lambda: 0.001)),
+                        get_stream=lambda _: SimpleNamespace(as_video_stream_profile=lambda: SimpleNamespace(get_intrinsics=lambda: intr)),
+                    )
+                def wait_for_frames(self, timeout_ms):
+                    self.n += 1
+                    timeouts.append(timeout_ms)
+                    if mode == "slow_ok" and self.n == 1 and timeout_ms < 650:
+                        raise RuntimeError("Frame didn't arrive within 200")
+                    app.time.sleep(0.005)
+                    c_dom = "system_time" if mode == "cross_domain" else "global_time"
+                    return SimpleNamespace(
+                        get_depth_frame=lambda: Frame(self.n, "global_time"),
+                        get_color_frame=lambda: Frame(self.n, c_dom),
+                    )
+                def stop(self): pass
+            return SimpleNamespace(
+                pipeline=Pipe,
+                config=lambda: SimpleNamespace(enable_stream=lambda *_: None),
+                stream=SimpleNamespace(depth=1, color=2),
+                format=SimpleNamespace(z16=1, rgb8=2),
+                align=lambda _: SimpleNamespace(process=lambda f: f),
+            )
+
+        with patch.dict(sys.modules, {"pyrealsense2": make_rs("slow_ok")}):
+            cam = app.RealSenseDepthThread(carton_masks=lambda _: [], startup_frame_timeout_ms=2500, steady_frame_timeout_ms=200)
+            try:
+                cam.start()
+                app.time.sleep(0.02)
+            finally:
+                cam.stop()
+            self.assertEqual(timeouts[0], 2500)
+            self.assertIn(200, timeouts[1:])
+
+        with patch.dict(sys.modules, {"pyrealsense2": make_rs("cross_domain")}):
+            cam2 = app.RealSenseDepthThread(carton_masks=lambda _: [], ready_wait_timeout_sec=0.20)
+            with self.assertRaisesRegex(RuntimeError, "RGB-D timestamp domain mismatch.*videohub_pc4"):
+                cam2.start()
+
+    def test_ground_calibration_closed_form_eliminates_tilt_and_lever_height(self):
+        from scripts.sim2real import depth_box_perception as dp
+        from scripts.sim2real.kinematics_np import build_d435_optical_to_torso
+        intr = dp.DepthIntrinsics.from_fovy()
+        kin = SimpleNamespace(R_g_torso=np.eye(3), z_floor_in_g_torso=-0.8086)
+        truth = build_d435_optical_to_torso((np.radians(-1.0), np.radians(2.75), 0.0))
+        v, u = np.mgrid[0:intr.height, 0:intr.width]
+        rays = np.stack(((u - intr.cx) / intr.fx, (v - intr.cy) / intr.fy, np.ones_like(u)), axis=2)
+        depth = ((kin.z_floor_in_g_torso + 0.018) - truth[2, 3]) / (rays @ truth[2, :3])
+        rep = dp.calibrate_d435_from_ground_plane(depth, intr, kin, build_d435_optical_to_torso())
+        self.assertTrue(rep.valid)
+        self.assertAlmostEqual(rep.tilt_corrected_height_error_m, 0.018, places=4)
+        fixed_pose = build_d435_optical_to_torso(tuple(np.radians(v) for v in rep.recommended_calib_delta_rpy_deg))
+        after = dp.calibrate_d435_from_ground_plane(depth, intr, kin, fixed_pose)
+        self.assertLess(after.tilt_error_deg, 1e-3)
 
 
 class PlannerTests(unittest.TestCase):

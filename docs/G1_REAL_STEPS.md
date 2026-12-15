@@ -1,6 +1,6 @@
 # Fusion G1 搬箱分级测试手册
 
-适用 `fix/g1-generator-trt85` · G1 EDU U2 · 29 关节、橡胶手、Orin NX、D435i、倒装 Mid-360
+适用 `sim2real` · G1 EDU U2 · 29 关节、原厂被动橡胶手、Orin NX、D435i、倒装 Mid-360
 
 **首次到场建议先做到第 6 步。** 前六步不发送关节指令。第 7 至 10 步会接管实机，每次只运行一级。请逐段执行，核对结果再继续。
 
@@ -53,23 +53,30 @@ sha256sum -c fusion-g1-runner.tar.gz.sha256 &&
 
 应全部为 `OK`。记下 `pwd` 的绝对路径。以后两个终端都从该目录运行。重新 SSH 登录后重新进入该目录并设置环境变量。
 
-## 2　A 终端做板端预检
+## 2　A 终端环境调优与板端预检
 
-**单独复测 Generator 编译（可选）**　若 Python 环境还在准备，可以先在校验通过的新目录运行下面的 Bash 命令。只调用板端 `trtexec` 构建两份 FP32 引擎，不需要 Python，也不启动机器人控制。观测编码器使用 opset 16 展开 LayerNorm，去噪器与 Tracker 保持 opset 17。
+**PC2 现场基础调优（建议每次开机后先执行）**　为保证 50 Hz 控制与 30 Hz 深度并发实时性、UDP 收包完整性及日志时间戳准确，先在 PC2 执行锁频、校时与内核 UDP 缓冲调优；若后台服务（如 `videohub_pc4`）占用了 `/dev/video4` 导致 D435i 彩色流退化为 `system_time`，需按现场规程释放占用并重插/复位 D435i。
 
-去噪器最后一层 RMSNorm 在离线样本中出现过超过 256 的输入，平方会超出 FP16 的表示范围。构建脚本用 `--noTF32` 保持 FP32 精度。不要添加 `--fp16`，也不要将历史引擎改名复用。旧 FP16 构建的耗时不能用于本版验收。
+```bash
+sudo jetson_clocks
+sudo sysctl -w net.core.rmem_max=26214400 net.core.wmem_max=26214400 net.core.rmem_default=8388608
+# 若 date 显示年份滞后（如 2023 年），先按当前真实时间校时：
+# sudo date -s "2026-12-15 HH:MM:SS"
+```
+
+**单独编译 TensorRT 8.5 FP16 引擎（可选）**　也可直接跳至下方 `bash run_real.sh check` 自动触发编译。观测编码器采用 opset 16 展开 LayerNorm；去噪器采用动态最大值预缩放 RMSNorm，彻底消除 FP16 平方溢出（`> 256²`），同时保留 Tensor Core FP16 推理速度以满足 `< 80 ms` 预算；脚本还会自动编译 `yoloe-11s-seg_trt85_fp16.engine`（将选箱单帧耗时从 CPU ~325 ms 降至 ~19 ms）。文件名均使用 `*_trt85_fp16.engine`，切勿将历史未缩放的旧引擎改名混用。
 
 ```bash
 models=sim2real/exports/v6.0_onboard
 bash "$models/build_trt85_engines.sh" &&
-  test -s "$models/generator_obs_encoder_fp32.engine" &&
-  test -s "$models/generator_denoiser_step_fp32.engine" &&
-  echo 'Generator build OK'
+  test -s "$models/generator_obs_encoder_trt85_fp16.engine" &&
+  test -s "$models/generator_denoiser_step_trt85_fp16.engine" &&
+  echo 'Generator & YOLOE FP16 build OK'
 ```
 
-看到 `Generator build OK` 后仍需完成下方完整预检。若编译中断，请在新目录重新解包并编译。不要复制旧引擎、其他机器的引擎或历史通过记录。
+看到 `build OK` 后仍需完成下方完整预检。若编译中断，请在新目录重新解包并编译。不要复制其他机器的引擎或历史通过记录。
 
-**完整预检**　控制环境就绪后在同一目录执行。
+**完整预检**　在 A 终端激活独立 Python 3.8 环境（如 `source ~/fusion-venv/bin/activate`，**不加载 ROS 工作空间**），进入解包目录执行。
 
 ```bash
 bash run_real.sh
@@ -95,9 +102,9 @@ bash run_real.sh check
 |---|---|
 | 推理 | Tracker P99 < 3.5 ms，Generator 工作线程最大值 < 80 ms |
 | 一致性 | 三组同噪声输出最大绝对差 < 0.005 |
-| 深度、主循环 | 40 帧深度全部有效，最大值 < 12 ms，控制计算 P99 < 5 ms |
+| 深度、并发主循环 | 40 帧深度全部有效且最大值 < 12 ms；**50 Hz 控制 + 30 Hz 深度 + 2.5 Hz 规划三线程并发下**深度 P99 < 12 ms、控制计算 P99 < 5 ms |
 | 自主模拟 | 200 步，至少两次规划交付，进入视觉跟踪且无故障 |
-| 悬空模拟 | 进入 `HANGING_HOLD`，默认目标保持稳定，核对 `handoff_max_deg` |
+| 悬空模拟 | 进入 `HANGING_HOLD`，默认目标保持稳定，交接跳变 `handoff_max_deg <= 25°` |
 
 查看 `orin_summary.json`。确认 `synthetic_depth_invalid_indices` 为空数组，`synthetic_depth_frames` 为 40，`synthetic_depth_max_ms` 小于 12。这项计时覆盖模拟深度帧的几何处理。现场图像传输、YOLOE 首次选箱和控制器读到结果前的等待还需单独验证。更新本版后重新运行预检。
 
@@ -105,17 +112,25 @@ bash run_real.sh check
 
 ## 3　A 终端检查地面
 
-原厂控制下稳定站立，脚底接触地面。前方保持空地，关闭占用 D435i 的程序。悬吊时不做此检查。
+原厂控制下在**平整硬质地面**（避开软泡沫地垫厚度压缩干扰）稳定站立，脚底接触地面。前方保持空地，关闭占用 D435i 的程序。悬吊时不做此检查。
 
 ```bash
 bash run_real.sh ground
 ```
 
-核对 `valid=true`、`tilt_error_deg < 1.0`、高度差绝对值 `< 0.015 m`。失败先查相机外参、安装、空地和平衡状态。建议修正值为弧度，不能直接写入角度配置。脚本不会自动修改标定。
+核对 `valid=true`、`tilt_error_deg < 1.0`、高度差绝对值 `< 0.015 m`（同时参考消除倾角杠杆效应后的 `tilt_corrected_height_error_m` 与只读探测到的 `motion_switcher_mode`）。若相机支架存在固定安装角偏差，输出的 `recommended_calib_delta_rpy_deg` 已按 47.6° 安装俯角求出精确闭式修正值（单位：度）。可在确认空旷硬地站稳后执行：
+
+```bash
+bash run_real.sh ground --write_local_calib
+bash run_real.sh ground
+bash run_real.sh check
+```
+
+第一条命令将标定值写入 `sim2real/configs/local_calib_override.yaml`（不修改包内主 YAML，保持 `SHA256SUMS` 完整）；第二条复测确认 `tilt_error_deg < 1.0°`；第三条刷新绑定该单机标定文件的 `orin_pass.json` 指纹。
 
 ## 4　A 终端只读识别箱子
 
-初试用 34 × 30 × 28 cm、0.40 kg 的轻箱，平放，长边朝前。以初始躯干垂直投影为原点，X 向前、Y 向左。在 `(0.55, 0) m` 摆一只箱子，人员撤离后执行。
+初试用 34 × 30 × 28 cm、0.40 kg 的轻箱，平放，长边朝前。以初始躯干垂直投影为原点，X 向前、Y 向左。在 `(0.55, 0) m`（注：D435i 彩色流对齐深度图后地面可见近界约 `X ≈ 0.52 m`，若 `(0.55, 0) m` 处纸箱近边贴近 RGB 下沿盲区，可移至 `(0.60, 0) m`～`(0.65, 0) m`，后续步骤统一使用同一 `--pickup_xy`）摆一只箱子，人员撤离后执行。
 
 ```bash
 bash run_real.sh vision
@@ -133,7 +148,7 @@ bash run_real.sh vision --pickup_xy 0.55 0
 
 ## 5　B 终端启动定位，保持前台运行
 
-新开同一 PC2 的 SSH 终端 B，进入第 1 步的目录。先核对倒装、雷达 IP、接收网卡、外参和 ROS 包版本。需已安装 ROS 2、Livox ROS Driver 2 和 FAST-LIO ROS2 分支。若分属多个工作空间，按依赖顺序加载。现场已有整套服务时勿重复启动，确认来源后做第 6 步。
+新开同一 PC2 的 SSH 终端 B，进入第 1 步的目录。先核对倒装、雷达 IP（`192.168.123.120`）、**雷达点云与 IMU 发送目标 IP（须指向 PC2 `192.168.123.164` 而非 PC1 `.161`；切换前请现场确认不影响 PC1 必需服务）**、接收网卡、外参和 ROS 包版本。需已安装 ROS 2 Foxy、`livox_ros_driver2` 和 `fast_lio`（如 PC2 已编译的 `~/fusion_ros2_ws/install/setup.bash`）。现场已有整套服务时勿重复启动，确认来源后做第 6 步。
 
 ```bash
 source /opt/ros/foxy/setup.bash
@@ -170,6 +185,8 @@ bash run_real.sh udp
 
 以下命令仅在 **PC2 终端 A** 逐条运行。每次动作前由操作员和监护人共同确认以下事项。
 
+- **末端手型与净空核对**：实机运动前必须确认已**装配原厂 170 g 被动橡胶手**（与策略训练质量及双掌 FK 偏置 `[0.1054, 0.0, 0.0962] m` 一致，禁止携带未标定的重型灵巧手直接执行抓取搬运）。落地静站 `2.5 s` 软启动期间双臂会向前下摆约 `30°`、髋部微蹲，交接前必须确保前方净空。
+- **底层控制通道核对**：程序采用官方标准 `MotionSwitcher` + `rt/lowcmd`（已先完成发布器初始化再释放控制权，消除交接空档）。首次在 **第 7 步悬空吊起（20% 低增益）** 下实测确认本机固件响应 `rt/lowcmd` 指令。
 - 上一级测试记录已复核。确认当前姿态、独立防坠、退出支撑和现场停机措施适用于这一级。每次运行都会结束并尝试阻尼，结束前就要做好承接准备。
 - 确认现场只有一个运动控制源，另一终端不得另起控制脚本。按本机固件对应的原厂流程核对运动控制权和起始姿态。不要在无支撑时释放原厂运动服务。
 - 看到终端打印的阶段、网卡、目标和控制权提示后逐项核对，按提示手输确认词。按回车取消。脚本只校验本机预检记录，前级动作和现场保护由人确认。

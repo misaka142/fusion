@@ -63,6 +63,7 @@ from scripts.sim2real.yoloe_pickup import CartonMasks  # noqa: E402
 
 
 DEFAULT_CONFIG_YAML = _FUSION_ROOT / "sim2real" / "configs" / "g1edu_u2_v6_onboard.yaml"
+LOCAL_CALIB_OVERRIDE_YAML = _FUSION_ROOT / "sim2real" / "configs" / "local_calib_override.yaml"
 
 
 def load_onboard_yaml_config(config_path: str | Path) -> dict[str, Any]:
@@ -129,16 +130,36 @@ def read_new_lio(sock: socket.socket, last_stamp: float) -> tuple[float, np.ndar
     return latest
 
 
-def wait_for_initial_lio_packet(lio_sock: socket.socket, timeout_sec: float = 3.0) -> tuple[float, np.ndarray]:
-    """Block during `PREFLIGHT_WAIT` until the first valid `FAST-LIO2` UDP pose packet arrives."""
+def drain_lio_socket(sock: socket.socket) -> float:
+    """Discard queued UDP datagrams so startup never accepts stale preflight backlog."""
+    last_stamp = -math.inf
+    for _ in range(4096):
+        try:
+            raw, _ = sock.recvfrom(256)
+        except BlockingIOError:
+            break
+        packet = unpack_lio_udp_packet(raw)
+        if packet is not None and packet[0] > last_stamp:
+            last_stamp = packet[0]
+    return last_stamp
+
+
+def wait_for_initial_lio_packet(
+    lio_sock: socket.socket,
+    timeout_sec: float = 3.0,
+    *,
+    drain_queued: bool = True,
+) -> tuple[float, np.ndarray]:
+    """Block during `PREFLIGHT_WAIT` until a fresh live `FAST-LIO2` UDP pose packet arrives."""
+    min_stamp = drain_lio_socket(lio_sock) if drain_queued else -math.inf
     deadline = time.monotonic() + max(0.02, float(timeout_sec))
     while time.monotonic() < deadline:
-        latest = read_new_lio(lio_sock, -math.inf)
+        latest = read_new_lio(lio_sock, min_stamp)
         if latest is not None:
             return latest
         time.sleep(0.01)
     raise TimeoutError(
-        f"PREFLIGHT BLOCK: No `FAST-LIO2` UDP packet received within {timeout_sec:.1f}s! "
+        f"PREFLIGHT BLOCK: No fresh `FAST-LIO2` UDP packet received within {timeout_sec:.1f}s! "
         "Launch `FAST-LIO2` + `fastlio_udp_bridge.py` (with `ROS_DOMAIN_ID=42`) before starting Level 4."
     )
 
@@ -160,10 +181,16 @@ class RealSenseDepthThread:
         carton_masks: CartonMasks | None = None,
         pickup_xy: np.ndarray | None = None,
         box_spec: dict | None = None,
+        startup_frame_timeout_ms: int = 2500,
+        steady_frame_timeout_ms: int = 200,
+        ready_wait_timeout_sec: float = 4.0,
     ) -> None:
         self.width = int(width)
         self.height = int(height)
         self.fps = int(fps)
+        self.startup_frame_timeout_ms = max(200, int(startup_frame_timeout_ms))
+        self.steady_frame_timeout_ms = max(50, int(steady_frame_timeout_ms))
+        self.ready_wait_timeout_sec = max(0.2, float(ready_wait_timeout_sec))
         self.intr = DepthIntrinsics.from_fovy(self.width, self.height, fovy_deg=float(fovy_deg))
         self.lens_offset_in_link = (0.0, 0.0, 0.0)
         self.box_estimator = box_estimator
@@ -180,9 +207,15 @@ class RealSenseDepthThread:
         self._latest_det: BoxDetectionResult | None = None
         self._latest_det_ms: float = 0.0
         self.error = ""
+        self._raw_depth_frames: int = 0
+        self._sync_missing_color: int = 0
+        self._sync_domain_mismatch: int = 0
+        self._sync_time_skew: int = 0
+        self._last_domains: tuple[str, str] = ("", "")
         self._latest_seq: int = 0
         self.last_capture_sec = -math.inf
         self._frame_ready = threading.Event()
+        self._worker_done = threading.Event()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -291,13 +324,17 @@ class RealSenseDepthThread:
 
         def _loop() -> None:
             last_depth = last_color = -1
+            has_raw_frame = False
             try:
                 while not self._stop_evt.is_set():
-                    frames = pipe.wait_for_frames(timeout_ms=200)
+                    wait_ms = self.steady_frame_timeout_ms if has_raw_frame else self.startup_frame_timeout_ms
+                    frames = pipe.wait_for_frames(timeout_ms=wait_ms)
                     received = time.monotonic()
                     d_frame = frames.get_depth_frame()
                     if not d_frame:
                         continue
+                    has_raw_frame = True
+                    self._raw_depth_frames += 1
                     rgb = None
                     if self.carton_masks is not None:
                         if d_frame.get_frame_number() <= last_depth:
@@ -305,9 +342,17 @@ class RealSenseDepthThread:
                         last_depth = d_frame.get_frame_number()
                         if not self._acquired.is_set():
                             color = frames.get_color_frame()
-                            if (not color or color.get_frame_number() <= last_color
-                                    or color.get_frame_timestamp_domain() != d_frame.get_frame_timestamp_domain()
-                                    or not abs(color.get_timestamp() - d_frame.get_timestamp()) <= 500.0 / self.fps):
+                            if not color or color.get_frame_number() <= last_color:
+                                self._sync_missing_color += 1
+                                continue
+                            d_dom = d_frame.get_frame_timestamp_domain()
+                            c_dom = color.get_frame_timestamp_domain()
+                            if c_dom != d_dom:
+                                self._sync_domain_mismatch += 1
+                                self._last_domains = (str(d_dom), str(c_dom))
+                                continue
+                            if not abs(color.get_timestamp() - d_frame.get_timestamp()) <= 500.0 / self.fps:
+                                self._sync_time_skew += 1
                                 continue
                             last_color = color.get_frame_number()
                             aligned = align.process(frames).get_color_frame()
@@ -315,15 +360,43 @@ class RealSenseDepthThread:
                     dep_m = np.asanyarray(d_frame.get_data()).astype(np.float32) * depth_scale
                     self.process_frame_once(dep_m, rgb, received)
             except Exception as exc:
-                self.error = f"camera_worker({type(exc).__name__})"
+                detail = str(exc).strip()
+                self.error = (
+                    f"camera_worker({type(exc).__name__}: {detail})"
+                    if detail
+                    else f"camera_worker({type(exc).__name__})"
+                )
             finally:
-                pipe.stop()
+                try:
+                    pipe.stop()
+                finally:
+                    self._worker_done.set()
 
+        self._worker_done.clear()
         self._thread = threading.Thread(target=_loop, name="d435_box_perception", daemon=True)
         self._thread.start()
-        if not self._frame_ready.wait(timeout=2.0):
+        deadline = time.monotonic() + self.ready_wait_timeout_sec
+        while not self._frame_ready.is_set():
+            if self._worker_done.is_set() or self.error or time.monotonic() >= deadline:
+                break
+            self._frame_ready.wait(timeout=0.05)
+        if not self._frame_ready.is_set():
             self.stop()
-            raise RuntimeError(self.error or "Camera did not deliver a frame")
+            if self.error:
+                raise RuntimeError(self.error)
+            if self._sync_domain_mismatch > 0:
+                d_dom, c_dom = self._last_domains
+                raise RuntimeError(
+                    f"Camera RGB-D timestamp domain mismatch (depth={d_dom}, color={c_dom}, "
+                    f"rejected={self._sync_domain_mismatch}/{self._raw_depth_frames}); "
+                    "stop /dev/video* occupiers (e.g. videohub_pc4) and reconnect D435i"
+                )
+            if self._raw_depth_frames > 0:
+                raise RuntimeError(
+                    f"Camera delivered {self._raw_depth_frames} depth frames without valid synced RGB "
+                    f"(missing_color={self._sync_missing_color}, time_skew={self._sync_time_skew})"
+                )
+            raise RuntimeError("Camera did not deliver a frame")
 
     def wait_for_carton(self, sdk, kin_engine: G1NumpyKinematics, timeout: float = 10.0) -> None:
         """Only called with LowState, before any motion takeover."""
@@ -381,7 +454,23 @@ def camera_fault(camera: RealSenseDepthThread, now: float, timeout: float) -> st
 # Unitree SDK2 29-DoF Bridge (250Hz TX Watchdog + `mode_machine` + 0.5s Damping)
 # -----------------------------------------------------------------------------
 
-def require_idle_controller(msc: Any, release: bool) -> None:
+def probe_motion_switcher_readonly() -> str:
+    """Read-only `MotionSwitcherClient.CheckMode()` diagnostic. Never calls `ReleaseMode()`."""
+    try:
+        from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient  # type: ignore
+
+        msc = MotionSwitcherClient()
+        msc.SetTimeout(1.5)
+        msc.Init()
+        code, data = msc.CheckMode()
+        if code == 0 and isinstance(data, dict) and isinstance(data.get("name"), str):
+            return data["name"] or "idle"
+        return f"check_failed(code={code})"
+    except Exception as exc:
+        return f"unavailable({type(exc).__name__})"
+
+
+def require_idle_controller(msc: Any, release: bool, on_released: Any = None) -> None:
     """Fail closed if motion ownership cannot be positively confirmed."""
     def active() -> bool:
         code, data = msc.CheckMode()
@@ -390,9 +479,13 @@ def require_idle_controller(msc: Any, release: bool) -> None:
         return data["name"] != ""
 
     if not active():
+        if on_released is not None:
+            on_released()
         return
     if not release or msc.ReleaseMode()[0] != 0:
         raise RuntimeError("Native motion controller not released")
+    if on_released is not None:
+        on_released()
     for _ in range(10):
         time.sleep(0.02)
         if not active():
@@ -451,6 +544,7 @@ class UnitreeG1LowLevelBridge:
         self._cmd_kd = self._kd_nominal_sdk.copy()
         self._last_cmd_refresh_sec: float = 0.0
         self._lowstate_connected = False
+        self._publisher_ready = False
         self._lowcmd_active = False
         self._cmd_armed = False
         self._damping_latched = False
@@ -528,8 +622,11 @@ class UnitreeG1LowLevelBridge:
             time.sleep(0.01)
         raise TimeoutError(f"No `rt/lowstate` received on '{self.network_interface}' within 2.0 s.")
 
+    def _mark_lowcmd_active(self) -> None:
+        self._lowcmd_active = True
+
     def activate_lowcmd(self, release_motion_switcher: bool = False) -> None:
-        """Verify/release `MotionSwitcher`, initialize `rt/lowcmd` publisher, and launch 250Hz TX watchdog thread."""
+        """Initialize `rt/lowcmd` publisher BEFORE releasing `MotionSwitcher`, eliminating any unprotected handoff gap."""
         if self._lowcmd_active:
             return
         if not self._lowstate_connected:
@@ -544,16 +641,21 @@ class UnitreeG1LowLevelBridge:
             from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_  # type: ignore
             from unitree_sdk2py.utils.crc import CRC  # type: ignore
 
-            msc = MotionSwitcherClient()
-            msc.SetTimeout(3.0)
-            msc.Init()
-            require_idle_controller(msc, release_motion_switcher)
-
+            # Prepare CRC, message buffer and DDS publisher FIRST (zero packets sent yet).
+            # If publisher initialization fails, native MotionSwitcher ownership remains untouched!
             self._crc_fn = CRC().Crc
             self._sdk_cmd = unitree_hg_msg_dds__LowCmd_()
             self._sdk_cmd.mode_pr = 0
             self._sdk_pub = ChannelPublisher("rt/lowcmd", LowCmd_)
             self._sdk_pub.Init()
+            self._publisher_ready = True
+
+            msc = MotionSwitcherClient()
+            msc.SetTimeout(3.0)
+            msc.Init()
+            require_idle_controller(msc, release_motion_switcher, on_released=self._mark_lowcmd_active)
+        else:
+            self._publisher_ready = True
 
         self._lowcmd_active = True
         self._tx_stop_evt.clear()
@@ -690,7 +792,7 @@ class UnitreeG1LowLevelBridge:
                 return 0
             self._tx_thread = None
 
-        if not self._lowcmd_active:
+        if not self._lowcmd_active or (not self.dry_run and self._sdk_pub is None):
             return 0
 
         with self._lock:
@@ -781,7 +883,7 @@ def build_inference_backends(
     trk_jit = export_dir / "tracker_510d.jit.pt"
     if trk_onnx.is_file():
         try:
-            tracker_fn = load_onnxruntime_tracker_fn(trk_onnx, num_threads=2)
+            tracker_fn = load_onnxruntime_tracker_fn(trk_onnx, num_threads=1)
         except ImportError:
             tracker_fn = None
     else:
@@ -924,6 +1026,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--max_steps", type=int, default=1500, help="Max 50Hz control steps (`1500 = 30s`).")
     p.add_argument("--log_out", type=str, default=str(_FUSION_ROOT / "sim2real" / "logs" / "onboard_run.npz"))
     p.add_argument("--check_ground_calib", action="store_true", help="Run zero-tool ground RANSAC vs FK extrinsic check & exit.")
+    p.add_argument("--write_local_calib", action="store_true",
+                   help="Save recommended D435i RPY calibration to `sim2real/configs/local_calib_override.yaml` (keeps SHA256SUMS intact).")
     p.add_argument("--dry_run", action="store_true", help="Run offline loop verification without physical hardware.")
     return p.parse_args(argv)
 
@@ -949,15 +1053,20 @@ def main(argv=None) -> dict | None:
 
     export_dir = _resolve_repo_path(args.export_dir or rel_cfg.get("export_dir", "sim2real/exports/v6.0_onboard"))
     net_if = str(args.net_if if args.net_if is not None else hw_cfg.get("eth_interface", "eth0"))
+    local_override: dict[str, Any] = {}
+    if LOCAL_CALIB_OVERRIDE_YAML.is_file():
+        loaded_ov = yaml.safe_load(LOCAL_CALIB_OVERRIDE_YAML.read_text(encoding="utf-8"))
+        if isinstance(loaded_ov, dict):
+            local_override = loaded_ov
     calib_rpy_deg = (
         args.calib_d435_rpy_deg
         if args.calib_d435_rpy_deg is not None
-        else d435_cfg.get("calib_delta_rpy_deg", [0.0, 0.0, 0.0])
+        else local_override.get("calib_delta_rpy_deg", d435_cfg.get("calib_delta_rpy_deg", [0.0, 0.0, 0.0]))
     )
     calib_xyz_m = (
         args.calib_d435_xyz_m
         if args.calib_d435_xyz_m is not None
-        else d435_cfg.get("calib_delta_xyz_m", [0.0, 0.0, 0.0])
+        else local_override.get("calib_delta_xyz_m", d435_cfg.get("calib_delta_xyz_m", [0.0, 0.0, 0.0]))
     )
     lio_udp_host = str(lio_cfg.get("udp_host", "127.0.0.1"))
     lio_udp_port = int(args.lio_udp_port if args.lio_udp_port is not None else lio_cfg.get("udp_port", 28510))
@@ -1019,8 +1128,13 @@ def main(argv=None) -> dict | None:
             if not 0 <= time.monotonic() - rx_sec <= float(safe_yaml.get("lowstate_timeout_ms", 40.0)) / 1000:
                 raise RuntimeError("LowState expired during sensor check")
             timeout = int(fsm_cfg.get("max_vision_dropout_steps", 20)) * control_dt
+            ms_mode = "dry_run" if args.dry_run else probe_motion_switcher_readonly()
+            active_rpy = [float(v) for v in calib_rpy_deg]
             if args.check_box:
-                return cam_ro.require_carton(kin0, timeout)
+                box_info = cam_ro.require_carton(kin0, timeout)
+                box_info["motion_switcher_mode"] = ms_mode
+                box_info["active_calib_delta_rpy_deg"] = active_rpy
+                return box_info
             error = camera_fault(cam_ro, time.monotonic(), timeout)
             if error:
                 raise RuntimeError(error)
@@ -1028,10 +1142,24 @@ def main(argv=None) -> dict | None:
             if dep is None:
                 raise RuntimeError("No depth frame received from D435i.")
             rep = calibrate_d435_from_ground_plane(dep, cam_ro.intr, kin0, T_torso_opt)
-            print(json.dumps(rep.__dict__, indent=2))
+            out_dict = dict(rep.__dict__)
+            out_dict["recommended_calib_delta_rpy_deg"] = list(rep.recommended_calib_delta_rpy_deg)
+            out_dict["active_calib_delta_rpy_deg"] = active_rpy
+            out_dict["motion_switcher_mode"] = ms_mode
+            if args.write_local_calib and rep.valid:
+                LOCAL_CALIB_OVERRIDE_YAML.parent.mkdir(parents=True, exist_ok=True)
+                ov_payload = {
+                    "calib_delta_rpy_deg": list(rep.recommended_calib_delta_rpy_deg),
+                    "calib_delta_xyz_m": [float(v) for v in calib_xyz_m],
+                }
+                LOCAL_CALIB_OVERRIDE_YAML.write_text(
+                    yaml.safe_dump(ov_payload, sort_keys=False), encoding="utf-8"
+                )
+                out_dict["written_local_calib"] = str(LOCAL_CALIB_OVERRIDE_YAML)
+            print(json.dumps(out_dict, indent=2))
             if not (rep.valid and rep.tilt_error_deg < 1.0 and abs(rep.height_error_m) < 0.015):
                 raise RuntimeError("Ground calibration outside project limits")
-            return rep.__dict__
+            return out_dict
         finally:
             cam_ro.stop()
             sdk_ro.stop()
@@ -1272,6 +1400,7 @@ def main(argv=None) -> dict | None:
         # =====================================================================
         for step_idx in range(int(args.max_steps)):
             t_tick = time.monotonic()
+            t_perf = time.perf_counter()
 
             # 1. Drain latest 10Hz FAST-LIO2 UDP packet (non-blocking)
             packet = read_new_lio(lio_sock, last_lio_stamp) if enable_gen and not args.dry_run else None
@@ -1403,7 +1532,7 @@ def main(argv=None) -> dict | None:
                     else np.zeros(3, dtype=np.float32)
                 )
                 logs["t"].append(float(t_tick))
-                logs["loop_dt_ms"].append(float((time.monotonic() - t_tick) * 1000.0))
+                logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))
                 logs["q_sdk"].append(q_sdk.astype(np.float32))
                 logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
                 logs["obj_pos_b"].append(logged_pos_b)
@@ -1536,7 +1665,7 @@ def main(argv=None) -> dict | None:
             sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
 
             logs["t"].append(float(t_tick))
-            logs["loop_dt_ms"].append(float((time.monotonic() - t_tick) * 1000.0))
+            logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))
             logs["q_sdk"].append(q_sdk.astype(np.float32))
             logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
             logs["obj_pos_b"].append(fused.tracker_obj_pos_b.astype(np.float32))
@@ -1581,6 +1710,7 @@ def main(argv=None) -> dict | None:
                 str(out_npz),
                 level=np.asarray(args.level),
                 dry_run=np.asarray(args.dry_run),
+                expected_steps=np.asarray(int(args.max_steps)),
                 fault_reason=np.asarray(fault),
                 damping_writes=np.asarray(damped_frames),
                 write_failures=np.asarray(getattr(sdk, "write_failures", 0)),

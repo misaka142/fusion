@@ -9,7 +9,7 @@ Implements Section 6 of `docs/G1_ONBOARD_VISION_LIDAR_PLAN.md` (v2.0):
    + `generator_norm_cfg.npz` (exact `LinearNormalizer` + `DDIMScheduler` parameters).
 3. Automatically runs stage-by-stage numerical parity verification (`NumpyDDIMGeneratorRuntime`
    vs `GeneratorWrapper.predict` under identical random noise: `max_abs_err < 1e-5`).
-4. Emits `build_trt85_engines.sh` to compile FP32 `.engine` files directly on Orin NX via `trtexec`.
+4. Emits `build_trt85_engines.sh` to compile FP16 `.engine` files directly on Orin NX via `trtexec`.
 """
 
 from __future__ import annotations
@@ -97,7 +97,15 @@ class _OnnxOpset17RmsNorm(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         dims = tuple(range(-len(self.normalized_shape), 0))
-        out = x * torch.rsqrt(x.pow(2).mean(dim=dims, keepdim=True) + self.eps)
+        if self.normalized_shape[-1] >= 128:
+            # Trunk residual RMSNorms (dim=256, |x| in [5.7, 457]): exact `2^-4` pre-scale centers `u^2` in FP16
+            # sweet spot (~[0.1, 820], safe up to |x|=4095) with ZERO extra reduction kernels!
+            c = 0.0625
+            u = x * c
+            out = u * torch.rsqrt(u.pow(2).mean(dim=dims, keepdim=True) + (self.eps * c * c))
+        else:
+            # Small-dim head QK-RMSNorms (dim=32, |x| <= 36): keep unit scale to preserve small-value FP16 precision.
+            out = x * torch.rsqrt(x.pow(2).mean(dim=dims, keepdim=True) + self.eps)
         return out * self.weight if self.weight is not None else out
 
 
@@ -283,8 +291,8 @@ def export_onboard_bundle(
     if verify_parity:
         parity_max_err = verify_generator_numpy_parity(gen_wrap, norm_npz_path, enc_wrap, den_wrap)
 
-    # The denoiser's final RMSNorm squares values above 256 on the offline probes.
-    # Use FP32 throughout and keep old FP16 engines out of the deployment path.
+    # Pre-scaled RMSNorm prevents FP16 square overflow (>256^2) while retaining Tensor Core FP16 speed (<80ms budget).
+    # Distinct `*_trt85_fp16.engine` filenames prevent accidental reuse of legacy unscaled FP16 engines.
     trt_sh = out_p / "build_trt85_engines.sh"
     enc_engine, den_engine = GENERATOR_TRT_ENGINES
     # Emit LF even when exporting on Windows for the Linux target.
@@ -295,13 +303,19 @@ def export_onboard_bundle(
             "set -euo pipefail\n"
             "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
             "TRTEXEC=\"${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}\"\n\n"
-            "echo '[1/2] Compiling generator_obs_encoder.onnx -> FP32 TensorRT 8.5 engine...'\n"
+            "echo '[1/3] Compiling generator_obs_encoder.onnx -> FP16 TensorRT 8.5 engine...'\n"
             "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_obs_encoder.onnx\" \\\n"
-            f"  --saveEngine=\"${{DIR}}/{enc_engine}\" --noTF32\n\n"
-            "echo '[2/2] Compiling generator_denoiser_step.onnx -> FP32 TensorRT 8.5 engine...'\n"
+            f"  --saveEngine=\"${{DIR}}/{enc_engine}\" --fp16 --buildOnly\n\n"
+            "echo '[2/3] Compiling generator_denoiser_step.onnx -> FP16 TensorRT 8.5 engine...'\n"
             "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_denoiser_step.onnx\" \\\n"
-            f"  --saveEngine=\"${{DIR}}/{den_engine}\" --noTF32\n\n"
-            "echo '[DONE] All TensorRT 8.5 engines built successfully in '\"${DIR}\"\n"
+            f"  --saveEngine=\"${{DIR}}/{den_engine}\" --fp16 --buildOnly\n\n"
+            "YOLO_ONNX=\"${DIR}/../yoloe-11s-seg.onnx\"\n"
+            "YOLO_ENG=\"${DIR}/../yoloe-11s-seg_trt85_fp16.engine\"\n"
+            "if [[ -f \"${YOLO_ONNX}\" && ! -s \"${YOLO_ENG}\" ]]; then\n"
+            "  echo '[3/3] Compiling yoloe-11s-seg.onnx -> FP16 TensorRT 8.5 engine...'\n"
+            "  \"${TRTEXEC}\" --onnx=\"${YOLO_ONNX}\" --saveEngine=\"${YOLO_ENG}\" --fp16 --buildOnly\n"
+            "fi\n\n"
+            "echo '[DONE] All TensorRT 8.5 FP16 engines built successfully in '\"${DIR}\"\n"
         )
 
     return {

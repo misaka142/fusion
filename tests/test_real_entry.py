@@ -159,6 +159,40 @@ class EntryTests(unittest.TestCase):
             self.assertFalse(rt.summary(path, "carry")["passed"])
             self.assertTrue(rt.summary(path, "stand")["passed"])
 
+    def test_summary_rejects_handoff_jump_slow_compute_and_truncated_runs(self):
+        from scripts.sim2real import real_test as rt
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 30-deg handoff jump + 7.12 ms compute P99 -> must fail!
+            bad_jump = Path(td) / "jump.npz"
+            q = np.zeros((3, 29))
+            q[1:, 0] = np.radians(30.0)
+            np.savez(bad_jump, level="1_hanging", dry_run=True, t=[0., .02, .04],
+                     safety_mode=["STARTUP_RAMP", "ACTIVE", "ACTIVE"],
+                     fsm_state=["STARTUP_RAMP", "HANGING_HOLD", "HANGING_HOLD"],
+                     q_cmd=q, fault_reason="", task_latched=False, write_failures=0,
+                     damping_writes=1, planner_worker_ms=[], loop_dt_ms=[7.12, 7.12, 7.12])
+            self.assertFalse(rt.summary(bad_jump, "dry-hanging")["passed"])
+
+            # 2) Truncated run with expected_steps=500 but only 10 ticks -> must fail!
+            short = Path(td) / "short.npz"
+            np.savez(short, level="2_stand", dry_run=False, expected_steps=500,
+                     t=np.arange(10) * 0.02, q_cmd=np.zeros((10, 29)),
+                     safety_mode=["STARTUP_RAMP"] * 5 + ["ACTIVE"] * 5,
+                     fault_reason="", task_latched=False, write_failures=0,
+                     damping_writes=10, planner_worker_ms=[], loop_dt_ms=np.full(10, 2.0))
+            self.assertFalse(rt.summary(short, "stand")["passed"])
+
+    def test_yoloe_prefers_compiled_trt_engine_when_present(self):
+        from scripts.sim2real import real_test as rt
+        with tempfile.TemporaryDirectory() as td:
+            onnx_p = Path(td) / "yoloe-11s-seg.onnx"
+            eng_p = Path(td) / "yoloe-11s-seg_trt85_fp16.engine"
+            onnx_p.write_bytes(b"onnx")
+            with patch.object(rt, "YOLO", onnx_p), patch.object(rt, "YOLO_ENGINE", eng_p):
+                self.assertEqual(rt.resolve_yolo_model(), onnx_p)
+                eng_p.write_bytes(b"trt85_engine")
+                self.assertEqual(rt.resolve_yolo_model(), eng_p)
+
     def test_moving_a_log_does_not_turn_incomplete_carry_into_a_pass(self):
         from scripts.sim2real import real_test as rt
         with tempfile.TemporaryDirectory() as td:
