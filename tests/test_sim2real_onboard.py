@@ -517,6 +517,25 @@ def test_6_startup_ramp_freeze_async_phase_export_and_dry_run(tmp_dir: Path) -> 
         rep = export_onboard_bundle(trk_ckpt, gen_ckpt, exp_dir, verify_parity=True)
         max_err = float(rep["generator_numpy_parity_max_err"])
         assert max_err < 2e-5, f"Generator NumPy parity error too high: {max_err}"
+        assert b"\r" not in Path(rep["trt85_build_script"]).read_bytes()
+        if rep["generator_onnx_exported"]:
+            import onnx
+            from onnx.reference import ReferenceEvaluator
+
+            enc = onnx.load(rep["generator_encoder_onnx"])
+            assert not any(n.op_type == "LayerNormalization" for n in enc.graph.node)
+            assert enc.opset_import[0].version == 16
+            assert onnx.load(rep["generator_denoiser_onnx"]).opset_import[0].version == 17
+            assert onnx.load(str(exp_dir / "tracker_510d.onnx")).opset_import[0].version == 17
+            # Evaluate the primitive graph without an optimizer fusing LayerNorm back together.
+            evaluator = ReferenceEvaluator(enc)
+            jit = torch.jit.load(str(exp_dir / "generator_obs_encoder.jit.pt"))
+            x = np.random.default_rng(42).standard_normal((1, 1, 54)).astype(np.float32)
+            for obs in (np.zeros_like(x), x):
+                cond = evaluator.run(["cond"], {"nobs_flat": obs})[0]
+                expected = jit(torch.from_numpy(obs)).detach().numpy()
+                assert cond.shape == (1, 3, 256) and np.isfinite(cond).all()
+                np.testing.assert_allclose(cond, expected, atol=2e-5, rtol=0)
 
         # Functional smoke test on the CPU fallback only. The live YAML stays at 4 ticks.
         import yaml

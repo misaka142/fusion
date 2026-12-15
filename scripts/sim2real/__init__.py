@@ -10,7 +10,7 @@ Modules:
 - `policy_runtime`          : Shared `PolicyRuntime` glue layer (used identically by MuJoCo Sim2Sim and G1 onboard)
                               with async Generator phase alignment and in-loop `TRACKER_SAFE_STAND`.
 - `generator_numpy_runtime` : Pure-NumPy `LinearNormalizer` + 16-step `DDIMScheduler` + 10->50Hz linear interpolation.
-- `export_onboard_models`   : Export `tracker.pt` & `generator.ckpt` to ONNX (opset 17) + TRT 8.5 build scripts.
+- `export_onboard_models`   : Export ONNX (encoder opset 16, tracker/denoiser 17) + TRT 8.5 build scripts.
 - `safety_guard`            : Asymmetric tilt guard (forward pitch 95 deg), soft limits, watchdogs, damping fallback.
 - `deploy_g1_onboard`       : ROS-free 50Hz real-time onboard control process (`unitree_sdk2` + staged Level 1-4).
 - `fastlio_udp_bridge`      : Standalone ROS 1 Noetic / ROS 2 Foxy isolated bridge for `FAST-LIO2` -> 10Hz UDP pose.

@@ -1,6 +1,6 @@
 # Fusion G1 搬箱分级测试手册
 
-适用 `feat/g1-depth-latency` · G1 EDU U2 · 29 关节、橡胶手、Orin NX、D435i、倒装 Mid-360
+适用 `fix/g1-generator-trt85` · G1 EDU U2 · 29 关节、橡胶手、Orin NX、D435i、倒装 Mid-360
 
 **首次到场建议先做到第 6 步。** 前六步不发送关节指令。第 7 至 10 步会接管实机，每次只运行一级。请逐段执行，核对结果再继续。
 
@@ -55,6 +55,20 @@ sha256sum -c fusion-g1-runner.tar.gz.sha256 &&
 
 ## 2　A 终端做板端预检
 
+**单独复测 Generator 编译（可选）**　若 Python 环境还在准备，可以先在校验通过的新目录运行下面的 Bash 命令。只调用板端 `trtexec` 构建两份 FP16 引擎，不需要 Python，也不启动机器人控制。观测编码器使用 opset 16 展开 LayerNorm，去噪器与 Tracker 保持 opset 17。
+
+```bash
+models=sim2real/exports/v6.0_onboard
+bash "$models/build_trt85_engines.sh" &&
+  test -s "$models/generator_obs_encoder_fp16.engine" &&
+  test -s "$models/generator_denoiser_step_fp16.engine" &&
+  echo 'Generator build OK'
+```
+
+看到 `Generator build OK` 后仍需完成下方完整预检。若编译中断，请在新目录重新解包并编译。不要复制旧引擎、其他机器的引擎或历史通过记录。
+
+**完整预检**　控制环境就绪后在同一目录执行。
+
 ```bash
 bash run_real.sh
 uname -m
@@ -71,7 +85,7 @@ ip link show dev "$G1_IFACE"
 bash run_real.sh check
 ```
 
-首次在本机用 trtexec 构建两份 Generator 引擎。脚本检查文件、依赖、YOLOE 模型、离线测试、模拟深度、200 步模拟自主控制和 200 步悬空指令。若 trtexec 不在默认位置，在当前终端将 `TRTEXEC` 设为其绝对路径。
+若两份 Generator 引擎都不存在，预检会在本机用 trtexec 构建。脚本检查文件、依赖、YOLOE 模型、离线测试、模拟深度、200 步模拟自主控制和 200 步悬空指令。若 trtexec 不在默认位置，在当前终端将 `TRTEXEC` 设为其绝对路径。
 
 **继续条件**　退出码为 0 且最后出现 `OFFLINE CHECK PASSED`。在 `Logs` 输出的目录查看 `orin_summary.json` 与 `summary.json`。设备、模型、配置或控制代码变更后重新检查，不能复制其他板的通过记录。
 

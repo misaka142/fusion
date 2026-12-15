@@ -4,8 +4,8 @@ Implements Section 6 of `docs/G1_ONBOARD_VISION_LIDAR_PLAN.md` (v2.0):
 1. Exports `tracker_510d.onnx` (`opset=17`, via `export_policy_onnx.py`) + `tracker_meta.json`
    containing exact `joint_names`, `default_joint_pos`, `action_scale`, `kp`, `kd`, `effort_limit`,
    `soft_lower`, and `soft_upper` (single source of truth — zero magic numbers onboard).
-2. Exports `generator_obs_encoder.onnx` + `generator_denoiser_step.onnx` (`opset=17`, disabling
-   PyTorch SDPA `fused_attn` for clean TensorRT 8.5.2 compatibility, preferring EMA weights)
+2. Exports `generator_obs_encoder.onnx` (opset <= 16 for TensorRT 8.5 LayerNorm decomposition)
+   + `generator_denoiser_step.onnx` (default opset 17, disabling PyTorch SDPA `fused_attn`, preferring EMA weights)
    + `generator_norm_cfg.npz` (exact `LinearNormalizer` + `DDIMScheduler` parameters).
 3. Automatically runs stage-by-stage numerical parity verification (`NumpyDDIMGeneratorRuntime`
    vs `GeneratorWrapper.predict` under identical random noise: `max_abs_err < 1e-5`).
@@ -240,6 +240,9 @@ def export_onboard_bundle(
 
     enc_onnx_p = out_p / "generator_obs_encoder.onnx"
     den_onnx_p = out_p / "generator_denoiser_step.onnx"
+    # TensorRT 8.5.2 cannot import the fused LayerNormalization introduced in opset 17.
+    # The legacy PyTorch exporter lowers LayerNorm to arithmetic ops through opset 16.
+    encoder_opset = min(int(opset_version), 16)
     has_onnx = _has_onnx()
     onnx_checked = False
     if has_onnx:
@@ -252,7 +255,7 @@ def export_onboard_bundle(
                 str(enc_onnx_p),
                 input_names=["nobs_flat"],
                 output_names=["cond"],
-                opset_version=int(opset_version),
+                opset_version=encoder_opset,
                 do_constant_folding=True,
                 dynamo=False,
             )
@@ -267,7 +270,12 @@ def export_onboard_bundle(
                 dynamo=False,
             )
         for onnx_f in (trk_onnx_path, enc_onnx_p, den_onnx_p):
-            onnx.checker.check_model(onnx.load(str(onnx_f)))
+            model = onnx.load(str(onnx_f))
+            onnx.checker.check_model(model)
+            if onnx_f == enc_onnx_p:
+                for node in model.graph.node:
+                    if node.op_type == "LayerNormalization":
+                        raise RuntimeError(f"TensorRT 8.5 cannot parse LayerNormalization at {node.name}")
         onnx_checked = True
 
     # 3. Verify bit-level numerical parity between `NumpyDDIMGeneratorRuntime` and `GeneratorWrapper`
@@ -277,21 +285,22 @@ def export_onboard_bundle(
 
     # 4. Emit Jetson Orin NX `trtexec` FP16 engine build script (TensorRT 8.5.2)
     trt_sh = out_p / "build_trt85_engines.sh"
-    trt_sh.write_text(
-        "#!/usr/bin/env bash\n"
-        "# Run directly on Unitree G1 PC2 (Jetson Orin NX, Ubuntu 20.04, TensorRT 8.5.2)\n"
-        "set -euo pipefail\n"
-        "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
-        "TRTEXEC=\"${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}\"\n\n"
-        "echo '[1/2] Compiling generator_obs_encoder.onnx -> FP16 TensorRT 8.5 engine...'\n"
-        "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_obs_encoder.onnx\" \\\n"
-        "  --saveEngine=\"${DIR}/generator_obs_encoder_fp16.engine\" --fp16\n\n"
-        "echo '[2/2] Compiling generator_denoiser_step.onnx -> FP16 TensorRT 8.5 engine...'\n"
-        "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_denoiser_step.onnx\" \\\n"
-        "  --saveEngine=\"${DIR}/generator_denoiser_step_fp16.engine\" --fp16\n\n"
-        "echo '[DONE] All TensorRT 8.5 engines built successfully in '\"${DIR}\"\n",
-        encoding="utf-8",
-    )
+    # Emit LF even when exporting on Windows for the Linux target.
+    with trt_sh.open("w", encoding="utf-8", newline="\n") as script:
+        script.write(
+            "#!/usr/bin/env bash\n"
+            "# Run directly on Unitree G1 PC2 (Jetson Orin NX, Ubuntu 20.04, TensorRT 8.5.2)\n"
+            "set -euo pipefail\n"
+            "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+            "TRTEXEC=\"${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}\"\n\n"
+            "echo '[1/2] Compiling generator_obs_encoder.onnx -> FP16 TensorRT 8.5 engine...'\n"
+            "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_obs_encoder.onnx\" \\\n"
+            "  --saveEngine=\"${DIR}/generator_obs_encoder_fp16.engine\" --fp16\n\n"
+            "echo '[2/2] Compiling generator_denoiser_step.onnx -> FP16 TensorRT 8.5 engine...'\n"
+            "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_denoiser_step.onnx\" \\\n"
+            "  --saveEngine=\"${DIR}/generator_denoiser_step_fp16.engine\" --fp16\n\n"
+            "echo '[DONE] All TensorRT 8.5 engines built successfully in '\"${DIR}\"\n"
+        )
 
     return {
         "out_dir": str(out_p),
@@ -299,6 +308,7 @@ def export_onboard_bundle(
         "tracker_meta_json": str(meta_json_path),
         "generator_norm_npz": str(norm_npz_path),
         "generator_onnx_exported": has_onnx,
+        "generator_encoder_opset": encoder_opset if has_onnx else None,
         "onnx_graph_checked": onnx_checked,
         "generator_encoder_onnx": str(enc_onnx_p) if has_onnx else str(enc_jit_p),
         "generator_denoiser_onnx": str(den_onnx_p) if has_onnx else str(den_jit_p),
@@ -373,7 +383,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--tracker_ckpt", type=str, required=True, help="Path to frozen `tracker.pt` (510-D).")
     p.add_argument("--generator_ckpt", type=str, required=True, help="Path to frozen `generator_54d_v4.ckpt`.")
     p.add_argument("--out_dir", type=str, default=str(_FUSION_ROOT / "sim2real" / "exports" / "v6.0_onboard"))
-    p.add_argument("--opset", type=int, default=17, help="ONNX opset version (default: 17, supported by TRT 8.5).")
+    p.add_argument("--opset", type=int, default=17, help="Tracker and denoiser opset (default 17). Encoder capped at 16 for TRT 8.5.")
     return p.parse_args()
 
 
