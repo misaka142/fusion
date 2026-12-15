@@ -12,6 +12,7 @@ import time
 import numpy as np
 
 from . import deploy_g1_onboard as app
+from .generator_numpy_runtime import GENERATOR_TRT_ENGINES
 from .real_test import ROOT, EXPORT, YOLO
 
 
@@ -35,7 +36,7 @@ def check(out):
     app.CartonMasks(YOLO)
     if not (EXPORT / "sim_depth.npz").is_file():
         raise SystemExit("Use the deployment bundle with sim_depth.npz in the export directory")
-    engines = [EXPORT / (name + "_fp16.engine") for name in ("generator_obs_encoder", "generator_denoiser_step")]
+    engines = [EXPORT / name for name in GENERATOR_TRT_ENGINES]
     if not any(e.exists() for e in engines):
         subprocess.run(["bash", str(EXPORT / "build_trt85_engines.sh")], check=True)
     if not all(e.is_file() and e.stat().st_size for e in engines):

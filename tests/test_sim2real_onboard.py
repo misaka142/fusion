@@ -517,7 +517,11 @@ def test_6_startup_ramp_freeze_async_phase_export_and_dry_run(tmp_dir: Path) -> 
         rep = export_onboard_bundle(trk_ckpt, gen_ckpt, exp_dir, verify_parity=True)
         max_err = float(rep["generator_numpy_parity_max_err"])
         assert max_err < 2e-5, f"Generator NumPy parity error too high: {max_err}"
-        assert b"\r" not in Path(rep["trt85_build_script"]).read_bytes()
+        script = Path(rep["trt85_build_script"]).read_bytes()
+        assert b"\r" not in script
+        assert b"--fp16" not in script and script.count(b"--noTF32") == 2
+        assert b"generator_obs_encoder_fp32.engine" in script
+        assert b"generator_denoiser_step_fp32.engine" in script
         if rep["generator_onnx_exported"]:
             import onnx
             from onnx.reference import ReferenceEvaluator

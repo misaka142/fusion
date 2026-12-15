@@ -34,6 +34,7 @@ from scripts.sim2real.depth_box_perception import (  # noqa: E402
 )
 from scripts.sim2real.fastlio_udp_bridge import unpack_lio_udp_packet  # noqa: E402
 from scripts.sim2real.generator_numpy_runtime import (  # noqa: E402
+    GENERATOR_TRT_ENGINES,
     NumpyDDIMGeneratorRuntime,
     TensorRT85EngineWrapper,
     load_onnxruntime_tracker_fn,
@@ -804,8 +805,7 @@ def build_inference_backends(
     supports_stand = False
     if enable_generator:
         norm_npz = export_dir / "generator_norm_cfg.npz"
-        enc_eng = export_dir / "generator_obs_encoder_fp16.engine"
-        den_eng = export_dir / "generator_denoiser_step_fp16.engine"
+        enc_eng, den_eng = (export_dir / name for name in GENERATOR_TRT_ENGINES)
         enc_onnx = export_dir / "generator_obs_encoder.onnx"
         den_onnx = export_dir / "generator_denoiser_step.onnx"
         enc_jit = export_dir / "generator_obs_encoder.jit.pt"

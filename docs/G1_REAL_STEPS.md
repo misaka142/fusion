@@ -55,13 +55,15 @@ sha256sum -c fusion-g1-runner.tar.gz.sha256 &&
 
 ## 2　A 终端做板端预检
 
-**单独复测 Generator 编译（可选）**　若 Python 环境还在准备，可以先在校验通过的新目录运行下面的 Bash 命令。只调用板端 `trtexec` 构建两份 FP16 引擎，不需要 Python，也不启动机器人控制。观测编码器使用 opset 16 展开 LayerNorm，去噪器与 Tracker 保持 opset 17。
+**单独复测 Generator 编译（可选）**　若 Python 环境还在准备，可以先在校验通过的新目录运行下面的 Bash 命令。只调用板端 `trtexec` 构建两份 FP32 引擎，不需要 Python，也不启动机器人控制。观测编码器使用 opset 16 展开 LayerNorm，去噪器与 Tracker 保持 opset 17。
+
+去噪器最后一层 RMSNorm 在离线样本中出现过超过 256 的输入，平方会超出 FP16 的表示范围。构建脚本用 `--noTF32` 保持 FP32 精度。不要添加 `--fp16`，也不要将历史引擎改名复用。旧 FP16 构建的耗时不能用于本版验收。
 
 ```bash
 models=sim2real/exports/v6.0_onboard
 bash "$models/build_trt85_engines.sh" &&
-  test -s "$models/generator_obs_encoder_fp16.engine" &&
-  test -s "$models/generator_denoiser_step_fp16.engine" &&
+  test -s "$models/generator_obs_encoder_fp32.engine" &&
+  test -s "$models/generator_denoiser_step_fp32.engine" &&
   echo 'Generator build OK'
 ```
 

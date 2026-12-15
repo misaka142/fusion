@@ -9,7 +9,7 @@ Implements Section 6 of `docs/G1_ONBOARD_VISION_LIDAR_PLAN.md` (v2.0):
    + `generator_norm_cfg.npz` (exact `LinearNormalizer` + `DDIMScheduler` parameters).
 3. Automatically runs stage-by-stage numerical parity verification (`NumpyDDIMGeneratorRuntime`
    vs `GeneratorWrapper.predict` under identical random noise: `max_abs_err < 1e-5`).
-4. Emits `build_trt85_engines.sh` to compile FP16 `.engine` files directly on Orin NX via `trtexec`.
+4. Emits `build_trt85_engines.sh` to compile FP32 `.engine` files directly on Orin NX via `trtexec`.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ for _p in (str(_FUSION_ROOT), str(_SUGAR_RL_SRC), str(_SUGAR_IL_SRC)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from scripts.sim2real.generator_numpy_runtime import NumpyDDIMGeneratorRuntime  # noqa: E402
+from scripts.sim2real.generator_numpy_runtime import GENERATOR_TRT_ENGINES, NumpyDDIMGeneratorRuntime  # noqa: E402
 from scripts.sim2sim.export_policy_onnx import export_supermimic_onnx  # noqa: E402
 from scripts.sim2sim.policy_runner import load_tracker_checkpoint  # noqa: E402
 from sugar_il.wrapper.sugar_il_wrapper import DOWNSAMPLE_RATE, GeneratorObs, GeneratorWrapper  # noqa: E402
@@ -83,7 +83,7 @@ class _OnnxOpset17RmsNorm(nn.Module):
 
     PyTorch 2.4+ lowers `timm.layers.norm.RmsNorm` to `aten::rms_norm`, which lacks an ONNX opset-17 symbolic
     and has no native `RMSNormalization` layer in JetPack 5.1.1 TensorRT 8.5.2. Decomposing into primitive ops
-    preserves FP32 bit-level accuracy (`max_abs_err < 1e-6`) and fuses cleanly under `trtexec --fp16`.
+    preserves the FP32 formula. Squaring the final hidden state can overflow in FP16.
     """
 
     def __init__(self, normalized_shape: tuple[int, ...], weight: Tensor | None, eps: float) -> None:
@@ -283,8 +283,10 @@ def export_onboard_bundle(
     if verify_parity:
         parity_max_err = verify_generator_numpy_parity(gen_wrap, norm_npz_path, enc_wrap, den_wrap)
 
-    # 4. Emit Jetson Orin NX `trtexec` FP16 engine build script (TensorRT 8.5.2)
+    # The denoiser's final RMSNorm squares values above 256 on the offline probes.
+    # Use FP32 throughout and keep old FP16 engines out of the deployment path.
     trt_sh = out_p / "build_trt85_engines.sh"
+    enc_engine, den_engine = GENERATOR_TRT_ENGINES
     # Emit LF even when exporting on Windows for the Linux target.
     with trt_sh.open("w", encoding="utf-8", newline="\n") as script:
         script.write(
@@ -293,12 +295,12 @@ def export_onboard_bundle(
             "set -euo pipefail\n"
             "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
             "TRTEXEC=\"${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}\"\n\n"
-            "echo '[1/2] Compiling generator_obs_encoder.onnx -> FP16 TensorRT 8.5 engine...'\n"
+            "echo '[1/2] Compiling generator_obs_encoder.onnx -> FP32 TensorRT 8.5 engine...'\n"
             "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_obs_encoder.onnx\" \\\n"
-            "  --saveEngine=\"${DIR}/generator_obs_encoder_fp16.engine\" --fp16\n\n"
-            "echo '[2/2] Compiling generator_denoiser_step.onnx -> FP16 TensorRT 8.5 engine...'\n"
+            f"  --saveEngine=\"${{DIR}}/{enc_engine}\" --noTF32\n\n"
+            "echo '[2/2] Compiling generator_denoiser_step.onnx -> FP32 TensorRT 8.5 engine...'\n"
             "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_denoiser_step.onnx\" \\\n"
-            "  --saveEngine=\"${DIR}/generator_denoiser_step_fp16.engine\" --fp16\n\n"
+            f"  --saveEngine=\"${{DIR}}/{den_engine}\" --noTF32\n\n"
             "echo '[DONE] All TensorRT 8.5 engines built successfully in '\"${DIR}\"\n"
         )
 

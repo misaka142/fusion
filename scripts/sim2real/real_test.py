@@ -14,6 +14,8 @@ import time
 
 import numpy as np
 
+from .generator_numpy_runtime import GENERATOR_TRT_ENGINES
+
 ROOT = Path(__file__).resolve().parents[2]
 LOGS = ROOT / "sim2real/logs/real"
 EXPORT = ROOT / "sim2real/exports/v6.0_onboard"
@@ -135,7 +137,7 @@ def fingerprint():
              *sorted(Path(__file__).resolve().parent.glob("*.py")), EXPORT / "tracker_510d.onnx",
              EXPORT / "generator_obs_encoder.onnx", EXPORT / "generator_denoiser_step.onnx",
              EXPORT / "tracker_meta.json", EXPORT / "generator_norm_cfg.npz",
-             EXPORT / "generator_obs_encoder_fp16.engine", EXPORT / "generator_denoiser_step_fp16.engine"]
+             *(EXPORT / name for name in GENERATOR_TRT_ENGINES)]
     for path in files:
         h.update(path.name.encode())
         with path.open("rb") as src:
