@@ -177,11 +177,218 @@ class ControlFaults(unittest.TestCase):
         with patch.dict(sys.modules, imports), patch.object(app.time, "sleep"):
             bridge = app.UnitreeG1LowLevelBridge(network_interface="MOCK")
             bridge._lowstate_connected = True
+            bridge._on_raw_lowstate(self._make_fake_lowstate(remote=[0x55, 0x51] + [0]*38))
             with self.assertRaisesRegex(RuntimeError, "still active after release"):
                 bridge.activate_lowcmd(release_motion_switcher=True)
             self.assertEqual(calls, ["pub_ready", "released"])
             self.assertTrue(bridge._lowcmd_active)
             self.assertGreater(bridge.enter_damping_and_hold(0.01), 0)
+
+    def _make_fake_lowstate(
+        self,
+        *,
+        tick=100,
+        mode_machine=5,
+        mode_pr=0,
+        motorstate=0,
+        fault_joint=None,
+        remote=None,
+        crc=12345,
+    ):
+        motors = [
+            SimpleNamespace(
+                q=0.0,
+                dq=0.0,
+                motorstate=(motorstate if fault_joint is None or i == fault_joint else 0),
+            )
+            for i in range(35)
+        ]
+        imu = SimpleNamespace(quaternion=[1.0, 0.0, 0.0, 0.0], gyroscope=[0.0, 0.0, 0.0])
+        wr = [0] * 40 if remote is None else list(remote)
+        return SimpleNamespace(
+            tick=tick,
+            mode_machine=mode_machine,
+            mode_pr=mode_pr,
+            motor_state=motors,
+            imu_state=imu,
+            wireless_remote=wr,
+            crc=crc,
+        )
+
+    def test_lowstate_crc_error_rejects_and_latches_after_three_consecutive(self):
+        b = app.UnitreeG1LowLevelBridge(dry_run=False, max_consecutive_crc_errors=3)
+        b._lowstate_crc_fn = lambda m: 12345
+        good = self._make_fake_lowstate(tick=10, crc=12345)
+        b._on_raw_lowstate(good, now=1.0)
+        self.assertTrue(b._ingest_latest_msg())
+        self.assertEqual(b._last_rx_sec, 1.0)
+
+        # Two consecutive bad CRCs are rejected without updating _last_rx_sec, then a good one resets the counter.
+        for idx in range(2):
+            b._on_raw_lowstate(self._make_fake_lowstate(tick=11 + idx, crc=99999), now=1.1 + idx * 0.01)
+            self.assertFalse(b._ingest_latest_msg())
+            self.assertEqual(b._last_rx_sec, 1.0)
+            self.assertFalse(b.fault_reason)
+        b._on_raw_lowstate(self._make_fake_lowstate(tick=15, crc=12345), now=1.2)
+        self.assertTrue(b._ingest_latest_msg())
+        self.assertEqual(b._last_rx_sec, 1.2)
+
+        # Three consecutive bad CRCs latch `lowstate_crc_error` into damping.
+        for idx in range(3):
+            b._on_raw_lowstate(self._make_fake_lowstate(tick=16 + idx, crc=0), now=1.3 + idx * 0.01)
+            self.assertFalse(b._ingest_latest_msg())
+        self.assertEqual(b.fault_reason, "lowstate_crc_error")
+        self.assertTrue(b._damping_latched)
+
+    def test_lowstate_stale_tick_does_not_refresh_freshness_and_wraparound_passes(self):
+        b = app.UnitreeG1LowLevelBridge(dry_run=False)
+        b._lowstate_crc_fn = lambda m: m.crc
+        b._on_raw_lowstate(self._make_fake_lowstate(tick=0xFFFFFFFE), now=2.0)
+        self.assertTrue(b._ingest_latest_msg())
+        self.assertEqual(b._last_rx_sec, 2.0)
+        # Replayed same tick must NOT refresh _last_rx_sec.
+        b._on_raw_lowstate(self._make_fake_lowstate(tick=0xFFFFFFFE), now=2.5)
+        self.assertFalse(b._ingest_latest_msg())
+        self.assertEqual(b._last_rx_sec, 2.0)
+        self.assertEqual(b.stale_tick_count, 1)
+        # 32-bit wraparound (+3 ms) is accepted as strictly advancing.
+        b._on_raw_lowstate(self._make_fake_lowstate(tick=1), now=2.6)
+        self.assertTrue(b._ingest_latest_msg())
+        self.assertEqual(b._last_rx_sec, 2.6)
+
+    def test_lowstate_motor_fault_and_mode_mismatch_latch(self):
+        for kwargs, expected in [
+            (dict(motorstate=0x40000000, fault_joint=3), "motor_fault(j3=0x40000000)"),
+            (dict(mode_machine=4), "unexpected_mode_machine(4)"),
+            (dict(mode_pr=1), "unexpected_mode_pr(1)"),
+        ]:
+            with self.subTest(expected=expected):
+                b = app.UnitreeG1LowLevelBridge(dry_run=False)
+                b._lowstate_crc_fn = lambda m: m.crc
+                b._on_raw_lowstate(self._make_fake_lowstate(tick=1, **kwargs), now=1.0)
+                self.assertFalse(b._ingest_latest_msg())
+                self.assertEqual(b.fault_reason, expected)
+                self.assertTrue(b._damping_latched)
+
+    def test_wireless_remote_l2_b_latches_damping_in_callback(self):
+        b = app.UnitreeG1LowLevelBridge(dry_run=False)
+        # No remote is distinct from a verified idle frame.
+        self.assertEqual(app.decode_wireless_remote_keys([0] * 40), (False, 0))
+        # Malformed non-zero header flags header error.
+        b._on_raw_lowstate(self._make_fake_lowstate(remote=[0x12, 0x34] + [0] * 38), now=1.0)
+        self.assertTrue(b.remote_header_bad)
+        self.assertFalse(b.fault_reason)
+        # Valid 0x55 0x51 frame with L2+B (0x0220 -> lo=0x20, hi=0x02) immediately latches damping!
+        l2_b = [0x55, 0x51, 0x20, 0x02] + [0] * 36
+        self.assertEqual(app.decode_wireless_remote_keys(l2_b), (True, app.REMOTE_MASK_L2_B))
+        b._on_raw_lowstate(self._make_fake_lowstate(remote=l2_b), now=1.01)
+        self.assertFalse(b.remote_header_bad)
+        self.assertEqual(b.remote_keys, app.REMOTE_MASK_L2_B)
+        self.assertEqual(b.fault_reason, "remote_estop_l2_b")
+        self.assertTrue(b._damping_latched)
+
+    def test_damping_kd_floor_independent_of_hanging_gain_scale(self):
+        kd_nom = np.full(29, 0.9)
+        guard = app.SafetyGuard(
+            app.SafetyConfig(startup_ramp_sec=0),
+            default_q_sdk=Q,
+            kp_sdk=Q + 40,
+            kd_sdk=kd_nom,
+            soft_lower_sdk=Q - 1,
+            soft_upper_sdk=Q + 1,
+            gain_scale=0.20,
+        )
+        guard.trigger_estop("test_estop")
+        cmd = guard.filter_command(
+            now_sec=1.0, last_lowstate_sec=1.0, q_measured_sdk=Q, qd_measured_sdk=Q,
+            proj_grav_pelvis=G, pelvis_height_fk_m=0.75, q_policy_target_sdk=Q,
+            allow_ground_checks=False,
+        )
+        self.assertEqual(cmd.mode, "DAMPING_FAULT")
+        self.assertTrue(np.all(cmd.kp_cmd_sdk == 0.0))
+        self.assertTrue(np.all(cmd.kd_cmd_sdk[:15] >= 6.0))
+        self.assertTrue(np.all(cmd.kd_cmd_sdk[15:19] >= 3.0))
+        self.assertTrue(np.all(cmd.kd_cmd_sdk[19:22] >= 1.5))
+        self.assertTrue(np.all(cmd.kd_cmd_sdk[22:26] >= 3.0))
+        self.assertTrue(np.all(cmd.kd_cmd_sdk[26:29] >= 1.5))
+
+        bridge = app.UnitreeG1LowLevelBridge(dry_run=True, kd_nominal_sdk=kd_nom * 0.20, damping_kd_sdk=guard.damping_kd_sdk)
+        bridge._lowcmd_active = True
+        self.assertGreater(bridge.enter_damping_and_hold(0.008), 0)
+        np.testing.assert_allclose(bridge.last_tx_kd_sdk, guard.damping_kd_sdk)
+
+    def test_remote_required_and_dropout_latched(self):
+        b = app.UnitreeG1LowLevelBridge()
+        for tick, remote, reason in [(1, [0]*40, "remote_invalid"),
+                                     (2, [0x55, 0x51, 1] + [0]*37, "remote_pressed")]:
+            b._on_raw_lowstate(self._make_fake_lowstate(tick=tick, remote=remote))
+            with self.assertRaisesRegex(RuntimeError, reason):
+                b.check_input()
+        idle = [0x55, 0x51] + [0]*38
+        b._on_raw_lowstate(self._make_fake_lowstate(tick=3, remote=idle))
+        self.assertEqual(b.check_input(), 0)
+        b._cmd_armed = True
+        b._on_raw_lowstate(self._make_fake_lowstate(tick=4))
+        b._on_raw_lowstate(self._make_fake_lowstate(tick=5, remote=idle))
+        self.assertTrue(b._damping_latched)
+        self.assertEqual(b.fault_reason, "remote_invalid")
+
+    def test_activate_lowcmd_refreshes_after_switch(self):
+        writes = []
+
+        class Switch:
+            def SetTimeout(self, _): pass
+            def Init(self): pass
+            def CheckMode(self):
+                if fresh:
+                    msg = make_state(tick=101, remote=idle)
+                    msg.motor_state[0].q = 0.25
+                    bridge._on_raw_lowstate(msg)
+                return (0, {"name": ""})
+
+        class Pub:
+            def __init__(self, *_): pass
+            def Init(self): pass
+            def Write(self, cmd):
+                writes.append((cmd.motor_cmd[0].kp, cmd.motor_cmd[0].q))
+                return True
+
+        def fake_cmd():
+            return SimpleNamespace(mode_pr=0, mode_machine=0, crc=0,
+                                   motor_cmd=[SimpleNamespace() for _ in range(29)])
+
+        imports = {
+            "unitree_sdk2py.comm.motion_switcher.motion_switcher_client": SimpleNamespace(MotionSwitcherClient=Switch),
+            "unitree_sdk2py.core.channel": SimpleNamespace(ChannelPublisher=Pub),
+            "unitree_sdk2py.idl.default": SimpleNamespace(unitree_hg_msg_dds__LowCmd_=fake_cmd),
+            "unitree_sdk2py.idl.unitree_hg.msg.dds_": SimpleNamespace(LowCmd_=object),
+            "unitree_sdk2py.utils.crc": SimpleNamespace(CRC=lambda: SimpleNamespace(Crc=lambda _: 0)),
+        }
+        with patch.dict(sys.modules, imports):
+            bridge = app.UnitreeG1LowLevelBridge(network_interface="MOCK")
+            bridge._lowstate_connected = True
+            make_state = self._make_fake_lowstate
+            idle = [0x55, 0x51] + [0]*38
+            fresh = False
+            bridge._on_raw_lowstate(make_state(remote=idle))
+            with self.assertRaisesRegex(RuntimeError, "no_fresh_lowstate_after_handoff"):
+                bridge.activate_lowcmd(initial_hold_kp_sdk=np.ones(29))
+            self.assertFalse(writes)
+            fresh = True
+            bridge = app.UnitreeG1LowLevelBridge(network_interface="MOCK")
+            bridge._lowstate_connected = True
+            bridge._on_raw_lowstate(make_state(remote=idle))
+            try:
+                bridge.activate_lowcmd(
+                    release_motion_switcher=False,
+                    initial_hold_kp_sdk=np.full(29, 30.0),
+                    initial_hold_kd_sdk=np.full(29, 4.0),
+                )
+                self.assertTrue(bridge._cmd_armed)
+                self.assertGreaterEqual(len(writes), 1)
+                self.assertEqual(writes[0], (30.0, 0.25))
+            finally:
+                bridge.stop()
 
 
 class InferenceFaults(unittest.TestCase):
@@ -418,6 +625,107 @@ class SensorFaults(unittest.TestCase):
             cam2 = app.RealSenseDepthThread(carton_masks=lambda _: [], ready_wait_timeout_sec=0.20)
             with self.assertRaisesRegex(RuntimeError, "RGB-D timestamp domain mismatch.*videohub_pc4"):
                 cam2.start()
+
+    def test_camera_rgb_warmup_and_drop_color_after_acquire(self):
+        starts = []
+        mask_calls = []
+
+        class Frame:
+            def __init__(self, n, is_rgb=False):
+                self.n = n
+                self.is_rgb = is_rgb
+            def get_frame_number(self): return self.n
+            def get_frame_timestamp_domain(self): return "global_time"
+            def get_timestamp(self): return self.n * 33.0
+            def get_data(self):
+                if self.is_rgb:
+                    return np.zeros((240, 424, 3), dtype=np.uint8)
+                return np.ones((240, 424), dtype=np.uint16) * 1000
+
+        class Pipe:
+            def __init__(self): self.n = 0
+            def start(self, cfg):
+                starts.append(list(cfg.streams))
+                intr = SimpleNamespace(width=424, height=240, fx=212., fy=212., ppx=211., ppy=119.)
+                return SimpleNamespace(
+                    get_device=lambda: SimpleNamespace(first_depth_sensor=lambda: SimpleNamespace(get_depth_scale=lambda: 0.001)),
+                    get_stream=lambda _: SimpleNamespace(as_video_stream_profile=lambda: SimpleNamespace(get_intrinsics=lambda: intr)),
+                )
+            def wait_for_frames(self, timeout_ms):
+                self.n += 1
+                app.time.sleep(0.002)
+                return SimpleNamespace(
+                    get_depth_frame=lambda: Frame(self.n, False),
+                    get_color_frame=lambda: Frame(self.n, True),
+                )
+            def stop(self): pass
+
+        class Cfg:
+            def __init__(self): self.streams = []
+            def enable_stream(self, s, *_): self.streams.append(s)
+
+        rs_mod = SimpleNamespace(
+            pipeline=Pipe,
+            config=Cfg,
+            stream=SimpleNamespace(depth="depth", color="color"),
+            format=SimpleNamespace(z16=1, rgb8=2),
+            align=lambda _: SimpleNamespace(process=lambda f: f),
+        )
+        fake_det = self.det
+
+        class FakeEst:
+            def detect(self, *_a, **_kw): return fake_det
+
+        def fake_masks(_rgb):
+            mask_calls.append(1)
+            return [np.ones((240, 424), dtype=bool)]
+
+        spec = app.load_onboard_yaml_config(app.DEFAULT_CONFIG_YAML)["box_spec"]
+        with patch.dict(sys.modules, {"pyrealsense2": rs_mod}):
+            cam = app.RealSenseDepthThread(
+                box_estimator=FakeEst(),
+                carton_masks=fake_masks,
+                box_spec=spec,
+                rgb_warmup_frames=3,
+                drop_color_after_acquire=True,
+                ready_wait_timeout_sec=1.0,
+            )
+            cam.update_kinematics(self.kin)
+            try:
+                cam.start()
+                deadline = app.time.monotonic() + 1.0
+                while not cam.color_stream_dropped and app.time.monotonic() < deadline:
+                    app.time.sleep(0.005)
+            finally:
+                cam.stop()
+            self.assertEqual(cam._rgb_warmup_done, 3)
+            self.assertTrue(cam._acquired.is_set())
+            self.assertTrue(cam.color_stream_dropped)
+            self.assertEqual(len(mask_calls), 3)
+            self.assertEqual(starts[0], ["depth", "color"])
+            self.assertEqual(starts[1], ["depth"])
+
+    def test_mid360_ground_pitch_tilt_diagnostic_distinguishes_sign(self):
+        from scripts.sim2real.depth_box_perception import Mid360WorldMapper
+        from scripts.sim2real.kinematics_np import T_TORSO_MID360_RAW_INVERTED, rpy_to_rotmat_np
+
+        xs, ys = np.meshgrid(np.linspace(-2.5, 2.5, 20), np.linspace(-2.5, 2.5, 20))
+        pts_torso = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, -1.20)])
+        # Case 1: matches URDF `Ry(+2.3 deg) @ Rx(pi)` -> residual tilt ~0 deg
+        R_pos = T_TORSO_MID360_RAW_INVERTED[:3, :3]
+        pts_pos = pts_torso @ R_pos
+        rep_pos = Mid360WorldMapper.check_raw_pointcloud_upside_down(pts_pos)
+        self.assertTrue(rep_pos["valid"] and rep_pos["is_inverted"])
+        self.assertAlmostEqual(rep_pos["measured_pitch_urdf_deg"], 2.3, delta=0.1)
+        self.assertLess(rep_pos["residual_tilt_vs_urdf_deg"], 0.1)
+
+        # Case 2: opposite mount tilt `Rx(pi) @ Ry(+2.3 deg) = Ry(-2.3 deg) @ Rx(pi)` -> ~4.6 deg residual!
+        R_neg = rpy_to_rotmat_np(np.pi, 0.0, 0.0) @ rpy_to_rotmat_np(0.0, np.radians(2.3), 0.0)
+        pts_neg = pts_torso @ R_neg
+        rep_neg = Mid360WorldMapper.check_raw_pointcloud_upside_down(pts_neg)
+        self.assertTrue(rep_neg["valid"] and rep_neg["is_inverted"])
+        self.assertAlmostEqual(rep_neg["measured_pitch_urdf_deg"], -2.3, delta=0.1)
+        self.assertAlmostEqual(rep_neg["residual_tilt_vs_urdf_deg"], 4.6, delta=0.15)
 
     def test_ground_calibration_closed_form_eliminates_tilt_and_lever_height(self):
         from scripts.sim2real import depth_box_perception as dp

@@ -37,6 +37,108 @@ class HangingTest(unittest.TestCase):
                 self.assertFalse(str(data["fault_reason"]))
             tracker.assert_not_called()
 
+    def test_pre_ground_hold_waits_for_enter_without_consuming_max_steps_and_o_key_estops(self):
+        meta = dict(joint_names=app.G1_29DOF_SDK_JOINT_NAMES, default_joint_pos=np.zeros(29),
+                    action_scale=np.ones(29), kp=np.full(29, 40.), kd=np.full(29, 2.),
+                    soft_lower=np.full(29, -2.), soft_upper=np.full(29, 2.))
+        tracker = Mock(return_value=np.zeros(29))
+
+        class FakeBridge:
+            def __init__(self, *_a, **_kw):
+                self.fault_reason = ""
+                self.write_failures = 0
+                self.mode_machine = 5
+                self.remote_keys = 0
+                self.remote_header_bad = False
+                self.cmds = []
+                self.damped = 0
+            def check_input(self): return 0
+            def connect_lowstate(self): pass
+            def activate_lowcmd(self, **_kw): pass
+            def read_state(self):
+                return (app.time.monotonic(), np.zeros(29), np.zeros(29), np.array([1., 0., 0., 0.]), np.zeros(3))
+            def send_command(self, q, kp, kd): self.cmds.append((q.copy(), kp.copy(), kd.copy()))
+            def enter_damping_and_hold(self, duration_sec=1.0):
+                self.damped = 10
+                return 10
+            def stop(self): pass
+
+        # 1) Pre-ground hold waits for Enter, then executes all 10 grounded steps cleanly.
+        keys = iter([None, None, None, None, "\n"] + [None] * 10 + ["\n", None, "y", "\n"])
+
+        class FakeKeys:
+            def __init__(self, **_kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def poll_key(self): return next(keys, None)
+
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "stand_handoff.npz"
+            argv = ["deploy", "--level", "2_stand", "--startup_ramp_sec", "0.04",
+                    "--max_steps", "10", "--damping_hold_sec", "0.02", "--log_out", str(log)]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(app, "build_inference_backends", return_value=(meta, tracker, None, True)), \
+                 patch.object(app, "UnitreeG1LowLevelBridge", FakeBridge), \
+                 patch.object(app, "_TerminalKeyReader", FakeKeys):
+                app.main()
+            with np.load(log) as data:
+                self.assertEqual(len(data["t"]), 13)
+                self.assertTrue(data["support_confirmed"])
+                self.assertEqual(int(data["support_wait_ticks"]), 3)
+                self.assertTrue((data["safety_mode"][-3:] == "ACTIVE").all())
+                self.assertEqual(str(data["fault_reason"]), "")
+                self.assertEqual(int(data["damping_writes"]), 10)
+
+        # 2) Pressing 'o' during support wait immediately triggers operator_estop_key + damping hold.
+        o_keys = iter([None] * 21 + ["o"])
+
+        class FakeOKeys:
+            def __init__(self, **_kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def poll_key(self): return next(o_keys, None)
+
+        with tempfile.TemporaryDirectory() as td:
+            log2 = Path(td) / "stand_estop.npz"
+            argv2 = ["deploy", "--level", "2_stand", "--no_wait_ground", "--startup_ramp_sec", "0.02",
+                     "--max_steps", "20", "--damping_hold_sec", "0.02", "--log_out", str(log2)]
+            with patch.object(sys, "argv", argv2), \
+                 patch.object(app, "build_inference_backends", return_value=(meta, tracker, None, True)), \
+                 patch.object(app, "UnitreeG1LowLevelBridge", FakeBridge), \
+                 patch.object(app, "_TerminalKeyReader", FakeOKeys):
+                with self.assertRaisesRegex(RuntimeError, "operator_estop_key"):
+                    app.main()
+            with np.load(log2) as data:
+                self.assertEqual(str(data["fault_reason"]), "operator_estop_key")
+                self.assertEqual(int(data["damping_writes"]), 10)
+
+    def test_signal_interrupt_runs_damping_hold_and_logs(self):
+        meta = dict(joint_names=app.G1_29DOF_SDK_JOINT_NAMES, default_joint_pos=np.zeros(29),
+                    action_scale=np.ones(29), kp=np.full(29, 20.), kd=np.ones(29),
+                    soft_lower=np.full(29, -2.), soft_upper=np.full(29, 2.))
+        tracker = Mock(return_value=np.zeros(29))
+        calls = {"n": 0}
+        orig_sleep = app.time.sleep
+
+        def fake_sleep(dt):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise app._SignalInterrupt("signal_sigterm")
+            orig_sleep(min(dt, 0.002))
+
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "sigterm.npz"
+            argv = ["deploy", "--level", "1_hanging", "--dry_run", "--startup_ramp_sec", "0.04",
+                    "--max_steps", "20", "--damping_hold_sec", "0.01", "--log_out", str(log)]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(app, "build_inference_backends", return_value=(meta, tracker, None, True)), \
+                 patch.object(app.time, "sleep", side_effect=fake_sleep):
+                with self.assertRaisesRegex(RuntimeError, "signal_sigterm"):
+                    app.main()
+            with np.load(log) as data:
+                self.assertEqual(str(data["fault_reason"]), "signal_sigterm")
+                self.assertGreater(int(data["damping_writes"]), 0)
+
 
 class EntryTests(unittest.TestCase):
     def test_readonly_results_are_saved(self):
@@ -149,6 +251,25 @@ class EntryTests(unittest.TestCase):
                 rt.main()
             run.assert_not_called()
 
+    def test_terminal_ignores_batched_confirmation_and_prioritizes_stop(self):
+        reader = app._TerminalKeyReader()
+        reader._fd = 1
+        with patch.object(app.select, "select", return_value=([1], [], [])), \
+             patch.object(app.os, "read", side_effect=[b"y\n", b"yo\n", b""]):
+            self.assertEqual(reader.poll_key(), "invalid")
+            self.assertEqual(reader.poll_key(), "o")
+            with self.assertRaisesRegex(RuntimeError, "disconnected"):
+                reader.poll_key()
+
+    def test_readonly_remote_requires_transition(self):
+        from scripts.sim2real import real_test as rt
+        with patch.object(rt.socket, "if_nametoindex"), patch.object(app, "UnitreeG1LowLevelBridge") as factory:
+            bridge = factory.return_value
+            bridge.check_input.side_effect = [0, 0, 1, 0]
+            self.assertTrue(rt.check_remote("mock")["released"])
+            bridge.activate_lowcmd.assert_not_called()
+            bridge.stop.assert_called_once()
+
     def test_no_missing_or_false_pass_for_failed_control(self):
         from scripts.sim2real import real_test as rt
         with tempfile.TemporaryDirectory() as td:
@@ -157,7 +278,7 @@ class EntryTests(unittest.TestCase):
                      fault_reason="", damping_writes=10, write_failures=0, task_latched=False,
                      loop_dt_ms=[3, 3], planner_worker_ms=[], planner_delivery_ms=[])
             self.assertFalse(rt.summary(path, "carry")["passed"])
-            self.assertTrue(rt.summary(path, "stand")["passed"])
+            self.assertFalse(rt.summary(path, "stand")["passed"])
 
     def test_summary_rejects_handoff_jump_slow_compute_and_truncated_runs(self):
         from scripts.sim2real import real_test as rt
@@ -213,6 +334,16 @@ class EntryTests(unittest.TestCase):
                 rt.run_controller(rt.parse(["hanging", "--net_if", "eth0"]), Path(td))
             ask.assert_not_called()
             run.assert_not_called()
+
+    def test_ros_noetic_env_rejected_in_control_and_guided_in_localization(self):
+        from scripts.sim2real import real_test as rt
+        from scripts.sim2real import real_localization as loc
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"ROS_DOMAIN_ID": "0", "ROS_DISTRO": "noetic"}):
+            with self.assertRaisesRegex(SystemExit, "ROS environment"):
+                rt.run_controller(rt.parse(["ground", "--net_if", "eth0"]), Path(td))
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"ROS_DOMAIN_ID": "42", "ROS_DISTRO": "noetic"}):
+            with self.assertRaisesRegex(RuntimeError, "ROS 1 Noetic"):
+                loc.launch("imu", Path(td))
 
 
 if __name__ == "__main__":

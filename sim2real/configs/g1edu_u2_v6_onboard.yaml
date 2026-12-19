@@ -11,6 +11,8 @@ release_baseline:
 hardware:
   robot_model: "G1_edu_u2"
   end_effector: "rubber_hand"          # 170 g/hand passive rubber palm
+  expected_mode_machine: 5             # Verified G1edu-U2 29-DoF rev_1_0 mode_machine
+  expected_mode_pr: 0                  # Parallel ankle/waist PR mode
   pc2_board: "Jetson Orin NX 16GB"     # Ubuntu 20.04.6, CUDA 11.4, TensorRT 8.5.2, Python 3.8.10
   eth_interface: "eth0"                # PC2: 192.168.123.164, PC1: 192.168.123.161, Mid-360: 192.168.123.120
 
@@ -31,6 +33,7 @@ sensors:
     width: 424
     height: 240
     fps: 30
+    rgb_warmup_frames: 45                              # Discard initial ~1.5s RGB frames for D435i AWB/AE convergence
     native_fov_deg: [87.0, 58.0]
     urdf_pos_in_torso_m: [0.05762, 0.01753, 0.42987]
     urdf_rpy_in_torso_rad: [0.0, 0.83078, 0.0]
@@ -81,6 +84,9 @@ safety:
   max_joint_step_rad: 0.95                             # Allows emergency balance recovery (~0.78 rad/step) without slew-rate phase lag
   max_joint_vel_rads: 28.0
   damping_kd_scale: 1.25
-  damping_hold_sec: 0.50                               # Continuous pure-damping hold duration on fault or Ctrl+C exit
+  damping_kd_min_leg_waist: 6.0                        # Floor kd (N*m*s/rad) for legs/waist in pure damping (independent of gain_scale)
+  damping_kd_min_arm: 3.0                              # Floor kd for shoulders/elbows in pure damping
+  damping_kd_min_wrist: 1.5                            # Floor kd for wrists in pure damping
+  damping_hold_sec: 1.00                               # Continuous pure-damping hold duration on fault, E-Stop, signal or exit
   lowcmd_tx_hz: 250.0                                  # Dedicated background LowCmd transmitter rate
   lowcmd_watchdog_timeout_ms: 50.0                     # Auto-fallback to pure damping if 50Hz loop stalls > 50ms

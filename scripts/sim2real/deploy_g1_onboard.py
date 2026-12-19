@@ -12,11 +12,15 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
+import os
+import select
+from itertools import count
+import signal
 import socket
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import yaml
@@ -58,7 +62,7 @@ from scripts.sim2real.pose_fusion_fsm import (  # noqa: E402
     BoxPoseFusionFSM,
     canonicalize_c4_quat_continuity,
 )
-from scripts.sim2real.safety_guard import SafetyConfig, SafetyGuard  # noqa: E402
+from scripts.sim2real.safety_guard import SafetyConfig, SafetyGuard, compute_damping_kd_sdk  # noqa: E402
 from scripts.sim2real.yoloe_pickup import CartonMasks  # noqa: E402
 
 
@@ -184,6 +188,9 @@ class RealSenseDepthThread:
         startup_frame_timeout_ms: int = 2500,
         steady_frame_timeout_ms: int = 200,
         ready_wait_timeout_sec: float = 4.0,
+        rgb_warmup_frames: int = 45,
+        drop_color_after_acquire: bool = True,
+        acquisition_enabled: bool = True,
     ) -> None:
         self.width = int(width)
         self.height = int(height)
@@ -191,6 +198,8 @@ class RealSenseDepthThread:
         self.startup_frame_timeout_ms = max(200, int(startup_frame_timeout_ms))
         self.steady_frame_timeout_ms = max(50, int(steady_frame_timeout_ms))
         self.ready_wait_timeout_sec = max(0.2, float(ready_wait_timeout_sec))
+        self.rgb_warmup_frames = max(0, int(rgb_warmup_frames))
+        self.drop_color_after_acquire = bool(drop_color_after_acquire)
         self.intr = DepthIntrinsics.from_fovy(self.width, self.height, fovy_deg=float(fovy_deg))
         self.lens_offset_in_link = (0.0, 0.0, 0.0)
         self.box_estimator = box_estimator
@@ -200,6 +209,11 @@ class RealSenseDepthThread:
         self._focus: BoxDetectionResult | None = None
         self._agree = 0
         self._acquired = threading.Event()
+        self._acquisition_enabled = threading.Event()
+        if acquisition_enabled:
+            self._acquisition_enabled.set()
+        self._rgb_warmup_done: int = 0
+        self.color_stream_dropped: bool = False
         self._lock = threading.Lock()
         self._latest_kin: OnboardKinematicsState | None = None
         self._latest_prev_pos_b: np.ndarray | None = None
@@ -218,6 +232,10 @@ class RealSenseDepthThread:
         self._worker_done = threading.Event()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def enable_acquisition(self) -> None:
+        """Allow YOLOE carton acquisition once the robot is grounded and stationary."""
+        self._acquisition_enabled.set()
 
     def update_kinematics(
         self,
@@ -323,8 +341,11 @@ class RealSenseDepthThread:
         )
 
         def _loop() -> None:
+            nonlocal depth_scale
             last_depth = last_color = -1
             has_raw_frame = False
+            color_active = self.carton_masks is not None
+            warmup_left = self.rgb_warmup_frames if color_active else 0
             try:
                 while not self._stop_evt.is_set():
                     wait_ms = self.steady_frame_timeout_ms if has_raw_frame else self.startup_frame_timeout_ms
@@ -336,7 +357,7 @@ class RealSenseDepthThread:
                     has_raw_frame = True
                     self._raw_depth_frames += 1
                     rgb = None
-                    if self.carton_masks is not None:
+                    if color_active:
                         if d_frame.get_frame_number() <= last_depth:
                             continue
                         last_depth = d_frame.get_frame_number()
@@ -355,10 +376,35 @@ class RealSenseDepthThread:
                                 self._sync_time_skew += 1
                                 continue
                             last_color = color.get_frame_number()
+                            if warmup_left > 0:
+                                warmup_left -= 1
+                                self._rgb_warmup_done += 1
+                                with self._lock:
+                                    self.last_capture_sec = received
+                                    self._frame_ready.set()
+                                continue
+                            if not self._acquisition_enabled.is_set():
+                                with self._lock:
+                                    self.last_capture_sec = received
+                                    self._frame_ready.set()
+                                continue
                             aligned = align.process(frames).get_color_frame()
                             rgb = np.asanyarray(aligned.get_data())
                     dep_m = np.asanyarray(d_frame.get_data()).astype(np.float32) * depth_scale
                     self.process_frame_once(dep_m, rgb, received)
+                    if color_active and self.drop_color_after_acquire and self._acquired.is_set():
+                        # Drop the 640x480 RGB stream once carton acquisition completes so runtime
+                        # depth tracking never stalls on Color sync/USB bandwidth.
+                        pipe.stop()
+                        cfg_depth = rs.config()
+                        cfg_depth.enable_stream(rs.stream.depth, self.width, self.height, rs.format.z16, self.fps)
+                        prof_d = pipe.start(cfg_depth)
+                        d_sensor = prof_d.get_device().first_depth_sensor()
+                        depth_scale = float(d_sensor.get_depth_scale())
+                        color_active = False
+                        self.color_stream_dropped = True
+                        has_raw_frame = False
+                        last_depth = -1
             except Exception as exc:
                 detail = str(exc).strip()
                 self.error = (
@@ -470,6 +516,114 @@ def probe_motion_switcher_readonly() -> str:
         return f"unavailable({type(exc).__name__})"
 
 
+REMOTE_HEAD_0 = 0x55
+REMOTE_HEAD_1 = 0x51
+REMOTE_MASK_L2_B = 0x0220  # Unitree wireless_remote bitmask: L2 (0x0020) | B (0x0200)
+
+
+class _SignalInterrupt(KeyboardInterrupt):
+    """Raised on SIGTERM / SIGHUP so controller runs full damping hold and black-box logging."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _TerminalKeyReader:
+    """Non-blocking single-key reader on Linux TTY (`o` E-Stop, `Enter`/`]` confirm ground). Disabled for dry runs."""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self._enabled = bool(enabled)
+        self._fd: int | None = None
+        self._old_attrs: Any = None
+
+    def __enter__(self) -> "_TerminalKeyReader":
+        if not self._enabled:
+            return self
+        try:
+            if not sys.stdin.isatty():
+                raise RuntimeError("Interactive terminal required")
+            import termios
+            import tty
+
+            fd = sys.stdin.fileno()
+            self._old_attrs = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self._fd = fd
+        except Exception:
+            self._fd = None
+            self._old_attrs = None
+            raise RuntimeError("Cannot initialize operator terminal")
+        return self
+
+    def poll_key(self) -> str | None:
+        if self._fd is None:
+            return None
+        ready, _, _ = select.select([self._fd], [], [], 0.0)
+        if not ready:
+            return None
+        data = os.read(self._fd, 4096)
+        if not data:
+            raise RuntimeError("Operator terminal disconnected")
+        if b"o" in data.lower():
+            return "o"
+        # Ignore pasted/batched confirmations. Require two distinct key events.
+        return data.decode("ascii", errors="replace") if len(data) == 1 else "invalid"
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._fd is not None and self._old_attrs is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_attrs)
+            except Exception:
+                pass
+        self._fd = None
+        self._old_attrs = None
+
+
+def decode_wireless_remote_keys(raw: Any) -> tuple[bool, int]:
+    """Decode 40-byte Unitree `wireless_remote` into `(valid_frame, key_mask)`.
+
+    Returns `(False, 0)` when absent or all-zero (remote off), `(True, keys)` for header `0x55 0x51`,
+    and `(False, -1)` for a non-zero malformed header.
+    """
+    if raw is None:
+        return False, 0
+    try:
+        if len(raw) != 40:
+            return False, -1
+        b0, b1 = int(raw[0]) & 0xFF, int(raw[1]) & 0xFF
+        if b0 == REMOTE_HEAD_0 and b1 == REMOTE_HEAD_1:
+            return True, (int(raw[2]) & 0xFF) | ((int(raw[3]) & 0xFF) << 8)
+        if b0 == 0 and b1 == 0:
+            return False, 0
+        return False, -1
+    except (TypeError, ValueError, IndexError):
+        return False, -1
+
+
+def validate_lowstate_meta(
+    mode_machine: int,
+    mode_pr: int,
+    motor_states: Sequence[int],
+    *,
+    expected_mode_machine: int | None = 5,
+    expected_mode_pr: int | None = 0,
+) -> None:
+    """Validate hardware identity (`mode_machine`), parallel mode (`mode_pr`), and 29 joint fault flags."""
+    if expected_mode_machine is not None and int(mode_machine) != int(expected_mode_machine):
+        raise ValueError(f"unexpected_mode_machine({int(mode_machine)})")
+    if expected_mode_pr is not None and int(mode_pr) != int(expected_mode_pr):
+        raise ValueError(f"unexpected_mode_pr({int(mode_pr)})")
+    if len(motor_states) < 29:
+        raise ValueError("invalid_motor_states")
+    for idx in range(29):
+        st = int(motor_states[idx])
+        if st != 0:
+            raise ValueError(f"motor_fault(j{idx}=0x{st & 0xFFFFFFFF:08x})")
+
+
 def require_idle_controller(msc: Any, release: bool, on_released: Any = None) -> None:
     """Fail closed if motion ownership cannot be positively confirmed."""
     def active() -> bool:
@@ -486,10 +640,11 @@ def require_idle_controller(msc: Any, release: bool, on_released: Any = None) ->
         raise RuntimeError("Native motion controller not released")
     if on_released is not None:
         on_released()
-    for _ in range(10):
-        time.sleep(0.02)
+    for idx in range(20):
         if not active():
             return
+        if idx < 19:
+            time.sleep(0.005)
     raise RuntimeError("Native motion controller still active after release")
 
 
@@ -512,14 +667,22 @@ class UnitreeG1LowLevelBridge:
         default_q_sdk: np.ndarray | None = None,
         kd_nominal_sdk: np.ndarray | None = None,
         damping_kd_scale: float = 1.25,
+        damping_kd_sdk: np.ndarray | None = None,
         tx_hz: float = 250.0,
         cmd_watchdog_timeout_sec: float = 0.050,
+        expected_mode_machine: int | None = 5,
+        expected_mode_pr: int | None = 0,
+        max_consecutive_crc_errors: int = 3,
+        lowstate_timeout_sec: float = 0.040,
     ) -> None:
         self.network_interface = network_interface
         self.dry_run = bool(dry_run)
         self.tx_hz = max(50.0, float(tx_hz))
         self.cmd_watchdog_timeout_sec = max(0.015, float(cmd_watchdog_timeout_sec))
         self._damping_kd_scale = float(damping_kd_scale)
+        self.expected_mode_machine = None if expected_mode_machine is None else int(expected_mode_machine)
+        self.expected_mode_pr = None if expected_mode_pr is None else int(expected_mode_pr)
+        self._max_consec_crc_errors = max(1, int(max_consecutive_crc_errors))
 
         self._lock = threading.Lock()
         self._tx_hw_lock = threading.Lock()
@@ -533,15 +696,35 @@ class UnitreeG1LowLevelBridge:
         self._gyro = np.zeros(3, dtype=np.float64)
         self._mode_machine: int = 5 if self.dry_run else 0
         self._last_rx_sec = time.monotonic()
+        self._last_rx_tick: int | None = None
+        self._latest_raw_msg: Any = None
+        self._latest_raw_rx_sec: float = 0.0
+        self._raw_rx_seq: int = 0
+        self._ingested_rx_seq: int = 0
+        self.lowstate_timeout_sec = float(lowstate_timeout_sec)
+        if not math.isfinite(self.lowstate_timeout_sec) or self.lowstate_timeout_sec <= 0:
+            raise ValueError("Invalid LowState timeout")
+        self._remote_valid = False
+        self._validated_keys = None
+        self._remote_keys: int = 0
+        self._remote_header_bad: bool = False
+        self.crc_error_count: int = 0
+        self._consec_crc_errors: int = 0
+        self.stale_tick_count: int = 0
 
         self._kd_nominal_sdk = (
             np.full(29, 2.0, dtype=np.float64)
             if kd_nominal_sdk is None
             else np.asarray(kd_nominal_sdk, dtype=np.float64).reshape(29).copy()
         )
+        self._damping_kd_sdk = (
+            compute_damping_kd_sdk(self._kd_nominal_sdk, damping_kd_scale=self._damping_kd_scale)
+            if damping_kd_sdk is None
+            else np.asarray(damping_kd_sdk, dtype=np.float64).reshape(29).copy()
+        )
         self._cmd_q = self._q_sdk.copy()
         self._cmd_kp = np.zeros(29, dtype=np.float64)
-        self._cmd_kd = self._kd_nominal_sdk.copy()
+        self._cmd_kd = self._damping_kd_sdk.copy()
         self._last_cmd_refresh_sec: float = 0.0
         self._lowstate_connected = False
         self._publisher_ready = False
@@ -553,7 +736,8 @@ class UnitreeG1LowLevelBridge:
         self.write_failures = 0
         self.last_success_sec = 0.0
         self._first_command_sec = 0.0
-        if (not np.isfinite(self._kd_nominal_sdk).all() or
+        if (not np.isfinite(self._kd_nominal_sdk).all() or not np.isfinite(self._damping_kd_sdk).all() or
+                np.any(self._damping_kd_sdk <= 0) or
                 not np.isfinite([tx_hz, cmd_watchdog_timeout_sec, self._damping_kd_scale]).all()):
             raise ValueError("Invalid damping metadata")
 
@@ -561,11 +745,13 @@ class UnitreeG1LowLevelBridge:
         self.damping_packet_count: int = 0
         self.last_tx_mode_machine: int = 0
         self.last_tx_kp_sdk: np.ndarray = np.zeros(29, dtype=np.float64)
+        self.last_tx_kd_sdk: np.ndarray = np.zeros(29, dtype=np.float64)
 
         self._sub: Any = None
         self._sdk_pub: Any = None
         self._sdk_cmd: Any = None
         self._crc_fn: Any = None
+        self._lowstate_crc_fn: Any = None
         self._tx_stop_evt = threading.Event()
         self._tx_thread: threading.Thread | None = None
 
@@ -573,6 +759,116 @@ class UnitreeG1LowLevelBridge:
         with self._lock:
             self.fault_reason = self.fault_reason or reason
             self._damping_latched = True
+
+    def _on_raw_lowstate(self, msg: Any, now: float | None = None) -> None:
+        """Latch remote faults on receipt. Actual actuation also depends on TX and DDS."""
+        rx_now = time.monotonic() if now is None else float(now)
+        valid_rem, keys = decode_wireless_remote_keys(getattr(msg, "wireless_remote", None))
+        with self._lock:
+            self._latest_raw_msg = msg
+            self._latest_raw_rx_sec = rx_now
+            self._raw_rx_seq += 1
+            self._remote_valid = valid_rem
+            if valid_rem:
+                self._remote_keys = keys
+                self._remote_header_bad = False
+                if (keys & REMOTE_MASK_L2_B) == REMOTE_MASK_L2_B:
+                    self.fault_reason = self.fault_reason or "remote_estop_l2_b"
+                    self._damping_latched = True
+            else:
+                self._remote_header_bad = keys == -1
+                if self._cmd_armed:
+                    self.fault_reason = self.fault_reason or "remote_invalid"
+                    self._damping_latched = True
+
+    def _ingest_latest_msg(self) -> bool:
+        """Validate latest staged `LowState_` at 50Hz: CRC32, monotonic `tick`, `mode_machine`, `mode_pr`, `motorstate`."""
+        from scripts.sim2real.kinematics_np import quat_normalize_np
+
+        with self._lock:
+            msg = self._latest_raw_msg
+            rx_now = self._latest_raw_rx_sec
+            seq = self._raw_rx_seq
+            if msg is None or seq == self._ingested_rx_seq:
+                return False
+
+        # 1. CRC32 integrity verification on the consumed sample (avoids 1kHz Python pack overhead / GIL contention).
+        if self._lowstate_crc_fn is not None and hasattr(msg, "crc"):
+            try:
+                calc_crc = int(self._lowstate_crc_fn(msg)) & 0xFFFFFFFF
+                msg_crc = int(msg.crc) & 0xFFFFFFFF
+                crc_ok = calc_crc == msg_crc
+            except Exception:
+                crc_ok = False
+            if not crc_ok:
+                with self._lock:
+                    self._ingested_rx_seq = seq
+                    self.crc_error_count += 1
+                    self._consec_crc_errors += 1
+                    if self._consec_crc_errors >= self._max_consec_crc_errors:
+                        self.fault_reason = self.fault_reason or "lowstate_crc_error"
+                        self._damping_latched = True
+                return False
+            with self._lock:
+                self._consec_crc_errors = 0
+
+        # 2. Strictly advancing 1ms `tick` freshness guard (rejects replayed/frozen PC1 frames).
+        tick_val: int | None = None
+        if hasattr(msg, "tick"):
+            try:
+                tick_val = int(msg.tick) & 0xFFFFFFFF
+            except (TypeError, ValueError, OverflowError):
+                self._latch_fault("invalid_lowstate_tick")
+                with self._lock:
+                    self._ingested_rx_seq = seq
+                return False
+            with self._lock:
+                prev_tick = self._last_rx_tick
+            if prev_tick is not None:
+                delta = (tick_val - prev_tick) & 0xFFFFFFFF
+                if delta == 0 or delta >= 0x80000000:
+                    with self._lock:
+                        self._ingested_rx_seq = seq
+                        self.stale_tick_count += 1
+                    return False
+
+        # 3. Extract and validate 29 joints, IMU, hardware mode metadata, and per-motor fault flags.
+        try:
+            q = np.array([msg.motor_state[i].q for i in range(29)], dtype=np.float64)
+            qd = np.array([msg.motor_state[i].dq for i in range(29)], dtype=np.float64)
+            motor_states = [int(msg.motor_state[i].motorstate) for i in range(29)]
+            raw_quat = np.asarray(msg.imu_state.quaternion, dtype=np.float64)
+            gyro = np.asarray(msg.imu_state.gyroscope, dtype=np.float64).copy()
+            mode_m = int(msg.mode_machine)
+            mode_pr = int(msg.mode_pr)
+            validate_lowstate(q, qd, raw_quat, gyro)
+            validate_lowstate_meta(
+                mode_m,
+                mode_pr,
+                motor_states,
+                expected_mode_machine=self.expected_mode_machine,
+                expected_mode_pr=self.expected_mode_pr,
+            )
+        except (IndexError, TypeError, AttributeError, ValueError, OverflowError) as exc:
+            detail = str(exc).strip()
+            self._latch_fault(detail or "invalid_lowstate")
+            with self._lock:
+                self._ingested_rx_seq = seq
+            return False  # Keep the last finite sample for damping.
+
+        valid, keys = decode_wireless_remote_keys(getattr(msg, "wireless_remote", None))
+        quat = quat_normalize_np(raw_quat)
+        with self._lock:
+            self._validated_keys = keys if valid else None
+            self._q_sdk = q
+            self._qd_sdk = qd
+            self._quat_wxyz = quat
+            self._gyro = gyro
+            self._mode_machine = mode_m
+            self._last_rx_tick = tick_val
+            self._last_rx_sec = rx_now
+            self._ingested_rx_seq = seq
+        return True
 
     def connect_lowstate(self) -> None:
         """Subscribe to `rt/lowstate` without touching `MotionSwitcher` or publishing `rt/lowcmd`."""
@@ -584,54 +880,60 @@ class UnitreeG1LowLevelBridge:
                 self._lowstate_connected = True
             return
 
-        from scripts.sim2real.kinematics_np import quat_normalize_np
         from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber  # type: ignore
         from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_  # type: ignore
+        from unitree_sdk2py.utils.crc import CRC  # type: ignore
 
         ChannelFactoryInitialize(0, self.network_interface)
-
-        def _on_state(msg: Any) -> None:
-            now = time.monotonic()
-            try:
-                q = np.array([msg.motor_state[i].q for i in range(29)], dtype=np.float64)
-                qd = np.array([msg.motor_state[i].dq for i in range(29)], dtype=np.float64)
-                raw_quat = np.asarray(msg.imu_state.quaternion, dtype=np.float64)
-                gyro = np.asarray(msg.imu_state.gyroscope, dtype=np.float64).copy()
-                mode_m = int(msg.mode_machine)
-                validate_lowstate(q, qd, raw_quat, gyro)
-            except (IndexError, TypeError, AttributeError, ValueError, OverflowError):
-                self._latch_fault("invalid_lowstate")
-                return  # Keep the last finite sample for damping.
-            quat = quat_normalize_np(raw_quat)
-            with self._lock:
-                self._q_sdk = q
-                self._qd_sdk = qd
-                self._quat_wxyz = quat
-                self._gyro = gyro
-                self._mode_machine = mode_m
-                self._last_rx_sec = now
-
+        self._lowstate_crc_fn = CRC().Crc
         self._sub = ChannelSubscriber("rt/lowstate", LowState_)
-        self._sub.Init(_on_state, 10)
+        self._sub.Init(self._on_raw_lowstate, 10)
         t_wait = time.monotonic()
         while time.monotonic() - t_wait < 2.0:
+            self._ingest_latest_msg()
             with self._lock:
+                if self.fault_reason:
+                    raise RuntimeError(self.fault_reason)
                 if self._last_rx_sec > t_wait:
                     self._lowstate_connected = True
                     return
             time.sleep(0.01)
-        raise TimeoutError(f"No `rt/lowstate` received on '{self.network_interface}' within 2.0 s.")
+        raise TimeoutError(f"No valid `rt/lowstate` received on '{self.network_interface}' within 2.0 s.")
+
+    def _check_input_locked(self, now: float, *, idle: bool) -> int:
+        if self.fault_reason:
+            raise RuntimeError(self.fault_reason)
+        if not self._remote_valid or self._validated_keys is None:
+            raise RuntimeError("remote_invalid")
+        if not 0 <= now - self._last_rx_sec <= self.lowstate_timeout_sec:
+            raise RuntimeError("lowstate_expired")
+        if idle and (self._remote_keys or self._validated_keys):
+            raise RuntimeError("remote_pressed")
+        return self._validated_keys
+
+    def check_input(self, *, idle: bool = True) -> int:
+        self._ingest_latest_msg()
+        with self._lock:
+            return self._check_input_locked(time.monotonic(), idle=idle)
 
     def _mark_lowcmd_active(self) -> None:
         self._lowcmd_active = True
 
-    def activate_lowcmd(self, release_motion_switcher: bool = False) -> None:
+    def activate_lowcmd(
+        self,
+        release_motion_switcher: bool = False,
+        *,
+        initial_hold_kp_sdk: np.ndarray | None = None,
+        initial_hold_kd_sdk: np.ndarray | None = None,
+    ) -> None:
         """Initialize `rt/lowcmd` publisher BEFORE releasing `MotionSwitcher`, eliminating any unprotected handoff gap."""
         if self._lowcmd_active:
             return
         if not self._lowstate_connected:
             self.connect_lowstate()
 
+        if not self.dry_run:
+            self._ingest_latest_msg()
         if self.fault_reason:
             raise RuntimeError(self.fault_reason)
         if not self.dry_run:
@@ -653,11 +955,42 @@ class UnitreeG1LowLevelBridge:
             msc = MotionSwitcherClient()
             msc.SetTimeout(3.0)
             msc.Init()
+            self.check_input()
             require_idle_controller(msc, release_motion_switcher, on_released=self._mark_lowcmd_active)
+            # CheckMode/ReleaseMode can block. Never arm with the pre-RPC snapshot.
+            deadline = time.monotonic() + self.lowstate_timeout_sec
+            while not self._ingest_latest_msg():
+                if self.fault_reason or time.monotonic() >= deadline:
+                    raise RuntimeError(self.fault_reason or "no_fresh_lowstate_after_handoff")
+                time.sleep(0.001)
+            with self._lock:
+                self._check_input_locked(time.monotonic(), idle=True)
         else:
             self._publisher_ready = True
 
         self._lowcmd_active = True
+        if initial_hold_kp_sdk is not None or initial_hold_kd_sdk is not None:
+            # Arm immediate posture/damping hold right after release so there is zero gap before the 50Hz loop ticks.
+            with self._lock:
+                if not self.dry_run:
+                    self._check_input_locked(time.monotonic(), idle=True)
+                self._cmd_q = self._q_sdk.copy()
+                self._cmd_kp = (
+                    np.zeros(29, dtype=np.float64)
+                    if initial_hold_kp_sdk is None
+                    else np.asarray(initial_hold_kp_sdk, dtype=np.float64).reshape(29).copy()
+                )
+                self._cmd_kd = (
+                    self._damping_kd_sdk.copy()
+                    if initial_hold_kd_sdk is None
+                    else np.asarray(initial_hold_kd_sdk, dtype=np.float64).reshape(29).copy()
+                )
+                now_arm = time.monotonic()
+                self._last_cmd_refresh_sec = now_arm
+                self._first_command_sec = now_arm
+                self._cmd_armed = True
+            self._write_lowcmd_once()
+
         self._tx_stop_evt.clear()
         tx_dt = 1.0 / self.tx_hz
 
@@ -686,6 +1019,12 @@ class UnitreeG1LowLevelBridge:
                 if not self._cmd_armed:
                     return
                 now = time.monotonic()
+                if not self.dry_run and not self._damping_latched:
+                    try:
+                        self._check_input_locked(now, idle=self.tx_packet_count == 0)
+                    except RuntimeError as exc:
+                        self.fault_reason = self.fault_reason or str(exc)
+                        self._damping_latched = True
                 is_stale = (now - self._last_cmd_refresh_sec) > self.cmd_watchdog_timeout_sec
                 if self._damping_latched or is_stale:
                     if is_stale and not self._damping_latched:
@@ -694,7 +1033,7 @@ class UnitreeG1LowLevelBridge:
                         self.fault_reason = self.fault_reason or "command_watchdog"
                     q_out = np.where(np.isfinite(self._q_sdk), self._q_sdk, 0.0)
                     kp_out = np.zeros(29, dtype=np.float64)
-                    kd_out = self._kd_nominal_sdk * self._damping_kd_scale
+                    kd_out = self._damping_kd_sdk.copy()
                     is_damping_pkt = True
                 else:
                     q_out = self._cmd_q.copy()
@@ -738,8 +1077,11 @@ class UnitreeG1LowLevelBridge:
                 self.damping_packet_count += int(is_damping_pkt)
                 self.last_tx_mode_machine = mode_machine
                 self.last_tx_kp_sdk = kp_out.copy()
+                self.last_tx_kd_sdk = kd_out.copy()
 
     def read_state(self) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not self.dry_run:
+            self._ingest_latest_msg()
         with self._lock:
             if self.dry_run:
                 self._last_rx_sec = time.monotonic()
@@ -750,6 +1092,16 @@ class UnitreeG1LowLevelBridge:
                 self._quat_wxyz.copy(),
                 self._gyro.copy(),
             )
+
+    @property
+    def remote_keys(self) -> int:
+        with self._lock:
+            return int(self._remote_keys)
+
+    @property
+    def remote_header_bad(self) -> bool:
+        with self._lock:
+            return bool(self._remote_header_bad)
 
     @property
     def mode_machine(self) -> int:
@@ -1022,7 +1374,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--calib_d435_xyz_m", type=float, nargs=3, default=None)
     p.add_argument("--lio_udp_port", type=int, default=None)
     p.add_argument("--startup_ramp_sec", type=float, default=None, help="Override `safety.startup_ramp_sec` (`2.5s`).")
-    p.add_argument("--damping_hold_sec", type=float, default=None, help="Override `safety.damping_hold_sec` (`0.5s`).")
+    p.add_argument("--damping_hold_sec", type=float, default=None, help="Override `safety.damping_hold_sec` (`1.0s`).")
+    p.add_argument("--no_wait_ground", action="store_true",
+                   help="Skip suspended pre-ground hold & Enter confirmation (auto-enabled in --dry_run and 1_hanging).")
     p.add_argument("--max_steps", type=int, default=1500, help="Max 50Hz control steps (`1500 = 30s`).")
     p.add_argument("--log_out", type=str, default=str(_FUSION_ROOT / "sim2real" / "logs" / "onboard_run.npz"))
     p.add_argument("--check_ground_calib", action="store_true", help="Run zero-tool ground RANSAC vs FK extrinsic check & exit.")
@@ -1077,14 +1431,19 @@ def main(argv=None) -> dict | None:
         args.startup_ramp_sec if args.startup_ramp_sec is not None else safe_yaml.get("startup_ramp_sec", 2.5)
     )
     damping_hold_sec = float(
-        args.damping_hold_sec if args.damping_hold_sec is not None else safe_yaml.get("damping_hold_sec", 0.50)
+        args.damping_hold_sec if args.damping_hold_sec is not None else safe_yaml.get("damping_hold_sec", 1.00)
     )
+    expected_mode_machine = hw_cfg.get("expected_mode_machine", 5)
+    expected_mode_pr = hw_cfg.get("expected_mode_pr", 0)
+    rgb_warmup_frames = int(d435_cfg.get("rgb_warmup_frames", 45))
     soft_limit_factor = float(safe_yaml.get("soft_joint_limit_factor", 0.90))
     tracker_hz = float(rt_yaml.get("tracker_hz", 50.0))
     control_dt = 1.0 / max(10.0, tracker_hz)
 
     enable_gen = args.level == "4_autonomous"
     enable_cam = (args.level in ("3_stand_vision", "4_autonomous") or args.check_ground_calib) and (not args.dry_run)
+    is_grounded_mode = args.level != "1_hanging"
+    wait_ground = is_grounded_mode and (not args.dry_run) and (not args.no_wait_ground)
 
     if not args.yoloe and (args.pickup_xy is not None or args.check_box):
         raise ValueError("--pickup_xy and --check_box require --yoloe")
@@ -1103,7 +1462,9 @@ def main(argv=None) -> dict | None:
     )
     box_estimator = DepthBoxEstimator(box_dims_xyz=box_dims, T_torso_from_opt=T_torso_opt)
 
-    def make_camera() -> RealSenseDepthThread:
+    def make_camera(
+        *, drop_color_after_acquire: bool = True, acquisition_enabled: bool = True,
+    ) -> RealSenseDepthThread:
         return RealSenseDepthThread(
             width=int(d435_cfg.get("width", 424)),
             height=int(d435_cfg.get("height", 240)),
@@ -1111,12 +1472,20 @@ def main(argv=None) -> dict | None:
             fovy_deg=float(d435_cfg.get("native_fov_deg", [87.0, 58.0])[1]),
             box_estimator=None if args.check_ground_calib else box_estimator,
             carton_masks=masks, pickup_xy=pickup_xy, box_spec=box_cfg,
+            rgb_warmup_frames=rgb_warmup_frames,
+            drop_color_after_acquire=drop_color_after_acquire,
+            acquisition_enabled=acquisition_enabled,
         )
 
     # Both checks use LowState only, without loading policies or activating LowCmd.
     if args.check_ground_calib or args.check_box:
-        sdk_ro = UnitreeG1LowLevelBridge(net_if, dry_run=args.dry_run)
-        cam_ro = make_camera()
+        sdk_ro = UnitreeG1LowLevelBridge(
+            net_if,
+            dry_run=args.dry_run,
+            expected_mode_machine=expected_mode_machine,
+            expected_mode_pr=expected_mode_pr,
+        )
+        cam_ro = make_camera(drop_color_after_acquire=False, acquisition_enabled=True)
         try:
             sdk_ro.start(release_motion_switcher=False, read_only=True)
             cam_ro.start()
@@ -1210,6 +1579,9 @@ def main(argv=None) -> dict | None:
         max_joint_step_rad=float(safe_yaml.get("max_joint_step_rad", 0.95)),
         max_joint_vel_rads=float(safe_yaml.get("max_joint_vel_rads", 28.0)),
         damping_kd_scale=float(safe_yaml.get("damping_kd_scale", 1.25)),
+        damping_kd_min_leg_waist=float(safe_yaml.get("damping_kd_min_leg_waist", 6.0)),
+        damping_kd_min_arm=float(safe_yaml.get("damping_kd_min_arm", 3.0)),
+        damping_kd_min_wrist=float(safe_yaml.get("damping_kd_min_wrist", 1.5)),
     )
     safety = SafetyGuard(
         safety_cfg,
@@ -1249,8 +1621,12 @@ def main(argv=None) -> dict | None:
         default_q_sdk=def_q_sdk,
         kd_nominal_sdk=kd_sdk * gain_scale,
         damping_kd_scale=safety_cfg.damping_kd_scale,
+        damping_kd_sdk=safety.damping_kd_sdk,
+        lowstate_timeout_sec=safety_cfg.lowstate_timeout_sec,
         tx_hz=float(safe_yaml.get("lowcmd_tx_hz", 250.0)),
         cmd_watchdog_timeout_sec=float(safe_yaml.get("lowcmd_watchdog_timeout_ms", 50.0)) * 1.0e-3,
+        expected_mode_machine=expected_mode_machine,
+        expected_mode_pr=expected_mode_pr,
     )
 
     cam_thread: RealSenseDepthThread | None = None
@@ -1273,6 +1649,9 @@ def main(argv=None) -> dict | None:
     if not np.isfinite([*args.target_pos_w, args.target_yaw_deg, tracker_hz, startup_ramp_sec,
                         damping_hold_sec, lio_watchdog_timeout_sec, lio_startup_timeout_sec]).all():
         raise ValueError("Nonfinite target or timing")
+    wait_support = not args.dry_run and args.level in ("2_stand", "3_stand_vision")
+    support_confirmed = False
+    support_armed = False
     fault = ""
     first_block_ready = False
     camera_streak = 0
@@ -1289,6 +1668,24 @@ def main(argv=None) -> dict | None:
         "fsm_state": [],
         "safety_mode": [],
     }
+
+    prev_sig_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is None:
+                continue
+
+            def _make_sig_handler(reason_tag: str):
+                def _handler(_signum: int, _frame: Any) -> None:
+                    raise _SignalInterrupt(reason_tag)
+                return _handler
+
+            try:
+                prev_sig_handlers[sig_num] = signal.getsignal(sig_num)
+                signal.signal(sig_num, _make_sig_handler(f"signal_{sig_name.lower()}"))
+            except (ValueError, OSError):
+                pass
 
     try:
         # =====================================================================
@@ -1307,21 +1704,26 @@ def main(argv=None) -> dict | None:
                     raise RuntimeError("Generator missed its preflight deadline")
         sdk.connect_lowstate()
         rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
+        if not args.dry_run:
+            sdk.check_input()
         proj_grav = quat_to_rotmat_np(quat_p).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
         kin_st = kin_engine.compute_state(q_sdk, project_gravity_pelvis=proj_grav)
 
         if enable_cam:
-            cam_thread = make_camera()
+            cam_thread = make_camera(drop_color_after_acquire=True, acquisition_enabled=not wait_ground)
             cam_thread.update_kinematics(kin_st, prev_obj_pos_b=None)
             cam_thread.start()
-            if masks is not None:
+            if masks is not None and not wait_ground:
                 cam_thread.wait_for_carton(sdk, kin_engine)
-            time.sleep(0.4)
+                time.sleep(0.4)
+            elif not wait_ground:
+                time.sleep(0.4)
 
         if enable_gen and (not args.dry_run):
             last_lio_stamp, T_wlio_mid_init = wait_for_initial_lio_packet(lio_sock, timeout_sec=lio_startup_timeout_sec)
         else:
             T_wlio_mid_init = np.eye(4, dtype=np.float64)
+        T_wlio_mid_latest = T_wlio_mid_init.copy()
 
         rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
         proj_grav = quat_to_rotmat_np(quat_p).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
@@ -1340,7 +1742,7 @@ def main(argv=None) -> dict | None:
             camera_error = camera_fault(cam_thread, time.monotonic(), camera_timeout)
             if camera_error:
                 raise RuntimeError(camera_error)
-            if masks is not None:
+            if masks is not None and not wait_ground:
                 cam_thread.require_carton(kin_st, camera_timeout)
         rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
         if enable_gen and not args.dry_run and time.monotonic() - last_lio_rx_sec >= lio_watchdog_timeout_sec:
@@ -1348,173 +1750,430 @@ def main(argv=None) -> dict | None:
         if time.monotonic() - rx_sec > safety_cfg.lowstate_timeout_sec:
             raise RuntimeError("LowState expired before takeover")
         validate_lowstate(q_sdk, qd_sdk, quat_p, gyro_p)
+        if not args.dry_run:
+            sdk.check_input()
 
-        # Preflight passed -> release MotionSwitcher (if requested), start 250Hz LowCmd TX & begin STARTUP_RAMP!
-        sdk.activate_lowcmd(release_motion_switcher=args.release_motion_switcher)
-        rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
-        proj_grav = quat_to_rotmat_np(quat_p).T @ np.array([0.0, 0.0, -1.0])
-        kin_st = kin_engine.compute_state(q_sdk, project_gravity_pelvis=proj_grav)
-        t_ramp_start = time.monotonic()
-        safety.reset(q_sdk, t_ramp_start)
-        q_startup0_pol = q_sdk[sdk_to_pol].copy()
-
-        # Grounded modes MUST keep 50Hz Tracker closed-loop balance active during 2.5s `STARTUP_RAMP`
-        # (with Generator strictly frozen!) because ankle passive kp=28.5 is <25% of toppling stiffness M*g*h!
-        is_grounded_mode = args.level != "1_hanging"
-        if is_grounded_mode:
-            stand_box_pos_b = np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64)
-            stand_init_obs = RuntimeObservation(
-                base_ang_vel=gyro_p,
-                project_gravity=proj_grav,
-                q_pol=q_startup0_pol,
-                qd_pol=qd_sdk[sdk_to_pol],
-                tracker_obj_pos_b=stand_box_pos_b,
-                tracker_obj_ori_6d=np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
-                gen_obj_pos_b=stand_box_pos_b,
-                gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
-                target_obj_pos_b=stand_box_pos_b,
-                target_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
-                pelvis_z_m=kin_st.pelvis_height_above_floor_m,
-                max_ankle_z_m=kin_st.max_ankle_height_m,
-                obj_z_m=box_rest_z,
-                obj_speed_mps=0.0,
-                goal_dist_xy_m=0.0,
+        with _TerminalKeyReader(enabled=not args.dry_run) as key_reader:
+            sdk.activate_lowcmd(
+                release_motion_switcher=args.release_motion_switcher,
+                initial_hold_kp_sdk=safety.kp_sdk,
+                initial_hold_kd_sdk=safety.kd_sdk,
             )
-            runtime.reset(stand_init_obs, initial_fixed_cmd_bfs=runtime.build_stand_cmd_bfs(q_startup0_pol))
-            runtime.step_count = 0
 
-        runtime_active = False
-        fusion_initialized = False
-        hold_safe_stand_no_box = False
-        fixed_stand_bfs: np.ndarray | None = None if enable_gen else runtime.build_stand_cmd_bfs(def_q_pol)
-        last_cam_seq = -1
-        last_det: BoxDetectionResult | None = None
+            # =================================================================
+            # PHASE 1.5 (`PRE_GROUND_HOLD`, default for live grounded levels):
+            # Pull smoothly to `default_joint_pos` while suspended, then wait
+            # for operator to lower feet onto the floor and press [Enter].
+            # =================================================================
+            aborted_in_pre_ground = False
+            if wait_ground:
+                rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
+                safety.reset(q_sdk, time.monotonic())
+                prompt_printed = False
+                print(
+                    f"[G1 Onboard] 进入悬空预备态（{startup_ramp_sec:.1f}s 插值至默认站姿，按 [o] 或遥控器 L2+B 立即阻尼退出）..."
+                )
+                while True:
+                    t_tick = time.monotonic()
+                    if getattr(sdk, "fault_reason", ""):
+                        fault = sdk.fault_reason
+                        aborted_in_pre_ground = True
+                        break
+                    ch = key_reader.poll_key()
+                    if ch in ("o", "O"):
+                        safety.trigger_estop("operator_estop_key")
+                    packet = read_new_lio(lio_sock, last_lio_stamp) if enable_gen and not args.dry_run else None
+                    if packet is not None:
+                        last_lio_stamp, T_wlio_mid_latest = packet
+                        last_lio_rx_sec = t_tick
+                    elif enable_gen and not args.dry_run and t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
+                        safety.trigger_estop("lio_timeout")
 
-        print(
-            f"[G1 Onboard] Started level='{args.level}' | mode_machine={sdk.mode_machine} | "
-            f"startup_ramp={startup_ramp_sec:.2f}s | dry_run={args.dry_run} | max_steps={args.max_steps}"
-        )
+                    rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
+                    proj_grav = quat_to_rotmat_np(quat_p).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+                    kin_st = kin_engine.compute_state(q_sdk, project_gravity_pelvis=proj_grav)
+                    if cam_thread is not None:
+                        cam_thread.update_kinematics(kin_st, prev_obj_pos_b=None)
+                        cam_err = camera_fault(cam_thread, t_tick, camera_timeout)
+                        if cam_err:
+                            safety.trigger_estop(cam_err)
 
-        # =====================================================================
-        # PHASE 2 (`STARTUP_RAMP`, PolicyRuntime frozen) -> PHASE 3 (`ACTIVE`)
-        # =====================================================================
-        for step_idx in range(int(args.max_steps)):
-            t_tick = time.monotonic()
-            t_perf = time.perf_counter()
+                    safe_cmd = safety.filter_command(
+                        now_sec=time.monotonic(),
+                        last_lowstate_sec=rx_sec,
+                        q_measured_sdk=q_sdk,
+                        qd_measured_sdk=qd_sdk,
+                        proj_grav_pelvis=proj_grav,
+                        pelvis_height_fk_m=kin_st.pelvis_height_above_floor_m,
+                        q_policy_target_sdk=def_q_sdk,
+                        allow_ground_checks=False,
+                    )
+                    sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
+                    if safe_cmd.mode == "DAMPING_FAULT":
+                        fault = fault or safe_cmd.fault_reason
+                        print(f"[PRE_GROUND FAULT] Tripped pure damping: {safe_cmd.fault_reason}")
+                        aborted_in_pre_ground = True
+                        break
+                    if safe_cmd.mode == "ACTIVE":
+                        if not prompt_printed:
+                            print(
+                                "[G1 Onboard] 悬空预备就绪：已保持默认站姿。"
+                                "请缓慢下放吊绳至双脚稳固触地（吊绳微松），确认安全后按 [Enter]（或 ]）无缝切入 50Hz 闭环站立，"
+                                "按 [o] 或遥控器 L2+B 阻尼退出..."
+                            )
+                            prompt_printed = True
+                        if ch in ("\r", "\n", "]"):
+                            print("[G1 Onboard] 收到落地确认，正在无缝切入 50Hz 闭环控制...")
+                            break
+                    rem = control_dt - (time.monotonic() - t_tick)
+                    if rem > 0.0:
+                        time.sleep(rem)
 
-            # 1. Drain latest 10Hz FAST-LIO2 UDP packet (non-blocking)
-            packet = read_new_lio(lio_sock, last_lio_stamp) if enable_gen and not args.dry_run else None
-            if packet is not None:
-                last_lio_stamp, T_wlio_mid = packet
-                T_W_torso = lio_mapper.map_lio_pose_to_torso_world(T_wlio_mid)
-                last_lio_rx_sec = t_tick
-            elif args.dry_run and (step_idx % 5 == 0):
-                T_W_torso = lio_mapper.map_lio_pose_to_torso_world(T_wlio_mid_init)
-                last_lio_rx_sec = t_tick
+                if not aborted_in_pre_ground and cam_thread is not None:
+                    cam_thread.enable_acquisition()
 
-            if getattr(sdk, "fault_reason", ""):
-                fault = sdk.fault_reason
-                break
-            # 2. Read 500Hz LowState + run 29-DoF NumPy FK (< 0.15 ms)
             rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
-            proj_grav = quat_to_rotmat_np(quat_p).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            proj_grav = quat_to_rotmat_np(quat_p).T @ np.array([0.0, 0.0, -1.0])
             kin_st = kin_engine.compute_state(q_sdk, project_gravity_pelvis=proj_grav)
+            t_ramp_start = time.monotonic()
+            if not aborted_in_pre_ground:
+                safety.reset(q_sdk, t_ramp_start)
+            q_startup0_pol = q_sdk[sdk_to_pol].copy()
 
-            # 3. Publish kinematics snapshot to background camera worker & read latest detection (< 0.02 ms)
-            has_new_cam = False
-            if cam_thread is not None:
-                prev_hint = fusion_fsm._last_pos_b if fusion_initialized else None
-                cam_thread.update_kinematics(kin_st, prev_obj_pos_b=prev_hint)
-                seq, det, _ = cam_thread.read_latest_detection()
-                if det is not None and seq != last_cam_seq:
-                    last_cam_seq = seq
+            # Grounded modes MUST keep 50Hz Tracker closed-loop balance active during 2.5s `STARTUP_RAMP`
+            # (with Generator strictly frozen!) because ankle passive kp=28.5 is <25% of toppling stiffness M*g*h!
+            if is_grounded_mode and not aborted_in_pre_ground:
+                stand_box_pos_b = np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64)
+                stand_init_obs = RuntimeObservation(
+                    base_ang_vel=gyro_p,
+                    project_gravity=proj_grav,
+                    q_pol=q_startup0_pol,
+                    qd_pol=qd_sdk[sdk_to_pol],
+                    tracker_obj_pos_b=stand_box_pos_b,
+                    tracker_obj_ori_6d=np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+                    gen_obj_pos_b=stand_box_pos_b,
+                    gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                    target_obj_pos_b=stand_box_pos_b,
+                    target_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                    pelvis_z_m=kin_st.pelvis_height_above_floor_m,
+                    max_ankle_z_m=kin_st.max_ankle_height_m,
+                    obj_z_m=box_rest_z,
+                    obj_speed_mps=0.0,
+                    goal_dist_xy_m=0.0,
+                )
+                runtime.reset(stand_init_obs, initial_fixed_cmd_bfs=runtime.build_stand_cmd_bfs(q_startup0_pol))
+                runtime.step_count = 0
+
+            runtime_active = False
+            fusion_initialized = False
+            hold_safe_stand_no_box = False
+            fixed_stand_bfs: np.ndarray | None = None if enable_gen else runtime.build_stand_cmd_bfs(def_q_pol)
+            last_cam_seq = -1
+            last_det: BoxDetectionResult | None = None
+
+            if not aborted_in_pre_ground:
+                print(
+                    f"[G1 Onboard] Started level='{args.level}' | mode_machine={sdk.mode_machine} | "
+                    f"startup_ramp={startup_ramp_sec:.2f}s | dry_run={args.dry_run} | max_steps={args.max_steps} | "
+                    "press [o] or remote L2+B for immediate damping"
+                )
+
+            # =================================================================
+            # PHASE 2 (`STARTUP_RAMP`, PolicyRuntime frozen) -> PHASE 3 (`ACTIVE`)
+            # =================================================================
+            # Continue the very same Tracker loop during the support handoff.
+            for step_idx in count():
+                if aborted_in_pre_ground or (step_idx >= args.max_steps and not wait_support):
+                    break
+                t_tick = time.monotonic()
+                t_perf = time.perf_counter()
+
+                ch = key_reader.poll_key()
+                if ch in ("o", "O"):
+                    safety.trigger_estop("operator_estop_key")
+                    break
+                if step_idx == args.max_steps:
+                    print("[WAIT_SUPPORT] 测试结束，仍在闭环站立。确认吊架可靠承重、双脚仍接地后按 y 再按 Enter 退场。急停 o / L2+B。")
+                elif step_idx > args.max_steps:
+                    if support_armed and ch in ("\r", "\n"):
+                        support_confirmed = True
+                        break
+                    if ch is not None:
+                        support_armed = ch == "y"
+
+                # 1. Drain latest 10Hz FAST-LIO2 UDP packet (non-blocking)
+                packet = read_new_lio(lio_sock, last_lio_stamp) if enable_gen and not args.dry_run else None
+                if packet is not None:
+                    last_lio_stamp, T_wlio_mid = packet
+                    T_wlio_mid_latest = T_wlio_mid
+                    T_W_torso = lio_mapper.map_lio_pose_to_torso_world(T_wlio_mid)
+                    last_lio_rx_sec = t_tick
+                elif args.dry_run and (step_idx % 5 == 0):
+                    T_W_torso = lio_mapper.map_lio_pose_to_torso_world(T_wlio_mid_init)
+                    last_lio_rx_sec = t_tick
+
+                if getattr(sdk, "fault_reason", ""):
+                    fault = sdk.fault_reason
+                    break
+                # 2. Read 500Hz LowState + run 29-DoF NumPy FK (< 0.15 ms)
+                rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
+                if getattr(sdk, "fault_reason", ""):
+                    fault = sdk.fault_reason
+                    break
+                proj_grav = quat_to_rotmat_np(quat_p).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+                kin_st = kin_engine.compute_state(q_sdk, project_gravity_pelvis=proj_grav)
+
+                # 3. Publish kinematics snapshot to background camera worker & read latest detection (< 0.02 ms)
+                has_new_cam = False
+                if cam_thread is not None:
+                    prev_hint = fusion_fsm._last_pos_b if fusion_initialized else None
+                    cam_thread.update_kinematics(kin_st, prev_obj_pos_b=prev_hint)
+                    seq, det, _ = cam_thread.read_latest_detection()
+                    if det is not None and seq != last_cam_seq:
+                        last_cam_seq = seq
+                        has_new_cam = True
+                        last_det = det
+                elif args.dry_run:
                     has_new_cam = True
-                    last_det = det
-            elif args.dry_run:
-                has_new_cam = True
-                if has_new_cam or last_det is None:
-                    last_det = BoxDetectionResult(
-                        valid=True,
-                        obj_pos_b=np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64),
-                        obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
-                        obj_ori_6d=np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
-                        confidence=0.95,
-                        num_cluster_points=120,
-                        mode="top_rect",
-                        R_g_torso_at_capture=kin_st.R_g_torso.copy(),
-                    )
+                    if has_new_cam or last_det is None:
+                        last_det = BoxDetectionResult(
+                            valid=True,
+                            obj_pos_b=np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64),
+                            obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                            obj_ori_6d=np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+                            confidence=0.95,
+                            num_cluster_points=120,
+                            mode="top_rect",
+                            R_g_torso_at_capture=kin_st.R_g_torso.copy(),
+                        )
 
-            now_ramp_check = time.monotonic()
-            camera_error = camera_fault(cam_thread, now_ramp_check, camera_timeout) if cam_thread is not None else ""
-            if camera_error:
-                # Record even a transient stream failure during ramp or Level 3.
-                fault = fault or camera_error
-            if last_det is not None and last_det.capture_sec is not None:
-                if now_ramp_check - last_det.capture_sec >= camera_timeout:
-                    last_det = None
-                    has_new_cam = False
-            if has_new_cam:
+                now_ramp_check = time.monotonic()
+                camera_error = camera_fault(cam_thread, now_ramp_check, camera_timeout) if cam_thread is not None else ""
+                if camera_error:
+                    # Record even a transient stream failure during ramp or Level 3.
+                    fault = fault or camera_error
+                if last_det is not None and last_det.capture_sec is not None:
+                    if now_ramp_check - last_det.capture_sec >= camera_timeout:
+                        last_det = None
+                        has_new_cam = False
+                if has_new_cam:
+                    if not fusion_initialized:
+                        camera_streak = camera_streak + 1 if valid_start_box(last_det, kin_st, box_cfg) else 0
+                    if last_det is not None and last_det.valid and last_det.confidence >= 0.35:
+                        last_good_camera = last_det.capture_sec if last_det.capture_sec is not None else now_ramp_check
+                in_startup_ramp = (
+                    (not safety.fault_latched)
+                    and (safety._startup_t0 is not None)
+                    and (safety_cfg.startup_ramp_sec > 1e-3)
+                    and ((now_ramp_check - safety._startup_t0) < safety_cfg.startup_ramp_sec)
+                )
+                vision_stale = now_ramp_check - last_good_camera >= camera_timeout
+                if vision_stale:
+                    camera_streak = 0
+                    if (
+                        args.level == "3_stand_vision"
+                        and masks is not None
+                        and (not wait_ground or not in_startup_ramp)
+                        and t_tick - t_ramp_start >= camera_timeout
+                    ):
+                        # Missing the box invalidates this test, but keep balancing until normal shutdown.
+                        fault = fault or "vision_timeout"
+
+                # Throughout `STARTUP_RAMP`: keep `Generator` STRICTLY FROZEN!
+                # - Hanging: interpolate to default, then hold. A suspended G1 must not start balancing.
+                # - Grounded (`2_stand..4_autonomous`): closed-loop 50Hz `Tracker` symmetric standing balance.
+                if in_startup_ramp or not is_grounded_mode:
+                    if is_grounded_mode:
+                        assert safety._startup_t0 is not None
+                        u_r = min(1.0, max(0.0, (now_ramp_check - safety._startup_t0) / max(1e-3, safety_cfg.startup_ramp_sec)))
+                        s_r = 0.5 * (1.0 - math.cos(math.pi * u_r))
+                        q_ref_ramp_pol = (1.0 - s_r) * q_startup0_pol + s_r * def_q_pol
+                        ramp_stand_bfs = runtime.build_stand_cmd_bfs(q_ref_ramp_pol)
+                        stand_box_b = (
+                            last_det.obj_pos_b
+                            if (last_det is not None and last_det.valid)
+                            else np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64)
+                        )
+                        stand_ori_6d = (
+                            last_det.obj_ori_6d
+                            if (last_det is not None and last_det.valid)
+                            else np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+                        )
+                        ramp_obs = RuntimeObservation(
+                            base_ang_vel=gyro_p,
+                            project_gravity=proj_grav,
+                            q_pol=q_sdk[sdk_to_pol],
+                            qd_pol=qd_sdk[sdk_to_pol],
+                            tracker_obj_pos_b=stand_box_b,
+                            tracker_obj_ori_6d=stand_ori_6d,
+                            gen_obj_pos_b=stand_box_b,
+                            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                            target_obj_pos_b=stand_box_b,
+                            target_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                            pelvis_z_m=kin_st.pelvis_height_above_floor_m,
+                            max_ankle_z_m=kin_st.max_ankle_height_m,
+                            obj_z_m=box_rest_z,
+                            obj_speed_mps=0.0,
+                            goal_dist_xy_m=0.0,
+                        )
+                        if previous_action is not None:
+                            runtime.advance_after_step(ramp_obs, previous_action, override_next_cmd_bfs=ramp_stand_bfs)
+                            runtime.step_count = 0
+                        _, q_ramp_target_sdk, previous_action, _, _ = runtime.step(ramp_obs, override_cmd_bfs=ramp_stand_bfs)
+                    else:
+                        q_ramp_target_sdk = def_q_sdk
+
+                    safe_cmd = safety.filter_command(
+                        now_sec=time.monotonic(),
+                        last_lowstate_sec=rx_sec,
+                        q_measured_sdk=q_sdk,
+                        qd_measured_sdk=qd_sdk,
+                        proj_grav_pelvis=proj_grav,
+                        pelvis_height_fk_m=kin_st.pelvis_height_above_floor_m,
+                        q_policy_target_sdk=q_ramp_target_sdk,
+                        allow_ground_checks=is_grounded_mode,
+                    )
+                    sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
+                    logged_pos_b = (
+                        last_det.obj_pos_b.astype(np.float32)
+                        if (last_det is not None and last_det.valid)
+                        else np.zeros(3, dtype=np.float32)
+                    )
+                    logs["t"].append(float(t_tick))
+                    logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))
+                    logs["q_sdk"].append(q_sdk.astype(np.float32))
+                    logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
+                    logs["obj_pos_b"].append(logged_pos_b)
+                    holding = not is_grounded_mode and safe_cmd.mode == "ACTIVE"
+                    logs["fsm_state"].append("HANGING_HOLD" if holding else "STARTUP_RAMP")
+                    logs["safety_mode"].append(safe_cmd.mode)
+
+                    if safe_cmd.mode == "DAMPING_FAULT":
+                        print(f"[SAFETY FAULT @ step={step_idx}] Tripped pure damping: {safe_cmd.fault_reason}")
+                        break
+                    rem = control_dt - (time.monotonic() - t_tick)
+                    if rem > 0.0:
+                        time.sleep(rem)
+                    continue
+
+                # Build one observation per tick. The just-read state and previous action
+                # belong to the same history update, as in the post-physics simulator.
                 if not fusion_initialized:
-                    camera_streak = camera_streak + 1 if valid_start_box(last_det, kin_st, box_cfg) else 0
-                if last_det is not None and last_det.valid and last_det.confidence >= 0.35:
-                    last_good_camera = last_det.capture_sec if last_det.capture_sec is not None else now_ramp_check
-            vision_stale = now_ramp_check - last_good_camera >= camera_timeout
-            if vision_stale:
-                camera_streak = 0
-                if args.level == "3_stand_vision" and masks is not None and t_tick - t_ramp_start >= camera_timeout:
-                    # Missing the box invalidates this test, but keep balancing until normal shutdown.
-                    fault = fault or "vision_timeout"
-            in_startup_ramp = (
-                (not safety.fault_latched)
-                and (safety._startup_t0 is not None)
-                and (safety_cfg.startup_ramp_sec > 1e-3)
-                and ((now_ramp_check - safety._startup_t0) < safety_cfg.startup_ramp_sec)
-            )
+                    if enable_gen and wait_ground and not args.dry_run:
+                        # Anchor world origin AFTER feet are grounded and balanced, not while suspended.
+                        g_in_wlio = compute_gravity_in_wlio(proj_grav, kin_st, lio_mapper, T_wlio_mid_latest)
+                        lio_mapper.calibrate_startup_world(g_in_wlio, kin_st, T_wlio_mid_latest)
+                        T_W_torso = lio_mapper.map_lio_pose_to_torso_world(T_wlio_mid_latest)
+                    ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
+                    carton_missing = (
+                        masks is not None and cam_thread is not None and not cam_thread._acquired.is_set()
+                    )
+                    if enable_gen and (
+                        carton_missing
+                        or camera_streak < fusion_fsm.reacquire_vision_frames
+                        or vision_stale
+                        or not valid_start_box(last_det, kin_st, box_cfg)
+                    ):
+                        hold_safe_stand_no_box = True
+                        fault = fault or "initial_box_unconfirmed"
+                        fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
+                        print("[G1 Onboard] Box not confirmed, autonomous start refused.")
+                    elif args.level == "3_stand_vision" and carton_missing:
+                        fault = fault or "initial_box_unconfirmed"
+                    confirmed = last_det is not None and last_det.valid and not hold_safe_stand_no_box
+                    fusion_fsm.reset(
+                        init_pos_b=last_det.obj_pos_b if confirmed else np.array(
+                            [0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z]
+                        ),
+                        init_quat_b=last_det.obj_quat_b if confirmed else ref_fwd_q,
+                        ref_forward_quat_b=ref_fwd_q,
+                    )
+                    if enable_gen:
+                        target_quat_w = synchronize_target_quat_c4(raw_target_quat_w, T_W_torso, fusion_fsm._last_quat_b)
+                    fusion_initialized = True
 
-            # Throughout `STARTUP_RAMP`: keep `Generator` STRICTLY FROZEN!
-            # - Hanging: interpolate to default, then hold. A suspended G1 must not start balancing.
-            # - Grounded (`2_stand..4_autonomous`): closed-loop 50Hz `Tracker` symmetric standing balance.
-            if in_startup_ramp or not is_grounded_mode:
-                if is_grounded_mode:
-                    assert safety._startup_t0 is not None
-                    u_r = min(1.0, max(0.0, (now_ramp_check - safety._startup_t0) / max(1e-3, safety_cfg.startup_ramp_sec)))
-                    s_r = 0.5 * (1.0 - math.cos(math.pi * u_r))
-                    q_ref_ramp_pol = (1.0 - s_r) * q_startup0_pol + s_r * def_q_pol
-                    ramp_stand_bfs = runtime.build_stand_cmd_bfs(q_ref_ramp_pol)
-                    stand_box_b = (
-                        last_det.obj_pos_b
-                        if (last_det is not None and last_det.valid)
-                        else np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64)
-                    )
-                    stand_ori_6d = (
-                        last_det.obj_ori_6d
-                        if (last_det is not None and last_det.valid)
-                        else np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64)
-                    )
-                    ramp_obs = RuntimeObservation(
-                        base_ang_vel=gyro_p,
-                        project_gravity=proj_grav,
-                        q_pol=q_sdk[sdk_to_pol],
-                        qd_pol=qd_sdk[sdk_to_pol],
-                        tracker_obj_pos_b=stand_box_b,
-                        tracker_obj_ori_6d=stand_ori_6d,
-                        gen_obj_pos_b=stand_box_b,
-                        gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
-                        target_obj_pos_b=stand_box_b,
-                        target_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
-                        pelvis_z_m=kin_st.pelvis_height_above_floor_m,
-                        max_ankle_z_m=kin_st.max_ankle_height_m,
-                        obj_z_m=box_rest_z,
-                        obj_speed_mps=0.0,
-                        goal_dist_xy_m=0.0,
-                    )
-                    if previous_action is not None:
-                        runtime.advance_after_step(ramp_obs, previous_action, override_next_cmd_bfs=ramp_stand_bfs)
+                fused = fusion_fsm.update(
+                    vision_det=last_det,
+                    has_new_vision_frame=has_new_cam,
+                    kin=kin_st,
+                    contact_intent=float(runtime.current_cmd_36_pol[35]),
+                    T_W_torso=T_W_torso,
+                    settled=runtime.is_latched and not runtime.is_safe_standing,
+                )
+                t_pos_b, t_quat_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
+                box_pos_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+                rt_obs = RuntimeObservation(
+                    base_ang_vel=gyro_p,
+                    project_gravity=proj_grav,
+                    q_pol=q_sdk[sdk_to_pol],
+                    qd_pol=qd_sdk[sdk_to_pol],
+                    tracker_obj_pos_b=fused.tracker_obj_pos_b,
+                    tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
+                    gen_obj_pos_b=fused.gen_obj_pos_b,
+                    gen_obj_quat_b=fused.gen_obj_quat_b,
+                    target_obj_pos_b=t_pos_b,
+                    target_obj_quat_b=t_quat_b,
+                    pelvis_z_m=kin_st.pelvis_height_above_floor_m,
+                    max_ankle_z_m=kin_st.max_ankle_height_m,
+                    obj_z_m=fused.est_obj_z_above_floor_m,
+                    obj_speed_mps=fused.est_obj_speed_mps,
+                    goal_dist_xy_m=float(np.linalg.norm(box_pos_w[:2] - target_pos_w[:2])),
+                )
+
+                if enable_gen and not hold_safe_stand_no_box and not runtime.is_safe_standing:
+                    reason = ""
+                    if fault:
+                        reason = fault
+                    elif t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
+                        reason = "lio_timeout"
+                    elif fused.state != "BLIND_FK_LOCK" and (vision_stale or fused.vision_lost_timeout):
+                        reason = "vision_timeout"
+                    elif not runtime_active and not valid_start_box(last_det, kin_st, box_cfg):
+                        reason = "box_lost_during_preplan"
+                    if reason:
+                        fault = fault or reason
+                        if runtime_active:
+                            runtime.trigger_safe_stand()
+                        else:
+                            hold_safe_stand_no_box = True
+                            fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
+
+                if previous_action is not None:
+                    if runtime_active:
+                        runtime.advance_after_step(
+                            rt_obs, previous_action, override_next_cmd_bfs=fixed_stand_bfs, planner=planner
+                        )
+                    else:
+                        runtime.advance_after_step(
+                            rt_obs, previous_action, override_next_cmd_bfs=runtime.build_stand_cmd_bfs(def_q_pol)
+                        )
                         runtime.step_count = 0
-                    _, q_ramp_target_sdk, previous_action, _, _ = runtime.step(ramp_obs, override_cmd_bfs=ramp_stand_bfs)
-                else:
-                    q_ramp_target_sdk = def_q_sdk
 
+                if not runtime_active:
+                    if planner is not None and not hold_safe_stand_no_box:
+                        if planner.pending is None:
+                            seed_cmd = runtime.build_stand_cmd_bfs(rt_obs.q_pol)
+                            if runtime._resolve_init_cmd_mode() != "zero_stand":
+                                seed_cmd = runtime.build_walk_guide_cmd_bfs(rt_obs.q_pol, rt_obs.gen_obj_pos_b)
+                            runtime._init_cmd_exec_hist(seed_cmd)
+                            runtime._fill_gen_obs_buffer(rt_obs)
+                            planner.request(step_idx, runtime.gen_obs_buffer, runtime.default_seed)
+                        result = planner.poll(step_idx, runtime.act_buf_len)
+                        if result is not None:
+                            runtime.activate_autonomous_from_stand(rt_obs, precomputed_init_plan_bfs=result[1])
+                            first_block_ready = True
+                            runtime_active = True
+                        elif planner.error:
+                            hold_safe_stand_no_box = True
+                            fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
+                    else:
+                        runtime_active = True
+                if planner is not None and planner.error:
+                    fault = fault or planner.error
+
+                _, q_target_sdk, previous_action, _, _ = runtime.step(
+                    rt_obs, override_cmd_bfs=fixed_stand_bfs if runtime_active else runtime.build_stand_cmd_bfs(def_q_pol)
+                )
                 safe_cmd = safety.filter_command(
                     now_sec=time.monotonic(),
                     last_lowstate_sec=rx_sec,
@@ -1522,170 +2181,41 @@ def main(argv=None) -> dict | None:
                     qd_measured_sdk=qd_sdk,
                     proj_grav_pelvis=proj_grav,
                     pelvis_height_fk_m=kin_st.pelvis_height_above_floor_m,
-                    q_policy_target_sdk=q_ramp_target_sdk,
+                    q_policy_target_sdk=q_target_sdk,
                     allow_ground_checks=is_grounded_mode,
                 )
                 sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
-                logged_pos_b = (
-                    last_det.obj_pos_b.astype(np.float32)
-                    if (last_det is not None and last_det.valid)
-                    else np.zeros(3, dtype=np.float32)
-                )
+
                 logs["t"].append(float(t_tick))
                 logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))
                 logs["q_sdk"].append(q_sdk.astype(np.float32))
                 logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
-                logs["obj_pos_b"].append(logged_pos_b)
-                holding = not is_grounded_mode and safe_cmd.mode == "ACTIVE"
-                logs["fsm_state"].append("HANGING_HOLD" if holding else "STARTUP_RAMP")
+                logs["obj_pos_b"].append(fused.tracker_obj_pos_b.astype(np.float32))
+                logs["fsm_state"].append(fused.state if runtime_active else "ACTIVE_PREPLAN")
                 logs["safety_mode"].append(safe_cmd.mode)
 
                 if safe_cmd.mode == "DAMPING_FAULT":
                     print(f"[SAFETY FAULT @ step={step_idx}] Tripped pure damping: {safe_cmd.fault_reason}")
                     break
+
                 rem = control_dt - (time.monotonic() - t_tick)
                 if rem > 0.0:
                     time.sleep(rem)
-                continue
-
-            # Build one observation per tick. The just-read state and previous action
-            # belong to the same history update, as in the post-physics simulator.
-            if not fusion_initialized:
-                ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
-                if enable_gen and (camera_streak < fusion_fsm.reacquire_vision_frames or vision_stale
-                                   or not valid_start_box(last_det, kin_st, box_cfg)):
-                    hold_safe_stand_no_box = True
-                    fault = "initial_box_unconfirmed"
-                    fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
-                    print("[G1 Onboard] Box not confirmed, autonomous start refused.")
-                confirmed = last_det is not None and last_det.valid and not hold_safe_stand_no_box
-                fusion_fsm.reset(
-                    init_pos_b=last_det.obj_pos_b if confirmed else np.array(
-                        [0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z]
-                    ),
-                    init_quat_b=last_det.obj_quat_b if confirmed else ref_fwd_q,
-                    ref_forward_quat_b=ref_fwd_q,
-                )
-                if enable_gen:
-                    target_quat_w = synchronize_target_quat_c4(raw_target_quat_w, T_W_torso, fusion_fsm._last_quat_b)
-                fusion_initialized = True
-
-            fused = fusion_fsm.update(
-                vision_det=last_det,
-                has_new_vision_frame=has_new_cam,
-                kin=kin_st,
-                contact_intent=float(runtime.current_cmd_36_pol[35]),
-                T_W_torso=T_W_torso,
-                settled=runtime.is_latched and not runtime.is_safe_standing,
-            )
-            t_pos_b, t_quat_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
-            box_pos_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
-            rt_obs = RuntimeObservation(
-                base_ang_vel=gyro_p,
-                project_gravity=proj_grav,
-                q_pol=q_sdk[sdk_to_pol],
-                qd_pol=qd_sdk[sdk_to_pol],
-                tracker_obj_pos_b=fused.tracker_obj_pos_b,
-                tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
-                gen_obj_pos_b=fused.gen_obj_pos_b,
-                gen_obj_quat_b=fused.gen_obj_quat_b,
-                target_obj_pos_b=t_pos_b,
-                target_obj_quat_b=t_quat_b,
-                pelvis_z_m=kin_st.pelvis_height_above_floor_m,
-                max_ankle_z_m=kin_st.max_ankle_height_m,
-                obj_z_m=fused.est_obj_z_above_floor_m,
-                obj_speed_mps=fused.est_obj_speed_mps,
-                goal_dist_xy_m=float(np.linalg.norm(box_pos_w[:2] - target_pos_w[:2])),
-            )
-
-            if enable_gen and not hold_safe_stand_no_box and not runtime.is_safe_standing:
-                reason = ""
-                if fault:
-                    reason = fault
-                elif t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
-                    reason = "lio_timeout"
-                elif fused.state != "BLIND_FK_LOCK" and (vision_stale or fused.vision_lost_timeout):
-                    reason = "vision_timeout"
-                elif not runtime_active and not valid_start_box(last_det, kin_st, box_cfg):
-                    reason = "box_lost_during_preplan"
-                if reason:
-                    fault = fault or reason
-                    if runtime_active:
-                        runtime.trigger_safe_stand()
-                    else:
-                        hold_safe_stand_no_box = True
-                        fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
-
-            if previous_action is not None:
-                if runtime_active:
-                    runtime.advance_after_step(
-                        rt_obs, previous_action, override_next_cmd_bfs=fixed_stand_bfs, planner=planner
-                    )
-                else:
-                    runtime.advance_after_step(
-                        rt_obs, previous_action, override_next_cmd_bfs=runtime.build_stand_cmd_bfs(def_q_pol)
-                    )
-                    runtime.step_count = 0
-
-            if not runtime_active:
-                if planner is not None and not hold_safe_stand_no_box:
-                    if planner.pending is None:
-                        seed_cmd = runtime.build_stand_cmd_bfs(rt_obs.q_pol)
-                        if runtime._resolve_init_cmd_mode() != "zero_stand":
-                            seed_cmd = runtime.build_walk_guide_cmd_bfs(rt_obs.q_pol, rt_obs.gen_obj_pos_b)
-                        runtime._init_cmd_exec_hist(seed_cmd)
-                        runtime._fill_gen_obs_buffer(rt_obs)
-                        planner.request(step_idx, runtime.gen_obs_buffer, runtime.default_seed)
-                    result = planner.poll(step_idx, runtime.act_buf_len)
-                    if result is not None:
-                        runtime.activate_autonomous_from_stand(rt_obs, precomputed_init_plan_bfs=result[1])
-                        first_block_ready = True
-                        runtime_active = True
-                    elif planner.error:
-                        hold_safe_stand_no_box = True
-                        fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
-                else:
-                    runtime_active = True
-            if planner is not None and planner.error:
-                fault = fault or planner.error
-
-            _, q_target_sdk, previous_action, _, _ = runtime.step(
-                rt_obs, override_cmd_bfs=fixed_stand_bfs if runtime_active else runtime.build_stand_cmd_bfs(def_q_pol)
-            )
-            safe_cmd = safety.filter_command(
-                now_sec=time.monotonic(),
-                last_lowstate_sec=rx_sec,
-                q_measured_sdk=q_sdk,
-                qd_measured_sdk=qd_sdk,
-                proj_grav_pelvis=proj_grav,
-                pelvis_height_fk_m=kin_st.pelvis_height_above_floor_m,
-                q_policy_target_sdk=q_target_sdk,
-                allow_ground_checks=is_grounded_mode,
-            )
-            sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
-
-            logs["t"].append(float(t_tick))
-            logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))
-            logs["q_sdk"].append(q_sdk.astype(np.float32))
-            logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
-            logs["obj_pos_b"].append(fused.tracker_obj_pos_b.astype(np.float32))
-            logs["fsm_state"].append(fused.state if runtime_active else "ACTIVE_PREPLAN")
-            logs["safety_mode"].append(safe_cmd.mode)
-
-            if safe_cmd.mode == "DAMPING_FAULT":
-                print(f"[SAFETY FAULT @ step={step_idx}] Tripped pure damping: {safe_cmd.fault_reason}")
-                break
-
-            rem = control_dt - (time.monotonic() - t_tick)
-            if rem > 0.0:
-                time.sleep(rem)
+    except _SignalInterrupt as exc:
+        fault = fault or exc.reason
+        print(f"[G1 Onboard] Received {exc.reason} -> entering damping hold before exit.")
     except KeyboardInterrupt:
-        fault = "operator_interrupt"
+        fault = fault or "operator_interrupt"
         print("[G1 Onboard] Operator Ctrl+C -> entering damping hold before exit.")
     except Exception as exc:
         fault = fault or f"controller_exception({type(exc).__name__})"
         raise
     finally:
+        for sig_num, old_h in prev_sig_handlers.items():
+            try:
+                signal.signal(sig_num, old_h)
+            except (ValueError, OSError):
+                pass
         # =====================================================================
         # PHASE 4: attempt the configured damping hold and record any write failures
         # =====================================================================
@@ -1711,6 +2241,8 @@ def main(argv=None) -> dict | None:
                 level=np.asarray(args.level),
                 dry_run=np.asarray(args.dry_run),
                 expected_steps=np.asarray(int(args.max_steps)),
+                support_confirmed=np.asarray(support_confirmed),
+                support_wait_ticks=np.asarray(max(0, len(logs["t"]) - args.max_steps)),
                 fault_reason=np.asarray(fault),
                 damping_writes=np.asarray(damped_frames),
                 write_failures=np.asarray(getattr(sdk, "write_failures", 0)),

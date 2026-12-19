@@ -1,6 +1,7 @@
 """Read-only Livox/FAST-LIO process supervision and local odometry checks."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import socket
@@ -75,7 +76,14 @@ def check_sensors(node, directory):
         points = points[np.isfinite(points).all(axis=1)]
         np.save(directory / "mid_raw.npy", points)
         result = Mid360WorldMapper.check_raw_pointcloud_upside_down(points)
-        print("Raw cloud:", result)
+        (directory / "mid_mount_check.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        print("Raw cloud:", json.dumps(result))
+        if "residual_tilt_vs_urdf_deg" in result and result["residual_tilt_vs_urdf_deg"] > 3.5:
+            print(
+                f"[WARN] Mid-360 ground normal residual tilt vs URDF (+2.3 deg) is "
+                f"{result['residual_tilt_vs_urdf_deg']:.2f} deg (measured_pitch_urdf_deg="
+                f"{result['measured_pitch_urdf_deg']:.2f} deg). Verify +2.3 vs -2.3 deg physical tilt before carry!"
+            )
         if not result["valid"] or not result["is_inverted"]:
             raise RuntimeError("Check Mid-360 mounting and raw coordinates")
     finally:
@@ -99,6 +107,13 @@ def stop_group(process):
 
 
 def launch(origin, directory):
+    if os.environ.get("ROS_DISTRO") == "noetic" or os.environ.get("ROS_VERSION") == "1":
+        raise RuntimeError(
+            "Current terminal loaded ROS 1 Noetic. `run_real.sh localization` supervises the compiled ROS 2 Foxy "
+            "`~/fusion_ros2_ws` chain (open terminal B and select 1/foxy, then source /opt/ros/foxy/setup.bash & "
+            "~/fusion_ros2_ws/install/setup.bash). If you launch livox + fast_lio under ROS 1 Noetic directly, "
+            "bridge `/Odometry` with `python3 -m scripts.sim2real.fastlio_udp_bridge --ros_version ros1 --odom_frame imu`."
+        )
     if os.environ.get("ROS_DOMAIN_ID") != "42":
         raise RuntimeError("Start localization via run_real.sh in ROS domain 42")
     import rclpy

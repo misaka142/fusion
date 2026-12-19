@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -699,8 +699,8 @@ class Mid360WorldMapper:
         self.livox_imu_ext_t = LIVOX_MID360_EXT_T_IMU.copy()
 
     @staticmethod
-    def check_raw_pointcloud_upside_down(points_mid_raw: np.ndarray) -> dict[str, float | bool]:
-        """Verify physical upside-down (`Roll=180°`) mounting: ground plane appears around `z ~ +1.1..+1.35 m`."""
+    def check_raw_pointcloud_upside_down(points_mid_raw: np.ndarray) -> dict[str, Any]:
+        """Verify physical upside-down (`Roll=180°`) mounting and report ground-plane pitch tilt in `mid_raw`."""
         pts = np.asarray(points_mid_raw, dtype=np.float64)
         far = pts[np.linalg.norm(pts[:, :2], axis=1) > 1.1]
         if far.shape[0] < 30:
@@ -708,11 +708,42 @@ class Mid360WorldMapper:
         z_p90 = float(np.percentile(far[:, 2], 90.0))
         z_p10 = float(np.percentile(far[:, 2], 10.0))
         is_inv = (z_p90 > 0.85) and (abs(z_p90) > abs(z_p10) or z_p10 > -0.60)
-        return {
+        dom_z = z_p90 if is_inv else z_p10
+        out: dict[str, Any] = {
             "valid": True,
             "is_inverted": bool(is_inv),
-            "dominant_ground_z_m": z_p90 if is_inv else z_p10,
+            "dominant_ground_z_m": dom_z,
         }
+        # Estimate ground plane normal (pointing toward robot +Z_up) to verify +2.3 deg vs -2.3 deg mount tilt on site.
+        gnd = far[np.abs(far[:, 2] - dom_z) <= 0.12]
+        if gnd.shape[0] >= 30:
+            centered = gnd[:, :3] - np.mean(gnd[:, :3], axis=0)
+            _, _, vh = np.linalg.svd(centered, full_matrices=False)
+            n_raw = vh[-1].copy()
+            if is_inv and n_raw[2] > 0.0:
+                n_raw = -n_raw
+            elif (not is_inv) and n_raw[2] < 0.0:
+                n_raw = -n_raw
+            # Under `T_TORSO_MID360_RAW_INVERTED = Ry(+theta) @ Rx(pi)`, world +Z maps to `[-sin(theta), 0, -cos(theta)]`.
+            if is_inv:
+                pitch_urdf_deg = math.degrees(math.atan2(-float(n_raw[0]), -float(n_raw[2])))
+                roll_urdf_deg = math.degrees(math.atan2(float(n_raw[1]), -float(n_raw[2])))
+                n_torso = T_TORSO_MID360_RAW_INVERTED[:3, :3] @ n_raw
+            else:
+                pitch_urdf_deg = math.degrees(math.atan2(-float(n_raw[0]), float(n_raw[2])))
+                roll_urdf_deg = math.degrees(math.atan2(float(n_raw[1]), float(n_raw[2])))
+                n_torso = T_TORSO_MID360_LINK[:3, :3] @ n_raw
+            residual_tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(n_torso[2])))))
+            out.update(
+                {
+                    "ground_inliers": int(gnd.shape[0]),
+                    "ground_normal_mid_raw": [round(float(v), 5) for v in n_raw],
+                    "measured_pitch_urdf_deg": round(pitch_urdf_deg, 3),
+                    "measured_roll_urdf_deg": round(roll_urdf_deg, 3),
+                    "residual_tilt_vs_urdf_deg": round(residual_tilt_deg, 3),
+                }
+            )
+        return out
 
     def calibrate_startup_world(
         self,

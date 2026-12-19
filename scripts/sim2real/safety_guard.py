@@ -32,6 +32,28 @@ class SafetyConfig:
     max_joint_step_rad: float = 0.95  # Allows normal emergency balance recovery (~0.78 rad/step in S_abort) while blocking spikes
     max_joint_vel_rads: float = 28.0
     damping_kd_scale: float = 1.25
+    damping_kd_min_leg_waist: float = 6.0  # Floor kd for SDK 0..14 (legs + waist), independent of hanging gain_scale
+    damping_kd_min_arm: float = 3.0        # Floor kd for SDK 15..18, 22..25 (shoulders + elbows)
+    damping_kd_min_wrist: float = 1.5      # Floor kd for SDK 19..21, 26..28 (wrists)
+
+
+def compute_damping_kd_sdk(
+    kd_nominal_sdk: np.ndarray,
+    *,
+    damping_kd_scale: float = 1.25,
+    min_leg_waist: float = 6.0,
+    min_arm: float = 3.0,
+    min_wrist: float = 1.5,
+) -> np.ndarray:
+    """Compute safe pure-damping kd vector in SDK 0..28 order with per-group floors independent of `gain_scale`."""
+    kd = np.asarray(kd_nominal_sdk, dtype=np.float64).reshape(29)
+    floor = np.empty(29, dtype=np.float64)
+    floor[:15] = float(min_leg_waist)
+    floor[15:19] = float(min_arm)
+    floor[19:22] = float(min_wrist)
+    floor[22:26] = float(min_arm)
+    floor[26:29] = float(min_wrist)
+    return np.maximum(kd * float(damping_kd_scale), floor)
 
 
 @dataclass
@@ -69,14 +91,22 @@ class SafetyGuard:
     ) -> None:
         self.cfg = cfg
         self.default_q_sdk = np.asarray(default_q_sdk, dtype=np.float64).reshape(29)
+        kd_base = np.asarray(kd_sdk, dtype=np.float64).reshape(29)
         self.kp_sdk = np.asarray(kp_sdk, dtype=np.float64).reshape(29) * float(gain_scale)
-        self.kd_sdk = np.asarray(kd_sdk, dtype=np.float64).reshape(29) * float(gain_scale)
+        self.kd_sdk = kd_base * float(gain_scale)
+        self.damping_kd_sdk = compute_damping_kd_sdk(
+            kd_base,
+            damping_kd_scale=cfg.damping_kd_scale,
+            min_leg_waist=cfg.damping_kd_min_leg_waist,
+            min_arm=cfg.damping_kd_min_arm,
+            min_wrist=cfg.damping_kd_min_wrist,
+        )
         self.soft_lower_sdk = np.asarray(soft_lower_sdk, dtype=np.float64).reshape(29)
         self.soft_upper_sdk = np.asarray(soft_upper_sdk, dtype=np.float64).reshape(29)
 
         if not all(np.isfinite(x).all() for x in (
-            self.default_q_sdk, self.kp_sdk, self.kd_sdk, self.soft_lower_sdk, self.soft_upper_sdk,
-        )) or np.any(self.kp_sdk < 0) or np.any(self.kd_sdk < 0) or np.any(self.soft_lower_sdk >= self.soft_upper_sdk):
+            self.default_q_sdk, self.kp_sdk, self.kd_sdk, self.damping_kd_sdk, self.soft_lower_sdk, self.soft_upper_sdk,
+        )) or np.any(self.kp_sdk < 0) or np.any(self.kd_sdk < 0) or np.any(self.damping_kd_sdk <= 0) or np.any(self.soft_lower_sdk >= self.soft_upper_sdk):
             raise ValueError("Invalid actuator metadata")
         if not np.isfinite(list(vars(cfg).values())).all() or cfg.damping_kd_scale <= 0:
             raise ValueError("Invalid safety configuration")
@@ -115,7 +145,9 @@ class SafetyGuard:
         q_meas = np.asarray(q_measured_sdk, dtype=np.float64).reshape(29)
         qd_meas = np.asarray(qd_measured_sdk, dtype=np.float64).reshape(29)
         if self._startup_t0 is None or self._startup_q0 is None:
-            self.reset(q_meas, now_sec)
+            self._startup_t0 = float(now_sec)
+            self._startup_q0 = q_meas.copy()
+            self._prev_q_cmd = q_meas.copy()
 
         # 1. Hard fault checks (latch into pure damping once tripped)
         if not self.fault_latched:
@@ -143,7 +175,7 @@ class SafetyGuard:
                 fault_reason=self.fault_reason,
                 q_cmd_sdk=np.where(np.isfinite(q_meas), q_meas, self.default_q_sdk),
                 kp_cmd_sdk=np.zeros(29, dtype=np.float64),
-                kd_cmd_sdk=self.kd_sdk * float(self.cfg.damping_kd_scale),
+                kd_cmd_sdk=self.damping_kd_sdk.copy(),
             )
 
         # 2. Smooth 2.5s soft-startup ramp:

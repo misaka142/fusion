@@ -47,14 +47,14 @@ def finite(value):
 def parse(argv):
     parser = argparse.ArgumentParser(prog="bash run_real.sh", description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="stage", required=True)
-    stages = {"check": "offline Orin checks", "dry-hanging": "offline hanging check",
+    stages = {"remote": "read-only remote press and release check", "check": "offline Orin checks", "dry-hanging": "offline hanging check",
               "ground": "read-only ground check", "vision": "read-only YOLOE check",
               "localization": "start Livox, FAST-LIO and UDP", "udp": "check 100 packets",
               "report": "summarize an NPZ log"}
     stages.update({key: "MOTION: " + val[0] for key, val in LEVELS.items()})
     for name, text in stages.items():
         p = sub.add_parser(name, help=text, allow_abbrev=False)
-        if name in LEVELS or name in ("ground", "vision"):
+        if name in LEVELS or name in ("ground", "vision", "remote"):
             p.add_argument("--net_if", default=os.getenv("G1_IFACE"))
         if name == "ground":
             p.add_argument("--write_local_calib", action="store_true",
@@ -64,6 +64,9 @@ def parse(argv):
         if name in LEVELS:
             p.add_argument("--release_motion_switcher", action="store_true",
                            help="Explicitly request release of the native controller")
+            if name != "hanging":
+                p.add_argument("--no_wait_ground", action="store_true",
+                               help="Skip suspended pre-ground hold & Enter confirmation (only when already grounded)")
         if name == "carry":
             p.add_argument("target", nargs=3, type=finite, metavar="METRES", help="world X Y Z of box centre")
         if name == "localization":
@@ -98,6 +101,8 @@ def controller(args, log):
         cmd += ["--target_pos_w", *map(str, args.target)]
     if args.release_motion_switcher:
         cmd.append("--release_motion_switcher")
+    if getattr(args, "no_wait_ground", False):
+        cmd.append("--no_wait_ground")
     return cmd
 
 
@@ -105,10 +110,14 @@ def confirm(args):
     if not sys.stdin.isatty():
         raise SystemExit("STOP: motion needs an interactive operator terminal")
     phrase = ("RELEASE " if args.release_motion_switcher else "START ") + args.stage
-    print("实机 LowCmd。确认独立急停、防坠、监护、净空和退出支撑，上一阶段已验收。")
-    print("结束时尝试阻尼，不自动恢复原厂控制。")
+    print("实机 LowCmd。确认已换装原厂橡胶手、独立防护、遥控器在线、龙门防坠、监护、净空和退出支撑，上一阶段已验收。")
+    print("运行中按遥控器 L2+B 或终端 [o] 键请求阻尼退场，阻尼无法维持站立，程序不自动恢复原厂控制。")
+    if args.stage != "hanging" and not getattr(args, "no_wait_ground", False):
+        print("安全交接流程：先在龙门架悬挂调试态(owner='')插值拉至默认站姿，下放吊绳双脚触地后按 [Enter] 无缝切入闭环。")
+    if args.stage in ("stand", "stand-vision"):
+        print("500 周期后继续平衡。看到 WAIT_SUPPORT 后确认吊架可靠承重且双脚仍接地，按 y 再按 Enter 退出。")
     if args.release_motion_switcher:
-        print("此操作会请求释放原厂运动控制权。")
+        print("此操作会请求释放原厂运动控制权（请仅在悬挂阻尼/零力矩态下使用）。")
     if input(f"输入 {phrase} 才执行，其他输入取消 > ") != phrase:
         raise SystemExit("Cancelled before LowCmd")
 
@@ -143,7 +152,10 @@ def summary(path, stage):
             and (worst_period is None or (0.0 < worst_period < MAX_PERIOD_MS))
         )
         handoff_ok = handoff_deg is not None and handoff_deg <= MAX_HANDOFF_DEG
-        ok = (i > 0 and not fault and not int(z["write_failures"]) and int(z["damping_writes"]) > 0
+        confirmed = bool(z["support_confirmed"]) if "support_confirmed" in z else False
+        wait_ticks = int(z["support_wait_ticks"]) if "support_wait_ticks" in z else 0
+        support_ok = stage not in ("stand", "stand-vision") or (confirmed and wait_ticks > 0)
+        ok = (support_ok and i > 0 and not fault and not int(z["write_failures"]) and int(z["damping_writes"]) > 0
               and np.isfinite(z["q_cmd"]).all() and (stage != "carry" or latched)
               and expected_ticks_ok and timing_ok and handoff_ok)
         if stage in ("hanging", "dry-hanging"):
@@ -151,6 +163,7 @@ def summary(path, stage):
                   and np.allclose(z["q_cmd"][active], z["q_cmd"][i], atol=1e-6))
         return dict(stage=stage, passed=bool(ok), ticks=ticks, fault_reason=fault, task_latched=latched,
                     write_failures=int(z["write_failures"]), damping_writes=int(z["damping_writes"]),
+                    support_confirmed=confirmed, support_wait_ticks=wait_ticks,
                     handoff_max_deg=handoff_deg,
                     handoff_joint_sdk=int(jump.argmax()) if i else None,
                     worst_period_ms=worst_period,
@@ -190,8 +203,10 @@ def run_controller(args, output):
     log = output / "run.npz"
     cmd = controller(args, log)
     if stage != "dry-hanging":
-        if os.environ.get("ROS_DOMAIN_ID", "0") != "0":
-            raise SystemExit("Use a separate non-ROS terminal for Unitree")
+        if os.environ.get("ROS_DOMAIN_ID", "0") != "0" or any(
+            os.environ.get(k) for k in ("ROS_DISTRO", "AMENT_PREFIX_PATH", "ROS_PACKAGE_PATH")
+        ):
+            raise SystemExit("ROS environment detected; launch via `bash run_real.sh` or use a clean non-ROS terminal")
         socket.if_nametoindex(args.net_if)
         if "--yoloe" in cmd and not resolve_yolo_model().is_file():
             raise SystemExit(f"Missing {YOLO}")
@@ -233,6 +248,30 @@ def main():
     return execute(args)
 
 
+def check_remote(interface):
+    """Passive LowState observation only. Never create a publisher or change modes."""
+    from .deploy_g1_onboard import UnitreeG1LowLevelBridge
+    socket.if_nametoindex(interface)
+    bridge = UnitreeG1LowLevelBridge(interface)
+    try:
+        bridge.connect_lowstate()
+        bridge.check_input()
+        print("只读检查。仅在吊架可靠承重、已核实安全按键时，按下再松开该键。禁止触发模式切换。")
+        deadline = time.monotonic() + 15.0
+        pressed = 0
+        while time.monotonic() < deadline:
+            keys = bridge.check_input(idle=False)
+            if keys and keys != pressed:
+                pressed = keys
+                print(f"remote_keys=0x{keys:04x}")
+            elif pressed and not keys:
+                return dict(passed=True, observed_mask=pressed, released=True)
+            time.sleep(0.01)
+        raise RuntimeError("No verified remote press/release within 15 seconds")
+    finally:
+        bridge.stop()
+
+
 def execute(args):
     if args.stage == "report":
         print(json.dumps(summary(args.path, args.path.parent.name.split("_")[0]), indent=2))
@@ -241,7 +280,9 @@ def execute(args):
     out = Path(tempfile.mkdtemp(prefix=args.stage + time.strftime("_%Y%m%d-%H%M%S_"), dir=LOGS))
     print("Logs:", out)
     (out / "args.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
-    if args.stage == "check":
+    if args.stage == "remote":
+        write_report(out, check_remote(args.net_if))
+    elif args.stage == "check":
         from .orin_check import check
         stamp = LOGS / "orin_pass.json"
         stamp.unlink(missing_ok=True)

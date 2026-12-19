@@ -251,3 +251,42 @@
 2. [ ] 核对本机固件底层控制协议（`MotionSwitcher ReleaseMode + rt/lowcmd` vs `API 7110 + rt/user_lowcmd`）。
 3. [ ] 在 `sudo jetson_clocks` 下复测 50 Hz 控制循环 + 30 Hz 深度并发耗时，确保 `compute P99 < 5.0 ms`。
 4. [ ] 确认吊具承重、独立急停流程与退出阻尼承接方案后再执行 Step 7 悬空测试。
+
+---
+
+## 五、对照飞书实机文档核查后的整改更新与现场必查记录表（2026-12-16）
+
+对照本机 `G1edu-U2` 硬件台账与模式规范文档完成二次审计后，已完成以下源码与配置修复（全部离线单元测试与 Orin Python 3.8 AST 扫描已通过，待重新打包上传 PC2 实测验收）：
+
+### 5.1 本轮代码与配置整改明细
+1. **底层协议确认（原 ISS-08 解除）**：已证实本机 `G1edu-U2`（`mode_machine=5`，`mode_pr=0`）采用官方标准 `MotionSwitcher` + `rt/lowcmd` / `rt/lowstate`（`unitree_hg`）。
+2. **`LowState` 完整性校验与遥控急停锁存（P0-3）**：
+   - 在 `UnitreeG1LowLevelBridge` 的接收回调中监听 `wireless_remote`（`0x55 0x51`）`L2 + B`（`0x0220`）急停锁存纯阻尼，启动前有按键卡住则拒绝接管；
+   - 在 50 Hz 消费路径新增 `LowState_` CRC32 校验（单包错拒收、连续 3 次锁存 `lowstate_crc_error`）、`tick` 严格递增判鲜、`mode_machine == 5`、`mode_pr == 0` 及 29 关节 `motorstate == 0` 故障位检查。
+3. **悬空预备态安全交接与消除交接真空期（P0-2）**：
+   - `activate_lowcmd()` 确认控制权后重新消费有效状态，过期或无新帧时拒绝主动接管；
+   - `stand` / `stand-vision` / `carry` 默认启用 `PRE_GROUND_HOLD`（悬空调试态拉至 `default_joint_pos` 保持 → 人工下放双脚触地按 `Enter` 无缝切入 50 Hz 闭环，不消耗 `max_steps`，接地稳站后再启用 YOLOE 选箱与重置 LIO 世界原点）；支持终端按 `o` 键急停。
+4. **D435i RGB 45 帧白平衡预热与选箱后纯 Depth 切流（P0-4）**：
+   - 新增 `rgb_warmup_frames: 45`（消除开流前 10~45 帧青绿偏色），运动模式确认纸箱 3 帧后自动停掉 Color 流切为纯 Depth 单流，减轻 PC2 Orin 负载并杜绝运行中 Color 同步超时。
+5. **退场阻尼强化与信号保护（P1-2）**：
+   - 退场阻尼引入独立下限（下肢/腰 `kd ≥ 6.0`、手臂 `≥ 3.0`、手腕 `≥ 1.5`），不再随 `1_hanging` 的 `gain_scale=0.20` 衰减；默认 `damping_hold_sec` 提升至 **`1.00 s`**；
+   - 注册 `SIGTERM` / `SIGHUP` 信号处理器确保 SSH 断线也能走完 1.0 s 阻尼与日志落盘；顺手修复了 `SafetyGuard.filter_command()` 首次调用时可能清除已锁存 `trigger_estop` 的隐患。
+6. **PC2 机载运行隔离与 ROS 菜单兼容（P1-3 / P2-1）**：
+   - `run_real.sh` 非 `localization` 分支自动清理 ROS 1 Noetic（菜单选 `2`）与 ROS 2 Foxy 全部污染环境变量，并自动启用 8 核 Orin NX CPU 亲和性隔离（控制绑核 `0-5`，定位绑核 `6-7`）；
+   - `real_localization.py` 新增 Mid-360 静态点云地面倾角诊断（自动输出 `mid_mount_check.json`），检测到 ROS 1 Noetic 时给出清晰的 Foxy 菜单选 `1` 或 `fastlio_udp_bridge --ros_version ros1` 桥接提示。
+
+### 5.2 现场实测必查记录表（P1-1 / P1-3 / P2-4）
+
+| 必查项 | 对应阶段 | 实测检查方法与判据 | 实测记录（现场填写） |
+| :--- | :---: | :--- | :--- |
+| **末端手型与纸箱** | Step 7 前 | 确认已换装原厂 **170 g 被动橡胶手**（无灵巧手）；纸箱 **`34 × 30 × 28 cm` / `0.40 kg`** | `[ ] 已确认` |
+| **Mid-360 目标 IP 切换与恢复** | Step 5 | 核对 `192.168.123.120` 目的 IP 从 PC1 (`.161`) 切至 PC2 (`.164`)；收工后确认是否改回 `.161` | 切前：`___` / 收工恢复：`___` |
+| **Mid-360 倒装 `2.3°` 倾角方向** | Step 5 | 机器人平地近似直立时查看 `mid_mount_check.json`：`is_inverted=true`；**若 `measured_pitch_urdf_deg ≈ +2.3°` 且 `residual_tilt_vs_urdf_deg < 2.0°` 则与代码一致；若接近 `-2.3°` 且残差 `≈ 4.6°`，须先改 `kinematics_np.py` 符号再进 Step 10** | `pitch=___°` / `residual=___°` |
+| **PC2 机载满载并发算力** | Step 5 后 | 开启 `sudo jetson_clocks` + 终端 B 实际运行 `FAST-LIO2` 建图状态下，终端 A 复跑 `bash run_real.sh check`：验证 `loop_compute_p99_ms < 5.0 ms`、`max_worker_ms < 80.0 ms`、`concurrent_depth_p99_ms < 12.0 ms` | `P99=___ms` / `worker=___ms` |
+| **`g1-mode-console` 只读监看与退出** | Step 7–10 | 开只读面板 `127.0.0.1:8875`；运行中禁写；每次退场阻尼结束后等 **`≥ 2 s`** 且关节静止再执行 `exit_damp` | `[ ] 已遵守` |
+
+### 第 7–9 步新增现场核验
+
+- 先完成只读遥控按下与释放检查。复核失联时接收机的真实输出、独立防护和端到端急停延迟。
+- 第 8、9 步计时结束后继续闭环，观察吊架重新承重时的控制表现。确认可靠承重且双脚仍接地后分别按 `y`、`Enter`。核对 `support_confirmed` 和 `support_wait_ticks`。
+- 以上均需实机验收。第 10 步未增加等待阶段。

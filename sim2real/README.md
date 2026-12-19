@@ -1,7 +1,8 @@
 # `sim2real/` — Unitree G1edu-U2 Sim-to-Real 产物归档目录
 
 > **硬件目标**：Unitree **G1 Edu 进阶版（`G1edu-U2`，29-DoF）**  
-> **当前候选基线**：`sim2real_v1_rubber_hand`（**方案 A：宇树官方橡胶假手 `170 g`/只**）  
+> **实机部署生效配置**：`sim2real/configs/g1edu_u2_v6_onboard.yaml`（**v6.0-carrybox-sim2real，箱体 `0.34 × 0.30 × 0.28 m`**，详见 [docs/G1_REAL_STEPS.md](../docs/G1_REAL_STEPS.md)）<br>
+> **历史归档候选基线**：`sim2real_v1_rubber_hand`（早期 `0.31 × 0.31 × 0.34 m` 仿真归档，**实机请勿混用**）<br>
 > **状态**：✅ 已完成 500 Hz MuJoCo Sim-to-Sim 基准与极限压测；🚧 **尚未进行真机实测验证**。  
 > **完整硬件与迁移手册**：见 [docs/SIM2REAL_HARDWARE_GUIDE.md](../docs/SIM2REAL_HARDWARE_GUIDE.md)
 
