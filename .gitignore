@@ -86,3 +86,7 @@ demo_ckpts
 .asset_cache
 *.zip
 *.tar.gz
+
+# Board-specific RGB-D calibration
+/sim2real/configs/gemini335_calib.yaml
+/sim2real/configs/local_calib_override.yaml

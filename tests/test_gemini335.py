@@ -1,0 +1,92 @@
+"""Synthetic rectified Gemini RGB-D packets, no connection to PC2."""
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.sim2real import deploy_g1_onboard as app, gemini335 as g
+
+
+def encoded(image):
+    return base64.b64encode(cv2.imencode(".png", image)[1]).decode()
+
+
+class GeminiTests(unittest.TestCase):
+    def setUp(self):
+        self.data = dict(ok=True, head_source="gemini335", head_depth_unit="mm",
+                         head_depth_aligned_to="rectified_color", head_seq=1,
+                         head_rgb_timestamp_us=100000, head_depth_timestamp_us=100150,
+                         head_K=[[460, 0, 426], [0, 458, 240], [0, 0, 1]],
+                         ego_depth_png_b64=encoded(np.full((480, 848), 1250, np.uint16)),
+                         ego_view_jpg_b64=encoded(np.full((480, 848, 3), [10, 20, 30], np.uint8)))
+
+    def test_pair_units_grid_and_duplicates(self):
+        stream = g.GeminiStream()
+        dep, rgb, _ = stream.decode(self.data, time.monotonic())
+        self.assertEqual(dep.shape, (240, 424))
+        self.assertAlmostEqual(float(dep[0, 0]), 1.25)
+        self.assertEqual(rgb[0, 0].tolist(), [30, 20, 10])
+        self.assertIsNone(stream.decode(self.data, time.monotonic()))
+        with self.assertRaises(ValueError):
+            stream.decode(dict(self.data, head_seq=2), time.monotonic())
+
+    def test_invalid_pairs(self):
+        for changes in [dict(head_depth_unit="m"), dict(head_source="D435"),
+                        dict(head_depth_aligned_to=None), dict(head_K=np.eye(3)),
+                        dict(head_depth_timestamp_us=121000),
+                        dict(ego_depth_png_b64=encoded(np.zeros((480, 848), np.uint16))),
+                        dict(ego_depth_png_b64=encoded(np.ones((480, 848), np.uint8)))]:
+            with self.assertRaises(ValueError):
+                g.GeminiStream().decode(dict(self.data, **changes), time.monotonic())
+        with self.assertRaises(RuntimeError):
+            g.GeminiStream().decode(self.data, time.monotonic() - 0.5)
+
+    def test_worker_intrinsics(self):
+        health = dict(cameras=dict(head_rgb_ready=True, head_depth_ready=True, ages_sec={"head_depth": .01}))
+        with patch.object(g, "_get", side_effect=lambda p: health if p == "/health" else self.data):
+            cam = app.GeminiDepthThread()
+            try:
+                cam.start()
+                self.assertEqual((cam.intr.fx, cam.intr.fy, cam.intr.cx, cam.intr.cy), (230, 229, 213, 120))
+                self.assertEqual(cam.read_latest()[0], 1)
+            finally:
+                cam.stop()
+
+    def test_visual_motion_requires_matching_check(self):
+        from scripts.sim2real import real_test as rt
+        import tempfile
+        with tempfile.TemporaryDirectory() as root, patch.object(rt, "vision_config_id", return_value="abc"):
+            path = Path(root) / "pass.json"
+            with self.assertRaises(SystemExit):
+                rt.verify_vision_pass(path, None)
+            path.write_text('{"config":"abc","pickup_xy":[0.8,0]}')
+            rt.verify_vision_pass(path, [0.8, 0])
+            with self.assertRaises(SystemExit):
+                rt.verify_vision_pass(path, [0.5, 0])
+
+    def test_gemini_ground(self):
+        kin = SimpleNamespace(R_g_torso=np.eye(3), z_floor_in_g_torso=-0.8)
+        intr = app.DepthIntrinsics(424, 240, 230, 230, 213, 120)
+        v, u = np.mgrid[:240, :424]
+        rays = np.stack(((u-213)/230, (v-120)/230, np.ones_like(u)), axis=2)
+        truth = app.build_gemini_optical_to_torso(np.radians([1, -2, 0]))
+        dep = (-0.8 - truth[2, 3]) / (rays @ truth[2, :3])
+        nominal = app.build_gemini_optical_to_torso()
+        np.testing.assert_allclose(nominal[:3, 3], [.101633, 0, .4029])
+        np.testing.assert_allclose(nominal[:3, 2], [.819152, 0, -.573576], atol=1e-6)
+        rep = app.calibrate_d435_from_ground_plane(dep, intr, kin, nominal, nominal_link=app.T_TORSO_GEMINI_LINK)
+        self.assertTrue(rep.valid)
+        np.testing.assert_allclose(rep.recommended_calib_delta_rpy_deg, [1, -2, 0], atol=1e-4)
+
+
+if __name__ == "__main__":
+    unittest.main()

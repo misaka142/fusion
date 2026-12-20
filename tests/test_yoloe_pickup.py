@@ -87,11 +87,13 @@ class PickupTests(unittest.TestCase):
 
     def test_read_only_check_does_not_request_control(self):
         with patch.object(sys, "argv", ["deploy", "--check_box", "--yoloe", "test.onnx"]), \
-             patch.object(app, "CartonMasks"), patch.object(app, "RealSenseDepthThread") as cam, \
+             patch.object(app, "CartonMasks"), patch.object(app, "GeminiDepthThread") as cam, \
              patch.object(app, "UnitreeG1LowLevelBridge") as bridge, patch.object(app.time, "sleep"):
             bridge.return_value.read_state.return_value = (app.time.monotonic(), np.zeros(29), None,
                                                           np.array([1., 0., 0., 0.]), None)
+            cam.return_value.measure_tracking.return_value = {"tracking_p99_ms": 4., "tracking_fps": 20.}
             app.main()
+            cam.return_value.measure_tracking.assert_called_once()
             bridge.return_value.start.assert_called_once_with(release_motion_switcher=False, read_only=True)
             bridge.return_value.activate_lowcmd.assert_not_called()
             cam.return_value.require_carton.assert_called_once()

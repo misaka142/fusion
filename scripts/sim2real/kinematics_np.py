@@ -321,7 +321,11 @@ URDF_D435_POS_TORSO = np.array([0.05762, 0.01753, 0.42987], dtype=np.float64)
 URDF_D435_RPY_TORSO = (0.0, 0.8307767239493009, 0.0)
 T_TORSO_D435_LINK = make_se3(rpy_to_rotmat_np(*URDF_D435_RPY_TORSO), URDF_D435_POS_TORSO)
 
-# RealSense optical frame (+Z forward, +X right, +Y down) -> URDF link (+X forward, +Y left, +Z up)
+# GR00T 2fedecb, rectified color optical centre on the 35 degree mount.
+T_TORSO_GEMINI_LINK = make_se3(rpy_to_rotmat_np(0.0, math.radians(35.0), 0.0),
+                              (0.101633, 0.0, 0.402900))
+
+# RGB-D optical frame (+Z forward, +X right, +Y down) -> URDF link (+X forward, +Y left, +Z up)
 R_LINK_FROM_OPTICAL = np.array(
     [
         [0.0, 0.0, 1.0],
@@ -352,6 +356,11 @@ T_TORSO_MID360_RAW_INVERTED = T_TORSO_MID360_LINK @ make_se3(R_X_PI, (0.0, 0.0, 
 
 # Official Livox Mid-360 internal LiDAR-to-IMU translation offset (m) for FAST-LIO2 (`extrinsic_est_en: false`)
 LIVOX_MID360_EXT_T_IMU = np.array([-0.011, -0.02329, 0.04412], dtype=np.float64)
+
+
+def build_gemini_optical_to_torso(calib_rpy_rad=(0., 0., 0.), calib_xyz_m=(0., 0., 0.)):
+    delta = make_se3(rpy_to_rotmat_np(*calib_rpy_rad), calib_xyz_m)
+    return T_TORSO_GEMINI_LINK @ delta @ T_LINK_FROM_OPTICAL
 
 
 def build_d435_optical_to_torso(

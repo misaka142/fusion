@@ -48,6 +48,9 @@ from scripts.sim2real.kinematics_np import (  # noqa: E402
     G1NumpyKinematics,
     OnboardKinematicsState,
     build_d435_optical_to_torso,
+    build_gemini_optical_to_torso,
+    T_TORSO_GEMINI_LINK,
+    T_TORSO_D435_LINK,
     build_joint_permutation,
     quat_to_rotmat_np,
     rotmat_to_quat_np,
@@ -418,8 +421,11 @@ class RealSenseDepthThread:
                 finally:
                     self._worker_done.set()
 
+        self._start_worker(_loop, "d435_box_perception")
+
+    def _start_worker(self, loop, name):
         self._worker_done.clear()
-        self._thread = threading.Thread(target=_loop, name="d435_box_perception", daemon=True)
+        self._thread = threading.Thread(target=loop, name=name, daemon=True)
         self._thread.start()
         deadline = time.monotonic() + self.ready_wait_timeout_sec
         while not self._frame_ready.is_set():
@@ -453,6 +459,30 @@ class RealSenseDepthThread:
             _, q, _, quat, _ = sdk.read_state()
             self.update_kinematics(kin_engine.compute_state(q, pelvis_quat_wxyz=quat))
 
+    def measure_tracking(self, sdk, kin_engine, frames=40):
+        """Read-only post-acquisition timing with live kinematics, excluding YOLO."""
+        start = time.monotonic()
+        last = self.read_latest_detection()[0]
+        compute = []
+        while len(compute) < frames:
+            if self.error or time.monotonic() - start > 6:
+                raise RuntimeError(self.error or "Timed out sampling Gemini tracking")
+            rx, q, _, quat, _ = sdk.read_state()
+            if sdk.fault_reason or time.monotonic() - rx > sdk.lowstate_timeout_sec:
+                raise RuntimeError(sdk.fault_reason or "LowState expired during tracking")
+            self.update_kinematics(kin_engine.compute_state(q, pelvis_quat_wxyz=quat))
+            seq, det, ms = self.read_latest_detection()
+            if seq != last:
+                if seq != last + 1:
+                    raise RuntimeError("Skipped a tracking sample during the read-only test")
+                if det is None or not det.valid:
+                    raise RuntimeError("Carton lost during read-only tracking test")
+                last = seq
+                compute.append(ms)
+            time.sleep(0.005)
+        return dict(tracking_p99_ms=float(np.percentile(compute, 99)),
+                    tracking_fps=frames / (time.monotonic() - start))
+
     def require_carton(self, kin: OnboardKinematicsState, timeout: float) -> dict:
         _, det, _ = self.read_latest_detection()
         now = time.monotonic()
@@ -483,6 +513,44 @@ class RealSenseDepthThread:
         self._stop_evt.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
+
+
+class GeminiDepthThread(RealSenseDepthThread):
+    """Use synchronized snapshots from the sole camera owner. No USB restarts."""
+
+    def start(self):
+        from scripts.sim2real.gemini335 import GeminiStream
+        if (self.width, self.height) != (424, 240):
+            raise ValueError("Gemini requires the 424x240 output grid")
+        stream = GeminiStream()
+
+        def loop():
+            try:
+                while not self._stop_evt.is_set():
+                    acquiring = self.carton_masks is not None and not self._acquired.is_set()
+                    pair = stream.read(color=acquiring)
+                    if pair is None:
+                        self._stop_evt.wait(0.003)
+                        continue
+                    dep, rgb, captured = pair
+                    if not self._raw_depth_frames:
+                        k = stream.K / 2
+                        self.intr = DepthIntrinsics(424, 240, k[0, 0], k[1, 1], k[0, 2], k[1, 2])
+                    self._raw_depth_frames += 1
+                    if acquiring and (self._rgb_warmup_done < self.rgb_warmup_frames
+                                      or not self._acquisition_enabled.is_set()):
+                        self._rgb_warmup_done += 1
+                        with self._lock:
+                            self.last_capture_sec = captured
+                            self._frame_ready.set()
+                        continue
+                    self.process_frame_once(dep, rgb, captured)
+            except Exception as exc:
+                self.error = f"gemini_worker({type(exc).__name__}: {exc})"
+            finally:
+                self._worker_done.set()
+
+        self._start_worker(loop, "gemini335_box_perception")
 
 
 RealSenseBoxPerceptionThread = RealSenseDepthThread
@@ -1381,7 +1449,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--log_out", type=str, default=str(_FUSION_ROOT / "sim2real" / "logs" / "onboard_run.npz"))
     p.add_argument("--check_ground_calib", action="store_true", help="Run zero-tool ground RANSAC vs FK extrinsic check & exit.")
     p.add_argument("--write_local_calib", action="store_true",
-                   help="Save recommended D435i RPY calibration to `sim2real/configs/local_calib_override.yaml` (keeps SHA256SUMS intact).")
+                   help="Save recommended RPY in the selected camera calibration file.")
     p.add_argument("--dry_run", action="store_true", help="Run offline loop verification without physical hardware.")
     return p.parse_args(argv)
 
@@ -1399,7 +1467,11 @@ def main(argv=None) -> dict | None:
     hw_cfg = cfg_yaml.get("hardware", {})
     box_cfg = cfg_yaml.get("box_spec", {})
     sens_cfg = cfg_yaml.get("sensors", {})
-    d435_cfg = sens_cfg.get("d435i_depth", {})
+    camera_name = sens_cfg.get("camera", "d435i_depth")
+    if camera_name not in ("gemini335", "d435i_depth"):
+        raise ValueError("Unknown RGB-D camera")
+    gemini = camera_name == "gemini335"
+    camera_cfg = sens_cfg.get(camera_name, {})
     lio_cfg = sens_cfg.get("mid360_fastlio2", {})
     fsm_cfg = cfg_yaml.get("fusion_fsm", {})
     rt_yaml = cfg_yaml.get("runtime", {})
@@ -1408,19 +1480,21 @@ def main(argv=None) -> dict | None:
     export_dir = _resolve_repo_path(args.export_dir or rel_cfg.get("export_dir", "sim2real/exports/v6.0_onboard"))
     net_if = str(args.net_if if args.net_if is not None else hw_cfg.get("eth_interface", "eth0"))
     local_override: dict[str, Any] = {}
-    if LOCAL_CALIB_OVERRIDE_YAML.is_file():
-        loaded_ov = yaml.safe_load(LOCAL_CALIB_OVERRIDE_YAML.read_text(encoding="utf-8"))
+    calib_file = (LOCAL_CALIB_OVERRIDE_YAML.with_name("gemini335_calib.yaml")
+                  if gemini else LOCAL_CALIB_OVERRIDE_YAML)
+    if calib_file.is_file():
+        loaded_ov = yaml.safe_load(calib_file.read_text(encoding="utf-8"))
         if isinstance(loaded_ov, dict):
             local_override = loaded_ov
     calib_rpy_deg = (
         args.calib_d435_rpy_deg
         if args.calib_d435_rpy_deg is not None
-        else local_override.get("calib_delta_rpy_deg", d435_cfg.get("calib_delta_rpy_deg", [0.0, 0.0, 0.0]))
+        else local_override.get("calib_delta_rpy_deg", camera_cfg.get("calib_delta_rpy_deg", [0.0, 0.0, 0.0]))
     )
     calib_xyz_m = (
         args.calib_d435_xyz_m
         if args.calib_d435_xyz_m is not None
-        else local_override.get("calib_delta_xyz_m", d435_cfg.get("calib_delta_xyz_m", [0.0, 0.0, 0.0]))
+        else local_override.get("calib_delta_xyz_m", camera_cfg.get("calib_delta_xyz_m", [0.0, 0.0, 0.0]))
     )
     lio_udp_host = str(lio_cfg.get("udp_host", "127.0.0.1"))
     lio_udp_port = int(args.lio_udp_port if args.lio_udp_port is not None else lio_cfg.get("udp_port", 28510))
@@ -1435,7 +1509,7 @@ def main(argv=None) -> dict | None:
     )
     expected_mode_machine = hw_cfg.get("expected_mode_machine", 5)
     expected_mode_pr = hw_cfg.get("expected_mode_pr", 0)
-    rgb_warmup_frames = int(d435_cfg.get("rgb_warmup_frames", 45))
+    rgb_warmup_frames = int(camera_cfg.get("rgb_warmup_frames", 45))
     soft_limit_factor = float(safe_yaml.get("soft_joint_limit_factor", 0.90))
     tracker_hz = float(rt_yaml.get("tracker_hz", 50.0))
     control_dt = 1.0 / max(10.0, tracker_hz)
@@ -1456,7 +1530,8 @@ def main(argv=None) -> dict | None:
     box_dims = tuple(float(v) for v in box_cfg.get("dimensions_xyz_m", [0.34, 0.30, 0.28]))
     kin_engine = G1NumpyKinematics(box_center_from_palm_mid=box_cfg.get(
         "box_center_from_palm_mid_m", [0.1054, 0.0, 0.0962]))
-    T_torso_opt = build_d435_optical_to_torso(
+    build_pose = build_gemini_optical_to_torso if gemini else build_d435_optical_to_torso
+    T_torso_opt = build_pose(
         calib_rpy_rad=tuple(math.radians(float(v)) for v in calib_rpy_deg),
         calib_xyz_m=tuple(float(v) for v in calib_xyz_m),
     )
@@ -1465,11 +1540,12 @@ def main(argv=None) -> dict | None:
     def make_camera(
         *, drop_color_after_acquire: bool = True, acquisition_enabled: bool = True,
     ) -> RealSenseDepthThread:
-        return RealSenseDepthThread(
-            width=int(d435_cfg.get("width", 424)),
-            height=int(d435_cfg.get("height", 240)),
-            fps=int(d435_cfg.get("fps", 30)),
-            fovy_deg=float(d435_cfg.get("native_fov_deg", [87.0, 58.0])[1]),
+        camera_type = GeminiDepthThread if gemini else RealSenseDepthThread
+        return camera_type(
+            width=int(camera_cfg.get("width", 424)),
+            height=int(camera_cfg.get("height", 240)),
+            fps=int(camera_cfg.get("fps", 30)),
+            fovy_deg=float(camera_cfg.get("native_fov_deg", [87.0, 58.0])[1]),
             box_estimator=None if args.check_ground_calib else box_estimator,
             carton_masks=masks, pickup_xy=pickup_xy, box_spec=box_cfg,
             rgb_warmup_frames=rgb_warmup_frames,
@@ -1484,6 +1560,7 @@ def main(argv=None) -> dict | None:
             dry_run=args.dry_run,
             expected_mode_machine=expected_mode_machine,
             expected_mode_pr=expected_mode_pr,
+            lowstate_timeout_sec=float(safe_yaml.get("lowstate_timeout_ms", 40.0)) / 1000,
         )
         cam_ro = make_camera(drop_color_after_acquire=False, acquisition_enabled=True)
         try:
@@ -1491,7 +1568,10 @@ def main(argv=None) -> dict | None:
             cam_ro.start()
             if args.check_box:
                 cam_ro.wait_for_carton(sdk_ro, kin_engine)
-            time.sleep(0.4)
+            if gemini and args.check_box:
+                tracking = cam_ro.measure_tracking(sdk_ro, kin_engine)
+            else:
+                time.sleep(0.4)
             rx_sec, q_sdk, _, quat_p, _ = sdk_ro.read_state()
             kin0 = kin_engine.compute_state(q_sdk, pelvis_quat_wxyz=quat_p)
             if not 0 <= time.monotonic() - rx_sec <= float(safe_yaml.get("lowstate_timeout_ms", 40.0)) / 1000:
@@ -1501,6 +1581,9 @@ def main(argv=None) -> dict | None:
             active_rpy = [float(v) for v in calib_rpy_deg]
             if args.check_box:
                 box_info = cam_ro.require_carton(kin0, timeout)
+                if gemini:
+                    box_info.update(tracking)
+                box_info["camera"] = camera_name
                 box_info["motion_switcher_mode"] = ms_mode
                 box_info["active_calib_delta_rpy_deg"] = active_rpy
                 return box_info
@@ -1509,22 +1592,25 @@ def main(argv=None) -> dict | None:
                 raise RuntimeError(error)
             _, dep = cam_ro.read_latest()
             if dep is None:
-                raise RuntimeError("No depth frame received from D435i.")
-            rep = calibrate_d435_from_ground_plane(dep, cam_ro.intr, kin0, T_torso_opt)
-            out_dict = dict(rep.__dict__)
+                raise RuntimeError("No depth frame received from selected camera.")
+            rep = calibrate_d435_from_ground_plane(
+                dep, cam_ro.intr, kin0, T_torso_opt,
+                nominal_link=T_TORSO_GEMINI_LINK if gemini else T_TORSO_D435_LINK,
+            )
+            out_dict = dict(rep.__dict__, camera=camera_name)
             out_dict["recommended_calib_delta_rpy_deg"] = list(rep.recommended_calib_delta_rpy_deg)
             out_dict["active_calib_delta_rpy_deg"] = active_rpy
             out_dict["motion_switcher_mode"] = ms_mode
             if args.write_local_calib and rep.valid:
-                LOCAL_CALIB_OVERRIDE_YAML.parent.mkdir(parents=True, exist_ok=True)
+                calib_file.parent.mkdir(parents=True, exist_ok=True)
                 ov_payload = {
                     "calib_delta_rpy_deg": list(rep.recommended_calib_delta_rpy_deg),
                     "calib_delta_xyz_m": [float(v) for v in calib_xyz_m],
                 }
-                LOCAL_CALIB_OVERRIDE_YAML.write_text(
+                calib_file.write_text(
                     yaml.safe_dump(ov_payload, sort_keys=False), encoding="utf-8"
                 )
-                out_dict["written_local_calib"] = str(LOCAL_CALIB_OVERRIDE_YAML)
+                out_dict["written_local_calib"] = str(calib_file)
             print(json.dumps(out_dict, indent=2))
             if not (rep.valid and rep.tilt_error_deg < 1.0 and abs(rep.height_error_m) < 0.015):
                 raise RuntimeError("Ground calibration outside project limits")

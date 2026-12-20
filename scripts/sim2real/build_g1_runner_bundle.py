@@ -30,6 +30,7 @@ REQUIRED_EXPORTS = (
 )
 
 BUNDLE_TESTS = (
+    "tests/test_gemini335.py",
     "tests/test_depth_equivalence.py",
     "tests/test_onboard_faults.py",
     "tests/test_real_entry.py",

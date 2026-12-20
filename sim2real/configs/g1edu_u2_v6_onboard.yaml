@@ -28,6 +28,14 @@ box_spec:
     initial_yaw_deg: 0.0
 
 sensors:
+  camera: gemini335  # Orin g1_onboard_server, no automatic fallback to RealSense
+  gemini335:
+    width: 424      # every second pixel of the rectified 848 x 480 pair
+    height: 240
+    fps: 30         # sensor rate, HTTP delivery measured separately
+    rgb_warmup_frames: 3  # existing continuous stream
+    calib_delta_rpy_deg: [0.0, 0.0, 0.0]
+    calib_delta_xyz_m: [0.0, 0.0, 0.0]
   d435i_depth:
     mode: "pure_depth_top_rect_with_lshape_fallback"   # Zero YOLO / Zero LIO dependency for obj_pos_b
     width: 424

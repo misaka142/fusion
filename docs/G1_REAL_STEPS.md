@@ -1,6 +1,6 @@
 # Fusion G1 搬箱分级测试手册
 
-适用 `sim2real` · G1 EDU U2 · 29 关节、原厂被动橡胶手、Orin NX、D435i、倒装 Mid-360
+适用 `sim2real` · G1 EDU U2 · 29 关节、原厂被动橡胶手、Orin NX、Gemini 335（35° 支架）、倒装 Mid-360
 
 **首次到场建议先做到第 6 步。** 前六步不发送关节指令。第 7 至 10 步会接管实机，每次只运行一级。请逐段执行，核对结果再继续。
 
@@ -8,6 +8,7 @@
 |---|---|---|
 | 1 | 两端核对文件 | 本版代码、模型和配置 |
 | 2 | `bash run_real.sh check` | 板端离线检查 |
+| 2A | `bash run_real.sh camera` | 只读取 120 帧 Gemini 数据，可悬空 |
 | 3 | `bash run_real.sh ground` | 空地标定检查 |
 | 4 | `bash run_real.sh vision` | 实测箱心和朝向 |
 | 5 | `bash run_real.sh localization` | B 终端保持定位运行 |
@@ -55,7 +56,7 @@ sha256sum -c fusion-g1-runner.tar.gz.sha256 &&
 
 ## 2　A 终端环境调优与板端预检
 
-**PC2 现场基础调优（建议每次开机后先执行）**　全部感知、规划与控制均在 PC2（Orin NX）本地运行。为保证 50 Hz 控制、30 Hz 深度、2.5 Hz Generator 与 10 Hz FAST-LIO2 并发实时性，先执行锁频、校时与内核 UDP 缓冲调优；若后台服务（如 `videohub_pc4`）占用了 `/dev/video4` 导致 D435i 彩色流退化为 `system_time`，请在 Unitree Explore App 关闭头部视频服务后重插/复位 D435i。
+**PC2 现场检查**　保持 g1_onboard_server 的 Gemini 335 RGB-D 服务运行。禁止抢占 USB、停掉头部服务或同时打开相机。下方性能调优仅由有权限的现场人员按需执行。
 
 ```bash
 sudo jetson_clocks
@@ -88,7 +89,7 @@ export G1_IFACE
 ip link show dev "$G1_IFACE"
 ```
 
-只输入真实机器人状态网卡名。控制侧使用 DDS 域 0。确认 Linux aarch64、Python 3.8+、TensorRT 8.5.x，以及 NumPy、SciPy、PyYAML、OpenCV、ONNX Runtime、PyCUDA、pyrealsense2 和 unitree_sdk2py 均在控制环境可用。
+只输入真实机器人状态网卡名。控制侧使用 DDS 域 0。确认 Linux aarch64、Python 3.8+、TensorRT 8.5.x，以及 NumPy、SciPy、PyYAML、OpenCV、ONNX Runtime、PyCUDA 和 unitree_sdk2py 均在控制环境可用。
 
 ```bash
 bash run_real.sh check
@@ -110,15 +111,28 @@ bash run_real.sh check
 
 可单独用 `bash run_real.sh dry-hanging` 复查悬空指令。旧版在悬空软启动结束后启用落地 Tracker，离线发现左髋目标跳变 16.59°。本版悬空保持默认姿态，原条件复测为 0°，实际响应仍待测。Windows CPU 功能测试不能替代板端计时。未通过时暂停实机动作，保留日志，仍可独立做只读排查。
 
+### 2A　Gemini 335 悬空只读检查
+
+PC2 终端 A，Linux Bash。进入新包根目录，激活原有环境后运行以下命令。此项可先于完整离线检查单独执行，无需 DDS 或原厂运控切换。
+
+```bash
+source ~/fusion-venv/bin/activate
+bash run_real.sh camera
+```
+
+程序只读本机 8765 端口的健康状态与快照，核对来源、递增帧号、时间差（≤20 ms）、毫米深度和校正彩色坐标系。采集 120 个不同图像对，在 Logs 目录保存 summary.json、gemini_rgb.jpg 和 gemini_depth_mm.png。现场筛查要求至少 15 帧/秒、帧间隔小于 200 ms、每帧非零深度至少 10%。这些阈值仅用于排除明显取流故障。相机原图 848×480，按偶数像素抽样至 424×240，同步缩放实测内参。默认外参采用支架模型的 RGB 光心。服务缺失时停止，禁止自动切换到另一台相机。
+
+**验收限制**　check 的模拟深度仍是旧 D435i 基准，只能检查算法回归。camera 不验证长度精度、支架外参、手眼坐标或实机动作。地面无法约束水平平移和偏航，仍须用多个已知箱位核对。悬空时只做取流，禁止写入地面标定。
+
 ## 3　A 终端检查地面
 
-原厂控制下在**平整硬质地面**（避开软泡沫地垫厚度压缩干扰）稳定站立，脚底接触地面。前方保持空地，关闭占用 D435i 的程序。悬吊时不做此检查。
+原厂控制下在**平整硬质地面**（避开软泡沫地垫厚度压缩干扰）稳定站立，脚底接触地面。前方保持空地，保持 Gemini 服务运行。悬吊时不做此检查。
 
 ```bash
 bash run_real.sh ground
 ```
 
-核对 `valid=true`、`tilt_error_deg < 1.0`、高度差绝对值 `< 0.015 m`（同时参考消除倾角杠杆效应后的 `tilt_corrected_height_error_m` 与只读探测到的 `motion_switcher_mode`）。若相机支架存在固定安装角偏差，输出的 `recommended_calib_delta_rpy_deg` 已按 47.6° 安装俯角求出精确闭式修正值（单位：度）。可在确认空旷硬地站稳后执行：
+核对 `valid=true`、`tilt_error_deg < 1.0`、高度差绝对值 `< 0.015 m`（同时参考消除倾角杠杆效应后的 `tilt_corrected_height_error_m` 与只读探测到的 `motion_switcher_mode`）。若相机支架存在固定安装角偏差，输出的 `recommended_calib_delta_rpy_deg` 已按 35° 安装俯角求出横滚和俯仰修正建议（单位：度）。可在确认空旷硬地站稳后执行：
 
 ```bash
 bash run_real.sh ground --write_local_calib
@@ -126,11 +140,11 @@ bash run_real.sh ground
 bash run_real.sh check
 ```
 
-第一条命令将标定值写入 `sim2real/configs/local_calib_override.yaml`（不修改包内主 YAML，保持 `SHA256SUMS` 完整）；第二条复测确认 `tilt_error_deg < 1.0°`；第三条刷新绑定该单机标定文件的 `orin_pass.json` 指纹。
+第一条命令将标定值写入 `sim2real/configs/gemini335_calib.yaml`（不修改包内主 YAML，保持 `SHA256SUMS` 完整）；第二条复测确认 `tilt_error_deg < 1.0°`；第三条刷新绑定该单机标定文件的 `orin_pass.json` 指纹。
 
 ## 4　A 终端只读识别箱子
 
-初试用 34 × 30 × 28 cm、0.40 kg 的轻箱，平放，长边朝前。以初始躯干垂直投影为原点，X 向前、Y 向左。在 `(0.55, 0) m`（注：D435i 彩色流对齐深度图后地面可见近界约 `X ≈ 0.52 m`，若 `(0.55, 0) m` 处纸箱近边贴近 RGB 下沿盲区，可移至 `(0.60, 0) m`～`(0.65, 0) m`，后续步骤统一使用同一 `--pickup_xy`）摆一只箱子，人员撤离后执行。
+初试用 34 × 30 × 28 cm、0.40 kg 轻箱，长边朝前。以初始躯干垂直投影为原点，X 向前、Y 向左。先只读比较 0.75、0.80、0.85 m 三个距离，确保箱顶完整可见。下文 0.80 m 仅为示例，实际距离须经过尺量、策略接近能力和防坠范围核验。人员撤离后执行。
 
 ```bash
 bash run_real.sh vision
@@ -141,10 +155,10 @@ bash run_real.sh vision
 3. 双箱先限于只读测试。两只合格箱子都被识别且未指定取箱区域时应拒绝。确认指定箱子时用下面的命令。
 
 ```bash
-bash run_real.sh vision --pickup_xy 0.55 0
+bash run_real.sh vision --pickup_xy 0.80 0
 ```
 
-取箱区域半径 0.10 m。代码已自动跳过开流前 **45 帧（约 1.5 s）RGB 白平衡/自动曝光预热帧**（消除 D435i 开机青绿偏色）；YOLOE 按 `shipping box` 提取轮廓，通过几何检查并确认三帧后切回深度跟踪（运动模式下确认后自动关闭 Color 流切换为纯 Depth 单流，消除运行期 RGB 同步超时并降低 Orin 负载）。紧贴双箱可能合并，纯色方块可能漏检。错误接受、明显抖动或 90° 跳变时停止升级。识别功能不提供路径避障。
+取箱区域半径 0.10 m。程序跳过 3 个新图像对，YOLOE 连续三帧确认后停止客户端彩色解码，服务继续同步 RGB-D。只读选箱后采样 40 帧，要求持续有效、深度检测 P99 小于 12 ms、交付至少 15 帧/秒。重新运行 ground 或 vision 会作废上次视觉通过记录。第 9、10 步要求本机以相同配置、YOLOE 模型和取箱参数通过 vision。每次移动支架、更换相机或改变摆位后重新标定和验收。识别功能不提供避障。
 
 ## 5　B 终端启动定位与现场必查核对，保持前台运行
 
@@ -201,8 +215,8 @@ bash run_real.sh udp
 - **标准悬空交接流程（严禁在落地站立态 `FSM 500/501` 直接调 `--release_motion_switcher`！）**：
   1. 机器人挂在龙门保护架上（双脚离地 `5–15 cm`），由物理遥控器 `L2+B`（阻尼）→ `L2+R2`（或 `g1-mode-console` `debug`）切入**黄灯调试态（`owner == ""`）**；
   2. 在终端 A 执行 `bash run_real.sh hanging` / `stand` / `stand-vision` / `carry ...`（默认不传 `--release_motion_switcher`）；
-  3. 对 `stand` / `stand-vision` / `carry`，程序先在**悬空预备态**以 `2.5 s` 余弦平滑拉到 `default_joint_pos` 并稳定保持（期间 `stand-vision`/`carry` 后台同步完成 D435i 45 帧 RGB 白平衡预热，不消耗 `max_steps` 计数）；
-  4. 终端打印 `[G1 Onboard] 悬空预备就绪` 后，缓慢下放吊绳使双脚稳固触地（保持龙门防坠，人员撤出运动范围，禁止徒手扶接），按 **`Enter`（或 `]`）** → 保持 250 Hz `LowCmd` 发送线程运行，切入 50 Hz 闭环稳站（`2.5 s` `STARTUP_RAMP` 期间自动完成接地后 YOLOE 3 帧选箱、切纯 Depth 单流与落地 LIO 世界原点标定）；
+  3. 对 `stand` / `stand-vision` / `carry`，程序先在**悬空预备态**以 `2.5 s` 余弦平滑拉到 `default_joint_pos` 并稳定保持（期间 `stand-vision`/`carry` 后台同步完成 Gemini 335 三帧预读，不消耗 `max_steps` 计数）；
+  4. 终端打印 `[G1 Onboard] 悬空预备就绪` 后，缓慢下放吊绳使双脚稳固触地（保持龙门防坠，人员撤出运动范围，禁止徒手扶接），按 **`Enter`（或 `]`）** → 保持 250 Hz `LowCmd` 发送线程运行，切入 50 Hz 闭环稳站（`2.5 s` `STARTUP_RAMP` 期间自动完成接地后 YOLOE 3 帧选箱、转入客户端深度跟踪与落地 LIO 世界原点标定）；
   5. 仅当在极特殊已落地工况且现场负责人明确授权时，才使用 `--no_wait_ground` / `--release_motion_switcher`（绝不把它们作为报错后的默认重试）。
 - **只读监看与退场恢复（`g1-mode-console` 共存规范）**：可并行保持只读 `g1-mode-console`（`127.0.0.1:8875`）监看状态；Fusion 运行中禁止在网页端触发任何写入操作；每次运行结束并由龙门架可靠承重后，**至少等待 `≥ 2 秒` 且确认关节静止**，再通过 `g1-mode-console` 执行 `exit_damp` 或按原厂流程恢复主运控。
 - **唯一控制源与手输确认**：确认现场只有一个运动控制源；按提示核对阶段、网卡与目标后手输 `START <阶段名>`，按回车取消。
@@ -244,10 +258,10 @@ bash run_real.sh stand
 先按第 4 步单箱布置（`34 × 30 × 28 cm` / `0.40 kg` 纸箱）并复测 `vision`；随后挂回龙门架进入**悬空调试态（`owner == ""`）**，确保箱子位于落地后的正前方取箱区。
 
 ```bash
-bash run_real.sh stand-vision --pickup_xy 0.55 0
+bash run_real.sh stand-vision --pickup_xy 0.80 0
 ```
 
-现场确认词为 `START stand-vision`。悬空预备态完成 2.5 s 默认站姿拉起（同时后台自动消化完 45 帧 D435i 白平衡预热）；下放吊绳双脚触地后按 **`Enter`** 无缝进入 50 Hz 闭环稳站（落地后 2.5 s 内自动完成 YOLOE 3 帧纸箱确认并切换为纯 Depth 单流，共 500 个周期，不启动搬箱规划）。观察机器人有没有因视觉线程失稳，核对无 `initial_box_unconfirmed`、`vision_timeout`、`camera_timeout` 且控制周期达标。如已调整箱位，`vision`、`stand-vision`、`carry` 三次均使用同一组实测取箱坐标。
+现场确认词为 `START stand-vision`。悬空预备态完成 2.5 s 默认站姿拉起（同时后台自动消化完 Gemini 335 三帧预读）；下放吊绳双脚触地后按 **`Enter`** 无缝进入 50 Hz 闭环稳站（落地后 2.5 s 内自动完成 YOLOE 3 帧纸箱确认并转入客户端深度跟踪，共 500 个周期，不启动搬箱规划）。观察机器人有没有因视觉线程失稳，核对无 `initial_box_unconfirmed`、`vision_timeout`、`camera_timeout` 且控制周期达标。如已调整箱位，`vision`、`stand-vision`、`carry` 三次均使用同一组实测取箱坐标。
 
 **退场按第 8 步执行**，等待 `WAIT_SUPPORT` 后核实承重，分两次按 `y` 和 `Enter`。
 
@@ -259,16 +273,16 @@ bash run_real.sh stand-vision --pickup_xy 0.55 0
 
 | 参数 | 本例含义 |
 |---|---|
-| `--pickup_xy 0.55 0` | 落地后躯干前方 0.55 m，正中取箱（若贴近 RGB 下沿盲区，可统一改用 `0.60 0`） |
+| `--pickup_xy 0.80 0` | 示例为躯干前方 0.80 m，左右居中。仅在该位置验收通过后使用 |
 | `carry 1.25 0 0.14` | 最终箱心在落地稳站后建立的坐标系前方 1.25 m、横向 0 m、离地 0.14 m |
-| 预计箱心位移 | 1.25 − 0.55 = 0.70 m。每次落地稳站完成时自动重建世界原点 |
+| 预计箱心位移 | 1.25 − 0.80 = 0.45 m，小于内部 0.55 m 锁存阈值。须实测搬运距离和最终误差，不可用锁存判断成功 |
 
 ```bash
-bash run_real.sh carry 1.25 0 0.14 --pickup_xy 0.55 0
+bash run_real.sh carry 1.25 0 0.14 --pickup_xy 0.80 0
 ```
 
 1. 程序先收 100 个定位包。核对目标坐标、网卡、UDP 结果、现场状态后，手输 `START carry`。
-2. 悬空预备态用 `2.5 s` 拉至默认站姿并完成 D435i 45 帧预热；缓慢下放吊绳使双脚稳固触地后按 **`Enter`** 无缝切入 50 Hz 闭环稳站；落地稳站 `2.5 s` 内程序自动用真实接地姿态完成 YOLOE 3 帧选箱、切纯 Depth 单流、并以落地稳态重置 `FAST-LIO2` 世界原点，确认通过后自动启动搬箱规划。
+2. 悬空预备态用 `2.5 s` 拉至默认站姿并完成 Gemini 335 三帧预读；缓慢下放吊绳使双脚稳固触地后按 **`Enter`** 无缝切入 50 Hz 闭环稳站；落地稳站 `2.5 s` 内程序自动用真实接地姿态完成 YOLOE 3 帧选箱、转入客户端深度跟踪、并以落地稳态重置 `FAST-LIO2` 世界原点，确认通过后自动启动搬箱规划。
 3. 监护人观察接近、下蹲、双掌接触、抬离地面、移动、放稳和退出。若首次抬起又提前着地，出现大幅调整、拖箱、夹偏或偏离通道，**立即按物理遥控器 `L2 + B` 或终端 `o` 键急停**。不要靠近扶箱。记录发生时刻并保留日志。
 4. 等控制器完成 1.0 秒阻尼并完全退出、设备已被可靠支撑、且**等待 `≥ 2 秒`**后通过 `g1-mode-console` `exit_damp` 恢复安全状态，再测最终箱心的 X、Y 和朝向。`task_latched=true` 仅为内部完成标记（当前水平锁存阈值为 **0.55 m**），实测误差须满足事先约定的容差。
 5. 单箱先重复验收，再只在通道外逐次增加不遮挡箱子的干扰物。搬箱程序退出后才在 B 终端按 Ctrl+C 停止定位链，并按记录决定是否恢复 Mid-360 目标 IP 至 PC1。

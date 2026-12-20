@@ -1,5 +1,8 @@
 # Fusion G1 实机基础环境、视觉及 Sim2Real 常见问题测试文档
 
+> **Gemini 335 更新**　以下旧版 D435i 的开流、标定和切流记录仅作历史参考。35° 支架的现行步骤见 G1_REAL_STEPS.md。相机服务保持运行，实机图像与日志只存本地。悬空取流通过不能代替落地标定、箱心尺量或实机放行。
+
+
 - **测试日期**：2026-12-15（注：PC2 系统时钟当前为 `2023-03-16`，未校时）
 - **被测设备**：Unitree G1 EDU U2 PC2（`unitree@192.168.123.164`，NVIDIA Orin NX 16GB，Ubuntu 20.04.6，L4T R35.3.1 / JetPack 5.1.1，CUDA 11.4，TensorRT 8.5.2.2）
 - **被测代码版本**：`feat/g1-depth-latency`（`13261d948b660b93e8c484a3505338b811d2f300`），远端目录 `/home/unitree/fusion-run.7kfE7i/fusion-g1-runner`

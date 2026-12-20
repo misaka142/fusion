@@ -22,15 +22,19 @@ def check(out):
         raise SystemExit("check requires Linux aarch64 on the target Orin. For offline use: dry-hanging")
     if sys.version_info < (3, 8):
         raise SystemExit("Python 3.8+ required")
-    for name in ("unitree_sdk2py", "pyrealsense2", "onnxruntime", "tensorrt", "pycuda.driver"):
+    camera = app.load_onboard_yaml_config(app.DEFAULT_CONFIG_YAML)["sensors"].get("camera", "d435i_depth")
+    backend = "cv2" if camera == "gemini335" else "pyrealsense2"
+    for name in ("unitree_sdk2py", backend, "onnxruntime", "tensorrt", "pycuda.driver"):
         if importlib.util.find_spec(name) is None:
             raise SystemExit(f"Missing {name} in the current environment")
+    from unitree_sdk2py.utils.crc import CRC
+    CRC()  # Some wheels omit the architecture-specific shared library.
     import tensorrt as trt
     if not str(trt.__version__).startswith("8.5."):
         raise SystemExit("Check the board version. This deployment targets TensorRT 8.5.x")
     if (ROOT / "SHA256SUMS").is_file():
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=ROOT, check=True)
-    for test in ("test_onboard_faults", "test_yoloe_pickup", "test_real_entry", "test_depth_equivalence"):
+    for test in ("test_gemini335", "test_onboard_faults", "test_yoloe_pickup", "test_real_entry", "test_depth_equivalence"):
         print("Offline tests:", test)
         subprocess.run([sys.executable, "-B", str(ROOT / "tests" / (test + ".py"))],
                        stdout=subprocess.DEVNULL, check=True)
@@ -43,7 +47,7 @@ def check(out):
         raise SystemExit("Incomplete TensorRT build. Rebuild in a fresh bundle.")
     yolo_path = resolve_yolo_model()
     app.CartonMasks(yolo_path)
-    report = {"tensorrt": str(trt.__version__), "yolo_model": yolo_path.name, "offline_screen_pass": False}
+    report = {"camera": camera, "depth_fixture": "D435i synthetic only", "tensorrt": str(trt.__version__), "yolo_model": yolo_path.name, "offline_screen_pass": False}
     try:
         measure(out, report)
         if not all(report["checks"].values()):

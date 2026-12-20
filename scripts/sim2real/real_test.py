@@ -47,7 +47,7 @@ def finite(value):
 def parse(argv):
     parser = argparse.ArgumentParser(prog="bash run_real.sh", description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="stage", required=True)
-    stages = {"remote": "read-only remote press and release check", "check": "offline Orin checks", "dry-hanging": "offline hanging check",
+    stages = {"camera": "read-only Gemini RGB-D probe (no DDS)", "remote": "read-only remote press and release check", "check": "offline Orin checks", "dry-hanging": "offline hanging check",
               "ground": "read-only ground check", "vision": "read-only YOLOE check",
               "localization": "start Livox, FAST-LIO and UDP", "udp": "check 100 packets",
               "report": "summarize an NPZ log"}
@@ -58,7 +58,7 @@ def parse(argv):
             p.add_argument("--net_if", default=os.getenv("G1_IFACE"))
         if name == "ground":
             p.add_argument("--write_local_calib", action="store_true",
-                           help="Write recommended D435i RPY calibration to local_calib_override.yaml")
+                           help="Write recommended RPY to the selected camera calibration file")
         if name in ("vision", "stand-vision", "carry"):
             p.add_argument("--pickup_xy", nargs=2, type=finite, metavar=("X", "Y"))
         if name in LEVELS:
@@ -187,14 +187,38 @@ def fingerprint():
              *(EXPORT / name for name in GENERATOR_TRT_ENGINES)]
     if YOLO_ENGINE.is_file():
         files.append(YOLO_ENGINE)
-    if LOCAL_CALIB.is_file():
-        files.append(LOCAL_CALIB)
+    for calib in (LOCAL_CALIB, LOCAL_CALIB.with_name("gemini335_calib.yaml")):
+        if calib.is_file():
+            files.append(calib)
     for path in files:
         h.update(path.name.encode())
         with path.open("rb") as src:
             for block in iter(lambda: src.read(1024 * 1024), b""):
                 h.update(block)
     return h.hexdigest()
+
+
+def gemini_selected():
+    from . import deploy_g1_onboard as app
+    return app.load_onboard_yaml_config(app.DEFAULT_CONFIG_YAML)["sensors"].get("camera") == "gemini335"
+
+
+def vision_config_id():
+    from . import deploy_g1_onboard as app
+    h = hashlib.sha256(app.DEFAULT_CONFIG_YAML.read_bytes())
+    calib = LOCAL_CALIB.with_name("gemini335_calib.yaml")
+    if calib.is_file():
+        h.update(calib.read_bytes())
+    for source in sorted(Path(__file__).parent.glob("*.py")):
+        h.update(source.read_bytes())
+    h.update(resolve_yolo_model().read_bytes())
+    h.update(Path("/etc/machine-id").read_bytes())
+    return h.hexdigest()
+
+
+def verify_vision_pass(path, pickup_xy):
+    if not path.exists() or json.loads(path.read_text()) != dict(config=vision_config_id(), pickup_xy=pickup_xy):
+        raise SystemExit("STOP: repeat Gemini vision with the same pickup coordinates on this board")
 
 
 def run_controller(args, output):
@@ -211,10 +235,15 @@ def run_controller(args, output):
         if "--yoloe" in cmd and not resolve_yolo_model().is_file():
             raise SystemExit(f"Missing {YOLO}")
     print("Stage:", stage, "Arguments:", cmd)
+    live_stamp = LOGS / "gemini_vision_pass.json"
+    if stage in ("ground", "vision"):
+        live_stamp.unlink(missing_ok=True)
     if stage in LEVELS:
         stamp = LOGS / "orin_pass.json"
         if not stamp.exists() or json.loads(stamp.read_text())["fingerprint"] != fingerprint():
             raise SystemExit("STOP: run bash run_real.sh check on this board and build first")
+        if stage in ("stand-vision", "carry") and gemini_selected():
+            verify_vision_pass(live_stamp, args.pickup_xy)
         if stage == "carry":
             from .real_localization import check_udp
             print(check_udp())
@@ -224,7 +253,14 @@ def run_controller(args, output):
     try:
         result = app.main(cmd)
         if stage in ("ground", "vision"):
-            write_report(output, result)
+            if stage == "vision" and result.get("camera") == "gemini335":
+                result["passed"] = result["tracking_p99_ms"] < 12 and result["tracking_fps"] >= 15
+                write_report(output, result)
+                if not result["passed"]:
+                    raise SystemExit("STOP: Gemini tracking outside timing limits")
+                live_stamp.write_text(json.dumps(dict(config=vision_config_id(), pickup_xy=args.pickup_xy)))
+            else:
+                write_report(output, result)
     finally:
         if log.is_file():
             info = summary(log, stage)
@@ -280,7 +316,13 @@ def execute(args):
     out = Path(tempfile.mkdtemp(prefix=args.stage + time.strftime("_%Y%m%d-%H%M%S_"), dir=LOGS))
     print("Logs:", out)
     (out / "args.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
-    if args.stage == "remote":
+    if args.stage == "camera":
+        from .gemini335 import probe
+        report = probe(out)
+        write_report(out, report)
+        if not report["passed"]:
+            raise SystemExit("STOP: Gemini stream outside probe limits")
+    elif args.stage == "remote":
         write_report(out, check_remote(args.net_if))
     elif args.stage == "check":
         from .orin_check import check

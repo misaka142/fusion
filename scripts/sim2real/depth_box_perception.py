@@ -135,6 +135,7 @@ def calibrate_d435_from_ground_plane(
     kin: OnboardKinematicsState,
     T_torso_from_opt: np.ndarray | None = None,
     *,
+    nominal_link: np.ndarray = T_TORSO_D435_LINK,
     ransac_iters: int = 80,
     inlier_thresh_m: float = 0.015,
     seed: int = 42,
@@ -189,10 +190,10 @@ def calibrate_d435_from_ground_plane(
     meas_z = float(centroid[2])
     h_err = meas_z - kin.z_floor_in_g_torso
 
-    # Exact closed-form solution in the 47.6-deg pitched `d435_link` frame (`T_TORSO_D435_LINK @ T_calib`):
+    # Exact closed-form solution in the selected nominal mount frame (`T_TORSO_D435_LINK @ T_calib`):
     # Solve `R_g_torso @ R_torso_link @ Rz(cur_yaw) @ Ry(new_pitch) @ Rx(new_roll) @ R_link_opt @ n_opt == [0, 0, 1]`
     # while holding `cur_yaw` fixed (unobservable from a horizontal plane).
-    R_torso_link = T_TORSO_D435_LINK[:3, :3]
+    R_torso_link = nominal_link[:3, :3]
     R_calib_cur = R_torso_link.T @ T_t_opt[:3, :3] @ R_LINK_FROM_OPTICAL.T
     cur_roll, cur_pitch, cur_yaw = rotmat_to_rpy_np(R_calib_cur)
 

@@ -1,5 +1,7 @@
 # `sim2real/` — Unitree G1edu-U2 Sim-to-Real 产物归档目录
 
+> 默认使用 35° 支架 Gemini 335 与 PC2 已有 RGB-D 服务。先按手册执行 camera，悬空时不做地面标定。
+>
 > **硬件目标**：Unitree **G1 Edu 进阶版（`G1edu-U2`，29-DoF）**  
 > **实机部署生效配置**：`sim2real/configs/g1edu_u2_v6_onboard.yaml`（**v6.0-carrybox-sim2real，箱体 `0.34 × 0.30 × 0.28 m`**，详见 [docs/G1_REAL_STEPS.md](../docs/G1_REAL_STEPS.md)）<br>
 > **历史归档候选基线**：`sim2real_v1_rubber_hand`（早期 `0.31 × 0.31 × 0.34 m` 仿真归档，**实机请勿混用**）<br>
