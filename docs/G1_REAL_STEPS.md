@@ -9,6 +9,7 @@
 | 1 | 两端核对文件 | 本版代码、模型和配置 |
 | 2 | `bash run_real.sh check` | 板端离线检查 |
 | 2A | `bash run_real.sh camera` | 只读取 120 帧 Gemini 数据，可悬空 |
+| 2B | `bash sim2real/env/setup_orin_env.sh --verify-orbbec` | 离线核对 SDK，不占用相机 |
 | 3 | `bash run_real.sh ground` | 空地标定检查 |
 | 4 | `bash run_real.sh vision` | 实测箱心和朝向 |
 | 5 | `bash run_real.sh localization` | B 终端保持定位运行 |
@@ -136,27 +137,69 @@ bash run_real.sh camera
 
 **验收限制**　check 的模拟深度仍是旧 D435i 基准，只能检查算法回归。camera 不验证长度精度、支架外参、手眼坐标或实机动作。地面无法约束水平平移和偏航，仍须用多个已知箱位核对。悬空时只做取流，禁止写入地面标定。
 
+### 2B　独立安装或验证 Orbbec SDK
+
+PC2 终端 A，Linux Bash。在已解包的 Fusion 根目录执行。原有 `~/fusion-venv` 已经安装 SDK 时只需验证。下方命令检查 3.8 解释器、绑定 2.1.3、底层 SDK 2.10.6、XML 配置和反投影计算。预期看到两行 `[OK]`，不访问 USB、不启动相机、不改变依赖。
+
+```bash
+bash sim2real/env/setup_orin_env.sh --verify-orbbec
+```
+
+仅在重建基础 Python 3.8 环境后需要补装时使用下一段。把桌面的 `Orbbec_SDK_py38` 目录放到 PC2 主目录，或将 `--wheelhouse` 后的路径替换为已留存的 ARM64 wheel 所在目录。安装工具只从这个目录安装指定哈希的官方 wheel，跳过依赖解析，随后自动验证。可在能访问 PyPI 的 PC2 省略 `--wheelhouse` 及其路径。已安装其他版本时停止，不降级。
+
+```bash
+bash sim2real/env/setup_orin_env.sh --orbbec-only --wheelhouse "$HOME/Orbbec_SDK_py38"
+```
+
+普通环境安装与 SDK 独立分开。板端使用系统 OpenCV。精简环境的 `pip check` 仍可能报告 `av`、`open3d`、`pygame`、`pynput` 和 pip 版 `opencv-python` 缺失。不要为消除这些提示覆盖 JetPack 依赖。头部 USB 仍由 3.11 服务独占，3.8 客户端通过共享内存读取。
+
+### 最近一次机载只读复测
+
+以下为 2026-12-20 机载时间、版本 `061001b` 的历史结果，仅用于对照，不能代替本包验收。计时从机载 SDK 收到帧开始，不含曝光、传感器内部处理及此前的 USB 传输。
+
+| 指标 | 结果 |
+|---|---|
+| 共享内存读取深度 | 29.76 FPS，SDK 到客户端中位数 15.62 ms，P99 为 18.23 ms |
+| HTTP 深度对照 | 23.12 FPS，SDK 到客户端中位数 69.14 ms |
+| 60 秒无锁定全图搜索 | 1,782 个结果，29.70 FPS，检测 P99 为 7.50 ms |
+| 按 50 Hz 读取 | 新结果首次读取中位帧龄 31.03 ms，含重复帧中位数 38.22 ms、P99 为 68.55 ms |
+| 机器人状态 | 开启和关闭 Fusion 检测时，各有 3 次 LowState 超过 40 ms，仍待排查 |
+
+上次地面检查误差约 4.88° 和 7.55 cm，未通过。箱位超出起始范围，实际连续选箱验收未完成。现场条件未满足时保持只读，待地面、选箱、整机预检、状态时效及独立防护等问题逐项核实后再进入运动阶段。
+
 ## 3　A 终端检查地面
 
-原厂控制下在**平整硬质地面**（避开软泡沫地垫厚度压缩干扰）稳定站立，脚底接触地面。前方保持空地，保持 Gemini 服务运行。悬吊时不做此检查。
+**仅在现场条件满足后执行。** 机器人在原厂控制下稳定站立，双脚着地，支架固定。使用平整硬地，前方地面净空，移走箱子及遮挡物，人员撤离。悬空、软垫、有人靠近或支架松动时暂停。地面只能约束横滚、俯仰与高度误差，水平位置和偏航仍要用已知箱位复核。
+
+**首次检查**　PC2 终端 A，Linux Bash。在新包根目录激活环境并设置核实过的 `G1_IFACE`。先运行不带写入参数的检查，读取深度与 LowState，不接管运控。每次启动地面检查都会先作废旧的地面和视觉记录。
 
 ```bash
 bash run_real.sh ground
 ```
 
-核对 `valid=true`、`tilt_error_deg < 1.0`、高度差绝对值 `< 0.015 m`（同时参考消除倾角杠杆效应后的 `tilt_corrected_height_error_m` 与只读探测到的 `motion_switcher_mode`）。若相机支架存在固定安装角偏差，输出的 `recommended_calib_delta_rpy_deg` 已按 35° 安装俯角求出横滚和俯仰修正建议（单位：度）。可在确认空旷硬地站稳后执行：
+退出码为零、`valid=true`、倾角误差小于 1.0°、高度差绝对值小于 0.015 m，并出现 `Gemini ground passed` 才算通过。通过时程序在 `sim2real/logs/real/gemini_ground_pass.json` 记录本机、网卡、相机配置、传输方式、标定与相关代码的指纹，以及时间、实测误差和日志目录名。若原有参数已经通过，无需重写。
+
+**需要校正时**　仅当在上述条件下重复测得稳定的安装角偏差，并已核实地面和支架时，在同一 PC2 Bash 终端执行下列命令。若没有有效平面或高度异常，先检查现场条件。不要套用历史报告中的角度。写入前如已有单机标定，先留一份副本。
 
 ```bash
+calib=sim2real/configs/gemini335_calib.yaml
+if [ -f "$calib" ]; then cp -p "$calib" "$calib.$(date +%Y%m%d-%H%M%S).bak" || exit 1; fi
 bash run_real.sh ground --write_local_calib
-bash run_real.sh ground
-bash run_real.sh check
 ```
 
-第一条命令将标定值写入 `sim2real/configs/gemini335_calib.yaml`（不修改包内主 YAML，保持 `SHA256SUMS` 完整）；第二条复测确认 `tilt_error_deg < 1.0°`；第三条刷新绑定该单机标定文件的 `orin_pass.json` 指纹。
+程序根据首帧建议修正横滚和俯仰，保留偏航与平移。用另外 3 个递增帧号和新鲜 LowState 复测候选修正，三帧均满足原门限后才替换单机 YAML。复测失败时原文件不变。看到 `Candidate saved` 表示参数已保存，显示的首帧误差属于写入前，`verification` 为候选值复测。此步骤不会签发通过记录。
+
+**重新验收**　保持相同现场条件，在 PC2 Bash 重新读入单机参数。下方先独立检查地面，通过后才运行完整离线预检，更新绑定新标定的 `orin_pass.json`。任何一步失败都应停止后续测试，不能复制旧记录。
+
+```bash
+bash run_real.sh ground && bash run_real.sh check
+```
+
+**记录何时失效**　地面记录缺失、损坏、误差越界或指纹不符时，Gemini 的 `vision`、`stand-vision` 和 `carry` 在读取硬件或请求接管前停止。跳过悬空等待也不能跳过地面验收。第 9、10 步还要通过第 4 步的匹配选箱验收。重新运行选箱会作废旧的视觉记录，保留地面记录。程序无法自动识别手动挪动支架或更换同型号相机，发生这类变化后必须重新执行本节。无相机的第 7、8 步仍按原流程逐级验收。
 
 ## 4　A 终端只读识别箱子
 
-初试用 34 × 30 × 28 cm、0.40 kg 轻箱，长边朝前。以初始躯干垂直投影为原点，X 向前、Y 向左。先只读比较 0.75、0.80、0.85 m 三个距离，确保箱顶完整可见。下文 0.80 m 仅为示例，实际距离须经过尺量、策略接近能力和防坠范围核验。人员撤离后执行。
+地面检查通过后再摆箱。箱心需在前方 0.50–1.20 m、左右各 0.35 m 内。初试用 34 × 30 × 28 cm、0.40 kg 轻箱，长边朝前。以初始躯干垂直投影为原点，X 向前、Y 向左。先只读比较 0.75、0.80、0.85 m 三个距离，确保箱顶完整可见。下文 0.80 m 仅为示例，实际距离须经过尺量、策略接近能力和防坠范围核验。人员撤离后执行。
 
 ```bash
 bash run_real.sh vision

@@ -140,11 +140,143 @@ class HangingTest(unittest.TestCase):
                 self.assertGreater(int(data["damping_writes"]), 0)
 
 
+class GroundGateTests(unittest.TestCase):
+    def setUp(self):
+        from scripts.sim2real import ground_gate as gate, real_test as rt
+        self.gate, self.rt = gate, rt
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.board = self.root / "board"
+        self.board.write_text("test-board")
+        self.calib = self.root / "gemini335_calib.yaml"
+        self.stamp = self.root / gate.STAMP
+        self.vision = self.root / gate.VISION
+        self.report = dict(camera="gemini335", valid=True, tilt_error_deg=0.3, height_error_m=0.004)
+        for ctx in [patch.object(gate, "BOARD", self.board), patch.object(rt, "LOGS", self.root),
+                    patch.object(rt, "LOCAL_CALIB", self.root / "local.yaml"),
+                    patch.object(app, "_FUSION_ROOT", self.root),
+                    patch.object(rt.socket, "if_nametoindex", return_value=1),
+                    patch.dict("os.environ", {"ROS_DOMAIN_ID": "0", "FUSION_GEMINI_TRANSPORT": "shm",
+                                              "ROS_DISTRO": "", "AMENT_PREFIX_PATH": "", "ROS_PACKAGE_PATH": ""})]:
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def run_ground(self, *extra):
+        args = self.rt.parse(["ground", "--net_if", "eth0", *extra])
+        with patch.object(app, "main", return_value=self.report):
+            self.rt.run_controller(args, self.root)
+
+    def verify(self, net="eth0"):
+        self.gate.require(self.root, app.DEFAULT_CONFIG_YAML, self.calib, net)
+
+    def test_ground_binds_board_calibration_transport_and_interface(self):
+        self.run_ground()
+        self.verify()
+        with self.assertRaises(SystemExit):
+            self.verify("eth1")
+        with patch.dict("os.environ", FUSION_GEMINI_TRANSPORT="http"):
+            with self.assertRaises(SystemExit):
+                self.verify()
+        self.calib.write_text("calib_delta_rpy_deg: [1, 2, 0]")
+        with self.assertRaises(SystemExit):
+            self.verify()
+        self.run_ground()
+        self.verify()
+        self.board.write_text("other-board")
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_write_or_failed_retry_revokes_both_passes(self):
+        self.run_ground()
+        self.vision.write_text("{}")
+        self.run_ground("--write_local_calib")
+        self.assertFalse(self.stamp.exists() or self.vision.exists())
+        self.run_ground()
+        self.vision.write_text("{}")
+        with patch.object(app, "main", side_effect=RuntimeError("no camera")):
+            with self.assertRaises(RuntimeError):
+                self.rt.run_controller(self.rt.parse(["ground", "--net_if", "eth0"]), self.root)
+        self.assertFalse(self.stamp.exists() or self.vision.exists())
+
+    def test_reject_bad_values_and_broken_pass(self):
+        for bad in (dict(valid=False), dict(tilt_error_deg=1.), dict(height_error_m=-.015),
+                    dict(tilt_error_deg=float("nan")), dict(height_error_m=True)):
+            self.assertFalse(self.gate.within_limits(dict(self.report, **bad)))
+        for invalid in ("{}", "null", "truncated"):
+            self.stamp.write_text(invalid)
+            with self.assertRaises(SystemExit):
+                self.verify()
+
+    def test_vision_stages_stop_before_confirmation_or_hardware(self):
+        for argv in (["vision"], ["stand-vision", "--no_wait_ground"], ["carry", "1", "0", ".14"]):
+            args = self.rt.parse([*argv, "--net_if", "eth0"])
+            with patch.object(self.rt, "resolve_yolo_model", return_value=self.board), \
+                    patch.object(self.rt, "confirm") as confirm, patch.object(app, "main") as run:
+                with self.assertRaisesRegex(SystemExit, "ground"):
+                    self.rt.run_controller(args, self.root)
+                confirm.assert_not_called()
+                run.assert_not_called()
+        with patch.object(app, "UnitreeG1LowLevelBridge") as bridge:
+            for argv in (["--check_box", "--yoloe", "dummy"], ["--level", "3_stand_vision"],
+                         ["--level", "4_autonomous", "--no_wait_ground"]):
+                with self.assertRaisesRegex(SystemExit, "ground"):
+                    app.main(argv)
+            bridge.assert_not_called()
+
+    def test_verified_ground_allows_vision_and_failed_vision_keeps_ground(self):
+        self.run_ground()
+        args = self.rt.parse(["vision", "--net_if", "eth0"])
+        with patch.object(self.rt, "resolve_yolo_model", return_value=self.board), \
+                patch.object(self.rt, "vision_config_id", return_value="test-id"), \
+                patch.object(app, "main") as run:
+            run.return_value = dict(camera="gemini335", tracking_p99_ms=4., tracking_fps=29.)
+            self.rt.run_controller(args, self.root)
+            self.rt.verify_vision_pass(self.vision, None)
+            run.return_value = dict(camera="gemini335", tracking_p99_ms=12., tracking_fps=29.)
+            with self.assertRaisesRegex(SystemExit, "timing"):
+                self.rt.run_controller(args, self.root)
+            self.assertFalse(self.vision.exists())
+            self.verify()
+
+    def test_candidate_only_saved_after_independent_frames_and_recheck(self):
+        from types import SimpleNamespace
+        candidate = dict(self.report, recommended_calib_delta_rpy_deg=(1., 2., 0.))
+        first = SimpleNamespace(**dict(candidate, tilt_error_deg=4.5))
+        good = SimpleNamespace(**candidate)
+        for fail in (True, False):
+            self.calib.write_text("calib_delta_rpy_deg: [0, 0, 0]")
+            values = [first, good, first if fail else good, good]
+            with patch.object(app, "LOCAL_CALIB_OVERRIDE_YAML", self.root / "local.yaml"), \
+                    patch.object(app, "GeminiDepthThread") as cam, patch.object(app, "camera_fault", return_value=""), \
+                    patch.object(app, "UnitreeG1LowLevelBridge") as bridge, patch.object(app.time, "sleep"), \
+                    patch.object(app, "probe_motion_switcher_readonly", return_value="ai"), \
+                    patch.object(app, "calibrate_d435_from_ground_plane", side_effect=values) as fit:
+                cam.return_value.read_latest.side_effect = [(i, object()) for i in (1, 1, 2, 3, 4)]
+                sdk = bridge.return_value
+                sdk.fault_reason = ""
+                sdk.lowstate_timeout_sec = .04
+                sdk.read_state.side_effect = lambda: (app.time.monotonic(), np.zeros(29), None, np.array([1., 0., 0., 0.]), None)
+                argv = ["--check_ground_calib", "--write_local_calib"]
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "unchanged"):
+                        app.main(argv)
+                    self.assertEqual(self.calib.read_text(), "calib_delta_rpy_deg: [0, 0, 0]")
+                else:
+                    report = app.main(argv)
+                    self.assertEqual([r["seq"] for r in report["verification"]], [2, 3, 4])
+                    self.assertEqual(app.yaml.safe_load(self.calib.read_text())["calib_delta_rpy_deg"], [1., 2., 0.])
+                    self.assertEqual(fit.call_count, 4)
+                self.assertFalse(self.stamp.exists())
+                sdk.activate_lowcmd.assert_not_called()
+
+
 class EntryTests(unittest.TestCase):
     def test_readonly_results_are_saved(self):
         from scripts.sim2real import real_test as rt
         import json
         with tempfile.TemporaryDirectory() as td, patch("socket.if_nametoindex", return_value=1), \
+                patch.object(rt, "LOGS", Path(td)), patch.object(rt, "gemini_selected", return_value=False), \
                 patch.object(app, "main", return_value={"tilt_error_deg": 0.3}), \
                 patch.dict("os.environ", {"ROS_DOMAIN_ID": "0"}):
             rt.run_controller(rt.parse(["ground", "--net_if", "eth0"]), Path(td))
@@ -338,7 +470,8 @@ class EntryTests(unittest.TestCase):
     def test_ros_noetic_env_rejected_in_control_and_guided_in_localization(self):
         from scripts.sim2real import real_test as rt
         from scripts.sim2real import real_localization as loc
-        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"ROS_DOMAIN_ID": "0", "ROS_DISTRO": "noetic"}):
+        with tempfile.TemporaryDirectory() as td, patch.object(rt, "LOGS", Path(td)), \
+                patch.dict("os.environ", {"ROS_DOMAIN_ID": "0", "ROS_DISTRO": "noetic"}):
             with self.assertRaisesRegex(SystemExit, "ROS environment"):
                 rt.run_controller(rt.parse(["ground", "--net_if", "eth0"]), Path(td))
         with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"ROS_DOMAIN_ID": "42", "ROS_DISTRO": "noetic"}):

@@ -233,7 +233,13 @@ def verify_vision_pass(path, pickup_xy):
 
 def run_controller(args, output):
     from . import deploy_g1_onboard as app
+    from . import ground_gate
     stage = args.stage
+    live_stamp = LOGS / ground_gate.VISION
+    if stage == "ground":
+        ground_gate.invalidate(LOGS)
+    elif stage == "vision":
+        live_stamp.unlink(missing_ok=True)
     log = output / "run.npz"
     cmd = controller(args, log)
     if stage != "dry-hanging":
@@ -245,9 +251,12 @@ def run_controller(args, output):
         if "--yoloe" in cmd and not resolve_yolo_model().is_file():
             raise SystemExit(f"Missing {YOLO}")
     print("Stage:", stage, "Arguments:", cmd)
-    live_stamp = LOGS / "gemini_vision_pass.json"
-    if stage in ("ground", "vision"):
-        live_stamp.unlink(missing_ok=True)
+    calib = LOCAL_CALIB.with_name("gemini335_calib.yaml")
+    if stage in ("vision", "stand-vision", "carry") and gemini_selected():
+        ground_gate.require(LOGS, app.DEFAULT_CONFIG_YAML, calib, args.net_if)
+    checking_ground = stage == "ground" and not args.write_local_calib and gemini_selected()
+    if checking_ground:
+        initial_id = ground_gate.config_id(app.DEFAULT_CONFIG_YAML, calib, args.net_if)
     if stage in LEVELS:
         stamp = LOGS / "orin_pass.json"
         if not stamp.exists() or json.loads(stamp.read_text())["fingerprint"] != fingerprint():
@@ -263,12 +272,19 @@ def run_controller(args, output):
     try:
         result = app.main(cmd)
         if stage in ("ground", "vision"):
-            if stage == "vision" and result.get("camera") == "gemini335":
+            if checking_ground:
+                if initial_id != ground_gate.config_id(app.DEFAULT_CONFIG_YAML, calib, args.net_if):
+                    raise SystemExit("STOP: Gemini configuration changed during ground check")
+                write_report(output, result)
+                ground_gate.record(LOGS, initial_id, result, output.name)
+                print("Gemini ground passed:", LOGS / ground_gate.STAMP)
+            elif stage == "vision" and result.get("camera") == "gemini335":
                 result["passed"] = result["tracking_p99_ms"] < 12 and result["tracking_fps"] >= 15
                 write_report(output, result)
                 if not result["passed"]:
                     raise SystemExit("STOP: Gemini tracking outside timing limits")
-                live_stamp.write_text(json.dumps(dict(config=vision_config_id(), pickup_xy=args.pickup_xy)))
+                ground_gate.require(LOGS, app.DEFAULT_CONFIG_YAML, calib, args.net_if)
+                ground_gate.atomic_write(live_stamp, json.dumps(dict(config=vision_config_id(), pickup_xy=args.pickup_xy)))
             else:
                 write_report(output, result)
     finally:

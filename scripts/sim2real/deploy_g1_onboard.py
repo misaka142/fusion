@@ -29,6 +29,7 @@ _FUSION_ROOT = Path(__file__).resolve().parents[2]
 if str(_FUSION_ROOT) not in sys.path:
     sys.path.insert(0, str(_FUSION_ROOT))
 
+from scripts.sim2real import ground_gate  # noqa: E402
 from scripts.sim2real.depth_box_perception import (  # noqa: E402
     BoxDetectionResult,
     DepthBoxEstimator,
@@ -1559,6 +1560,31 @@ def _resolve_repo_path(raw_path: str | Path) -> Path:
     return p if p.is_absolute() else (_FUSION_ROOT / p)
 
 
+def _verify_ground_candidate(cam, sdk, kin_engine, seq, candidate, timeout):
+    """Re-measure the proposed Gemini correction on three independent frames."""
+    checks = []
+    deadline = time.monotonic() + 3.0
+    while len(checks) < 3:
+        now = time.monotonic()
+        if now >= deadline or camera_fault(cam, now, timeout):
+            raise RuntimeError("No fresh depth for Gemini calibration verification")
+        new_seq, dep = cam.read_latest()
+        if new_seq <= seq or dep is None:
+            time.sleep(0.005)
+            continue
+        seq = new_seq
+        rx, q, _, quat, _ = sdk.read_state()
+        if sdk.fault_reason or not 0 <= time.monotonic() - rx <= sdk.lowstate_timeout_sec:
+            raise RuntimeError("Invalid LowState during Gemini calibration verification")
+        kin = kin_engine.compute_state(q, pelvis_quat_wxyz=quat)
+        rep = calibrate_d435_from_ground_plane(
+            dep, cam.intr, kin, candidate, nominal_link=T_TORSO_GEMINI_LINK)
+        if not ground_gate.within_limits(vars(rep)):
+            raise RuntimeError("Gemini correction failed remeasurement. Calibration unchanged.")
+        checks.append(dict(seq=seq, tilt_error_deg=rep.tilt_error_deg, height_error_m=rep.height_error_m))
+    return checks
+
+
 def main(argv=None) -> dict | None:
     args = _parse_args(argv)
     cfg_yaml = load_onboard_yaml_config(args.config)
@@ -1582,6 +1608,16 @@ def main(argv=None) -> dict | None:
     local_override: dict[str, Any] = {}
     calib_file = (LOCAL_CALIB_OVERRIDE_YAML.with_name("gemini335_calib.yaml")
                   if gemini else LOCAL_CALIB_OVERRIDE_YAML)
+    if gemini and not args.dry_run:
+        logs = _FUSION_ROOT / "sim2real/logs/real"
+        if args.check_ground_calib:
+            ground_gate.invalidate(logs)
+            if args.check_box:
+                raise ValueError("Run ground and vision separately")
+        elif args.check_box or args.level in ("3_stand_vision", "4_autonomous"):
+            if args.calib_d435_rpy_deg is not None or args.calib_d435_xyz_m is not None:
+                raise ValueError("Use the verified Gemini calibration file instead of command-line overrides")
+            ground_gate.require(logs, Path(args.config), calib_file, net_if)
     if calib_file.is_file():
         loaded_ov = yaml.safe_load(calib_file.read_text(encoding="utf-8"))
         if isinstance(loaded_ov, dict):
@@ -1674,12 +1710,15 @@ def main(argv=None) -> dict | None:
                 tracking = cam_ro.measure_tracking(sdk_ro, kin_engine)
             else:
                 time.sleep(0.4)
+            # CheckMode may block. Read both pose and depth after the diagnostic.
+            ms_mode = "dry_run" if args.dry_run else probe_motion_switcher_readonly()
             rx_sec, q_sdk, _, quat_p, _ = sdk_ro.read_state()
+            if gemini and args.check_ground_calib and sdk_ro.fault_reason:
+                raise RuntimeError(sdk_ro.fault_reason)
             kin0 = kin_engine.compute_state(q_sdk, pelvis_quat_wxyz=quat_p)
             if not 0 <= time.monotonic() - rx_sec <= float(safe_yaml.get("lowstate_timeout_ms", 40.0)) / 1000:
                 raise RuntimeError("LowState expired during sensor check")
             timeout = int(fsm_cfg.get("max_vision_dropout_steps", 20)) * control_dt
-            ms_mode = "dry_run" if args.dry_run else probe_motion_switcher_readonly()
             active_rpy = [float(v) for v in calib_rpy_deg]
             if args.check_box:
                 box_info = cam_ro.require_carton(kin0, timeout)
@@ -1692,7 +1731,7 @@ def main(argv=None) -> dict | None:
             error = camera_fault(cam_ro, time.monotonic(), timeout)
             if error:
                 raise RuntimeError(error)
-            _, dep = cam_ro.read_latest()
+            ground_seq, dep = cam_ro.read_latest()
             if dep is None:
                 raise RuntimeError("No depth frame received from selected camera.")
             rep = calibrate_d435_from_ground_plane(
@@ -1704,17 +1743,28 @@ def main(argv=None) -> dict | None:
             out_dict["active_calib_delta_rpy_deg"] = active_rpy
             out_dict["motion_switcher_mode"] = ms_mode
             if args.write_local_calib and rep.valid:
+                if gemini:
+                    if args.dry_run:
+                        raise RuntimeError("Cannot write Gemini calibration from a dry run")
+                    candidate = build_pose(
+                        calib_rpy_rad=np.radians(rep.recommended_calib_delta_rpy_deg),
+                        calib_xyz_m=tuple(calib_xyz_m),
+                    )
+                    # Never replace a board override based on just the fitting frame.
+                    out_dict["verification"] = _verify_ground_candidate(
+                        cam_ro, sdk_ro, kin_engine, ground_seq, candidate, timeout)
                 calib_file.parent.mkdir(parents=True, exist_ok=True)
                 ov_payload = {
                     "calib_delta_rpy_deg": list(rep.recommended_calib_delta_rpy_deg),
                     "calib_delta_xyz_m": [float(v) for v in calib_xyz_m],
                 }
-                calib_file.write_text(
-                    yaml.safe_dump(ov_payload, sort_keys=False), encoding="utf-8"
-                )
+                ground_gate.atomic_write(calib_file, yaml.safe_dump(ov_payload, sort_keys=False))
                 out_dict["written_local_calib"] = str(calib_file)
+                if gemini:
+                    print("Candidate saved. Run ground again without --write_local_calib for acceptance.")
+                    return out_dict
             print(json.dumps(out_dict, indent=2))
-            if not (rep.valid and rep.tilt_error_deg < 1.0 and abs(rep.height_error_m) < 0.015):
+            if not ground_gate.within_limits(out_dict):
                 raise RuntimeError("Ground calibration outside project limits")
             return out_dict
         finally:

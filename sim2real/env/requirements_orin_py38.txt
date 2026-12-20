@@ -15,3 +15,14 @@ pycuda==2024.1.2
 pyrealsense2==2.55.1.6486
 cyclonedds==0.10.2
 unitree_sdk2py==1.0.1
+
+# Optional Gemini 335 SDK for local Python 3.8 tools (Linux aarch64).
+# pyorbbecsdk2==2.1.3 imports as pyorbbecsdk, native SDK 2.10.6.
+# Keep it out of the normal resolver to preserve JetPack cv2 and Fusion NumPy.
+# PC2 Linux Bash, from the runner root after setting up the base Fusion venv:
+# bash sim2real/env/setup_orin_env.sh --orbbec-only --wheelhouse /path/to/Orbbec_SDK_py38
+# Installs just the hash-pinned wheel without dependencies. Omit --wheelhouse for PyPI.
+# bash sim2real/env/setup_orin_env.sh --verify-orbbec
+# Checks version, XML and projection without accessing USB. Expect [OK].
+# The Python 3.11 camera service remains the sole USB owner. Fusion uses shared memory.
+# pip check can still report av, open3d, pygame, pynput and pip-managed opencv-python.

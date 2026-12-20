@@ -167,7 +167,7 @@ class PickupTests(unittest.TestCase):
 
     def test_read_only_check_does_not_request_control(self):
         with patch.object(sys, "argv", ["deploy", "--check_box", "--yoloe", "test.onnx"]), \
-             patch.object(app, "CartonMasks"), patch.object(app, "GeminiDepthThread") as cam, \
+             patch.object(app.ground_gate, "require"), patch.object(app, "GeminiDepthThread") as cam, \
              patch.object(app, "UnitreeG1LowLevelBridge") as bridge, patch.object(app.time, "sleep"):
             bridge.return_value.read_state.return_value = (app.time.monotonic(), np.zeros(29), None,
                                                           np.array([1., 0., 0., 0.]), None)
