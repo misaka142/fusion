@@ -119,10 +119,27 @@ class AsyncPlanner:
         self.max_delay_steps = int(max_delay_steps)
         self.dt = dt
         self.pending = None
+        self._inflight_future = None
         self.error = ""
         self.latencies_ms: list[float] = []
         self.worker_ms: list[float] = []
         self.requests = 0
+
+    def can_request(self) -> bool:
+        """True when no active or cancelled-but-still-running worker job occupies the pool."""
+        if self.pending is not None or self.error:
+            return False
+        return self._inflight_future is None or self._inflight_future.done()
+
+    def cancel(self) -> None:
+        """Discard any pending plan and clear soft planner errors without blocking the 50Hz loop."""
+        if self.pending is not None:
+            _, _, future = self.pending
+            future.cancel()
+            if not future.done():
+                self._inflight_future = future
+            self.pending = None
+        self.error = ""
 
     def request(self, step: int, obs: dict[str, np.ndarray], seed: int | None) -> None:
         if self.pending is not None or self.error:
@@ -135,6 +152,7 @@ class AsyncPlanner:
 
         future = self.pool.submit(timed_inference, {k: v.copy() for k, v in obs.items()}, seed)
         self.pending = (step, started, future)
+        self._inflight_future = future
         self.requests += 1
 
     def poll(self, step: int, horizon: int) -> tuple[int, np.ndarray] | None:
@@ -195,6 +213,9 @@ class PolicyRuntime:
         self.pol_to_bfs = build_joint_permutation(self.policy_joint_names, G1_ISAACLAB_BFS_JOINT_NAMES)
         self.pol_to_sdk = build_joint_permutation(self.policy_joint_names, G1_29DOF_SDK_JOINT_NAMES)
         self.sdk_to_pol = build_joint_permutation(G1_29DOF_SDK_JOINT_NAMES, self.policy_joint_names)
+        arm_names = set(G1_29DOF_SDK_JOINT_NAMES[15:])
+        self.arm_mask_pol = np.array([name in arm_names for name in self.policy_joint_names], dtype=bool)
+        self.arm_mask_bfs = np.array([name in arm_names for name in G1_ISAACLAB_BFS_JOINT_NAMES], dtype=bool)
 
         self.obs_buf_len = (max(1, int(cfg.n_obs_steps)) - 1) * int(cfg.downsample_rate) + 1
         self.act_buf_len = (max(2, int(cfg.n_action_steps)) - 1) * int(cfg.downsample_rate) + 1
@@ -236,6 +257,9 @@ class PolicyRuntime:
         self.settle_counter = 0
         self.is_latched = False
         self.is_safe_standing = False
+        self.is_paused = False
+        self.pause_holding_box = False
+        self.pause_step = -1
         self.latch_step = -1
         self.latched_goal_dist_xy = 0.0
         self.latched_target_xy_b_norm = 0.0
@@ -373,6 +397,9 @@ class PolicyRuntime:
         self.settle_counter = 0
         self.is_latched = False
         self.is_safe_standing = False
+        self.is_paused = False
+        self.pause_holding_box = False
+        self.pause_step = -1
         self.latch_step = -1
         self.deadlock_counter = 0
         self.deadlock_escapes = 0
@@ -448,6 +475,9 @@ class PolicyRuntime:
         self.settle_counter = 0
         self.is_latched = False
         self.is_safe_standing = False
+        self.is_paused = False
+        self.pause_holding_box = False
+        self.pause_step = -1
         self.latch_step = -1
         self.deadlock_counter = 0
         self.deadlock_escapes = 0
@@ -489,6 +519,9 @@ class PolicyRuntime:
             return
         self.is_safe_standing = True
         self.is_latched = True
+        self.is_paused = False
+        self.pause_holding_box = False
+        self.pause_step = -1
         self.latch_step = self.step_count
         self._pending_async_plan = None
         self.latched_q_pol = self.prev_exec_cmd_36_pol[:29].copy()
@@ -496,6 +529,94 @@ class PolicyRuntime:
         self.latched_target_q_pol = self.default_q_pol.astype(np.float32)
         self.latched_target_q_bfs = self.default_q_pol[self.pol_to_bfs].astype(np.float32)
         self.latched_start_cmd_bfs = self.current_cmd_36_bfs.copy()
+
+    def pause_to_stand(
+        self,
+        *,
+        holding_box: bool = False,
+        q_hold_pol: np.ndarray | None = None,
+    ) -> None:
+        """Smoothly decelerate to reversible 50Hz closed-loop standing (empty-handed OR holding-box)."""
+        if self.is_paused and self.pause_holding_box == bool(holding_box):
+            return
+        self.is_paused = True
+        self.pause_holding_box = bool(holding_box)
+        self.pause_step = self.step_count
+        self._pending_async_plan = None
+        self.latched_q_pol = self.current_cmd_36_pol[:29].copy()
+        self.latched_q_bfs = self.current_cmd_36_bfs[:29].copy()
+        self.latched_start_cmd_bfs = self.current_cmd_36_bfs.copy()
+        target_pol = self.default_q_pol.astype(np.float32).copy()
+        if self.pause_holding_box:
+            arm_src = (
+                self.current_cmd_36_pol[:29].astype(np.float32)
+                if q_hold_pol is None
+                else np.asarray(q_hold_pol, dtype=np.float32).reshape(29)
+            )
+            target_pol[self.arm_mask_pol] = arm_src[self.arm_mask_pol]
+        self.latched_target_q_pol = target_pol
+        self.latched_target_q_bfs = target_pol[self.pol_to_bfs].astype(np.float32)
+
+    def resume_from_pause(
+        self,
+        obs: RuntimeObservation,
+        *,
+        precomputed_init_plan_bfs: np.ndarray | None = None,
+        seed: int | None = None,
+    ) -> None:
+        """Resume autonomous Generator planning cleanly from empty-handed or holding-box pause."""
+        if self.generator_infer_fn is None and precomputed_init_plan_bfs is None:
+            return
+        was_holding = bool(self.pause_holding_box)
+        if not was_holding:
+            self.activate_autonomous_from_stand(
+                obs,
+                precomputed_init_plan_bfs=precomputed_init_plan_bfs,
+                seed=seed,
+            )
+            return
+        self.active_seed = seed if seed is not None else self.default_seed
+        self.step_count = 0
+        self.gen_plan_step = 0
+        self._replanned_prev_step = False
+        self._off_target_steps = 0
+        self.settle_counter = 0
+        self.is_latched = False
+        self.is_safe_standing = False
+        self.is_paused = False
+        self.pause_holding_box = False
+        self.pause_step = -1
+        self.latch_step = -1
+        self.deadlock_counter = 0
+        self.deadlock_escapes = 0
+        self._pending_async_plan = None
+
+        hold_cmd_bfs = self.current_cmd_36_bfs.copy()
+        hold_cmd_bfs[29:35] = 0.0
+        hold_cmd_bfs[35] = 1.0
+        start_tail_bfs: np.ndarray | None = None
+        if self.cfg.start_blend_steps > 0:
+            start_tail_bfs = np.repeat(hold_cmd_bfs.reshape(1, 1, 36), int(self.cfg.start_blend_steps), axis=1)
+        self._init_cmd_exec_hist(hold_cmd_bfs)
+        self._fill_gen_obs_buffer(obs)
+        if precomputed_init_plan_bfs is not None:
+            pred_bfs = np.asarray(precomputed_init_plan_bfs, dtype=np.float32)
+        else:
+            assert self.generator_infer_fn is not None
+            pred_bfs = self.generator_infer_fn(
+                {k: v.copy() for k, v in self.gen_obs_buffer.items()},
+                self.active_seed,
+            )
+        self.install_new_generator_plan(
+            pred_bfs,
+            trigger_step=0,
+            arrival_step=0,
+            old_tail_override_bfs=start_tail_bfs,
+        )
+        self._replanned_prev_step = False
+        self.current_cmd_36_pol = self.gen_cmd_buffer_pol[0, 0].copy()
+        self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[0, 0].copy()
+        self.prev_exec_cmd_36_pol = self.current_cmd_36_pol.copy()
 
     def assemble_tracker_obs_510(self, obs: RuntimeObservation) -> np.ndarray:
         """Construct exact 510-D `TrackerCfg` observation vector `(1, 510)` float32."""
@@ -596,7 +717,7 @@ class PolicyRuntime:
 
             # A released box resting away from the goal is a failed carry.
             # Stop before accepting another plan, including a pending retry.
-            if not self.is_latched and self.cfg.task_name == "CarryBox" and self.has_lifted_box:
+            if (not self.is_latched) and (not self.is_paused) and self.cfg.task_name == "CarryBox" and self.has_lifted_box:
                 off_target = (
                     executed_cmd_bfs[35] < 0.25
                     and abs(next_obs.obj_z_m - self.cfg.rest_obj_z) < 0.04
@@ -610,32 +731,33 @@ class PolicyRuntime:
                     self.trigger_safe_stand()
 
             # Incorporate the result before deciding whether the next period is due.
-            if planner is not None and not self.is_latched:
+            if planner is not None and (not self.is_latched) and (not self.is_paused):
                 external_async_plan_ready = planner.poll(self.step_count, self.act_buf_len)
                 if planner.error:
                     self.trigger_safe_stand()
 
             # Deliver external async thread result if ready
-            if external_async_plan_ready is not None and not self.is_latched:
+            if external_async_plan_ready is not None and (not self.is_latched) and (not self.is_paused):
                 trig_s, pred_ext = external_async_plan_ready
                 self.install_new_generator_plan(pred_ext, trigger_step=trig_s, arrival_step=self.step_count)
 
             # Deliver simulated Stage-0 async Generator result if its latency `Δk` elapsed
-            if self._pending_async_plan is not None and not self.is_latched:
+            if self._pending_async_plan is not None and (not self.is_latched) and (not self.is_paused):
                 trig_s, ready_s, pred_sim = self._pending_async_plan
                 if self.step_count >= ready_s:
                     self._pending_async_plan = None
                     self.install_new_generator_plan(pred_sim, trigger_step=trig_s, arrival_step=self.step_count)
 
-            if self.is_latched:
-                dt_latch = float(self.step_count - self.latch_step)
+            if self.is_paused or self.is_latched:
+                ref_step = self.pause_step if self.is_paused else self.latch_step
+                dt_latch = float(self.step_count - ref_step)
                 ramp = max(0.0, 1.0 - dt_latch / 12.0)
                 u_pos = min(1.0, max(0.0, dt_latch / float(max(1, self.cfg.latch_posture_ramp_steps))))
                 s_pos = 0.5 * (1.0 - math.cos(math.pi * u_pos))
                 q_pol_hold = (1.0 - s_pos) * self.latched_q_pol + s_pos * self.latched_target_q_pol
                 q_bfs_hold = (1.0 - s_pos) * self.latched_q_bfs + s_pos * self.latched_target_q_bfs
                 tail_cmd = self.latched_start_cmd_bfs[29:].copy() * ramp
-                tail_cmd[6] = 0.0
+                tail_cmd[6] = 1.0 if (self.is_paused and self.pause_holding_box) else 0.0
                 self.current_cmd_36_pol = np.concatenate([q_pol_hold, tail_cmd], axis=0).astype(np.float32)
                 self.current_cmd_36_bfs = np.concatenate([q_bfs_hold, tail_cmd], axis=0).astype(np.float32)
             else:
@@ -732,7 +854,7 @@ class PolicyRuntime:
                     self.current_cmd_36_bfs = np.concatenate([self.latched_q_bfs, tail_cmd], axis=0).astype(np.float32)
                 elif not escaped:
                     if planner is not None:
-                        if planner.pending is None and self.step_count - self.gen_plan_step >= self.gen_interval:
+                        if planner.can_request() and self.step_count - self.gen_plan_step >= self.gen_interval:
                             planner.request(self.step_count, self.gen_obs_buffer, None)
                     elif (
                         self._pending_async_plan is None

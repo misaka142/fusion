@@ -110,15 +110,15 @@ def synchronize_target_quat_c4(
 
 
 def valid_start_box(det: BoxDetectionResult | None, kin: OnboardKinematicsState, spec: dict) -> bool:
-    if det is None or not det.valid or not 0.55 <= det.confidence <= 1.0:
+    if det is None or not det.valid or not 0.40 <= det.confidence <= 1.0:
         return False
     x, y, z = kin.R_g_torso @ det.obj_pos_b
     limits = spec.get("safe_initial_workspace", {})
-    xmin, xmax = limits.get("x_range_m", [0.50, 1.20])
-    ymin, ymax = limits.get("y_range_m", [-0.35, 0.35])
+    xmin, xmax = limits.get("x_range_m", [0.35, 1.40])
+    ymin, ymax = limits.get("y_range_m", [-0.50, 0.50])
     return bool(
         xmin <= x <= xmax and ymin <= y <= ymax
-        and abs(z - kin.z_floor_in_g_torso - spec.get("rest_center_z_m", 0.14)) <= 0.045
+        and abs(z - kin.z_floor_in_g_torso - spec.get("rest_center_z_m", 0.14)) <= 0.08
         and np.isfinite(det.obj_ori_6d).all() and np.isfinite(det.obj_quat_b).all()
     )
 
@@ -195,6 +195,11 @@ class RealSenseDepthThread:
         rgb_warmup_frames: int = 45,
         drop_color_after_acquire: bool = True,
         acquisition_enabled: bool = True,
+        allow_reacquire: bool = False,
+        reacquire_loss_frames: int = 6,
+        calib_file: Path | None = None,
+        calib_xyz_m: Sequence[float] = (0.0, 0.0, 0.0),
+        gemini_mode: bool = False,
     ) -> None:
         self.width = int(width)
         self.height = int(height)
@@ -204,6 +209,11 @@ class RealSenseDepthThread:
         self.ready_wait_timeout_sec = max(0.2, float(ready_wait_timeout_sec))
         self.rgb_warmup_frames = max(0, int(rgb_warmup_frames))
         self.drop_color_after_acquire = bool(drop_color_after_acquire)
+        self.allow_reacquire = bool(allow_reacquire)
+        self.reacquire_loss_frames = max(1, int(reacquire_loss_frames))
+        self.calib_file = None if calib_file is None else Path(calib_file)
+        self.calib_xyz_m = tuple(float(v) for v in calib_xyz_m)
+        self.gemini_mode = bool(gemini_mode)
         self.intr = DepthIntrinsics.from_fovy(self.width, self.height, fovy_deg=float(fovy_deg))
         self.lens_offset_in_link = (0.0, 0.0, 0.0)
         self.box_estimator = box_estimator
@@ -212,10 +222,17 @@ class RealSenseDepthThread:
         self.box_spec = box_spec or {}
         self._focus: BoxDetectionResult | None = None
         self._agree = 0
+        self._loss_streak = 0
         self._acquired = threading.Event()
         self._acquisition_enabled = threading.Event()
         if acquisition_enabled:
             self._acquisition_enabled.set()
+        self._reacquire_blocked = threading.Event()
+        self._reacquire_seq: int = 0
+        self._ground_req_seq: int = 0
+        self._ground_req: tuple[int, bool] | None = None
+        self._ground_resp: tuple[int, dict[str, Any]] | None = None
+        self._pending_calib_verify: dict[str, Any] | None = None
         self._rgb_warmup_done: int = 0
         self.color_stream_dropped: bool = False
         self._lock = threading.Lock()
@@ -240,6 +257,124 @@ class RealSenseDepthThread:
     def enable_acquisition(self) -> None:
         """Allow YOLOE carton acquisition once the robot is grounded and stationary."""
         self._acquisition_enabled.set()
+
+    def set_reacquire_blocked(self, blocked: bool) -> None:
+        """Suppress automatic YOLOE re-acquisition while hands clamp/carry the box in the near-chest blind zone."""
+        if blocked:
+            self._reacquire_blocked.set()
+        else:
+            self._reacquire_blocked.clear()
+
+    def _reset_acquisition_state(self) -> None:
+        self._focus = None
+        self._agree = 0
+        self._loss_streak = 0
+        self._acquired.clear()
+
+    def request_reacquire(self) -> None:
+        """Force the perception worker back into full-frame YOLOE acquisition (e.g. after box relocation or resume)."""
+        with self._lock:
+            self._reacquire_seq += 1
+            self._reset_acquisition_state()
+
+    def request_ground_check(self, write_calib: bool = False) -> int:
+        """Submit a non-blocking online floor-extrinsic verification (and optional 3-frame recalibration)."""
+        with self._lock:
+            self._ground_req_seq += 1
+            req_id = self._ground_req_seq
+            self._ground_req = (req_id, bool(write_calib))
+            self._ground_resp = None
+            self._pending_calib_verify = None
+            return req_id
+
+    def poll_ground_check(self) -> tuple[int, dict[str, Any]] | None:
+        """Non-blocking poll of the latest online ground calibration/check result."""
+        with self._lock:
+            return self._ground_resp
+
+    def _step_online_ground_check(self, dep_m: np.ndarray, kin_snap: OnboardKinematicsState) -> None:
+        with self._lock:
+            req = self._ground_req
+            pending = self._pending_calib_verify
+        if req is None and pending is None:
+            return
+        if self.box_estimator is None:
+            return
+        nominal_link = T_TORSO_GEMINI_LINK if self.gemini_mode else T_TORSO_D435_LINK
+        build_pose = build_gemini_optical_to_torso if self.gemini_mode else build_d435_optical_to_torso
+        camera_name = "gemini335" if self.gemini_mode else "d435i_depth"
+
+        if pending is not None:
+            rep_v = calibrate_d435_from_ground_plane(
+                dep_m, self.intr, kin_snap, pending["candidate"], nominal_link=nominal_link
+            )
+            rep_dict = dict(vars(rep_v), camera=camera_name)
+            if not ground_gate.within_limits(rep_dict):
+                fail_out = dict(pending["out_dict"])
+                fail_out["valid"] = False
+                fail_out["recalib_failed"] = True
+                fail_out["verification_error"] = {
+                    "tilt_error_deg": rep_v.tilt_error_deg,
+                    "height_error_m": rep_v.height_error_m,
+                }
+                with self._lock:
+                    self._pending_calib_verify = None
+                    self._ground_resp = (pending["req_id"], fail_out)
+                return
+            pending["checks"].append(
+                {
+                    "tilt_error_deg": float(rep_v.tilt_error_deg),
+                    "height_error_m": float(rep_v.height_error_m),
+                }
+            )
+            if len(pending["checks"]) < 3:
+                return
+            self.box_estimator.T_torso_opt = pending["candidate"]
+            written_path = ""
+            if self.calib_file is not None:
+                self.calib_file.parent.mkdir(parents=True, exist_ok=True)
+                ov_payload = {
+                    "calib_delta_rpy_deg": [float(v) for v in pending["recommended"]],
+                    "calib_delta_xyz_m": [float(v) for v in self.calib_xyz_m],
+                }
+                ground_gate.atomic_write(self.calib_file, yaml.safe_dump(ov_payload, sort_keys=False))
+                written_path = str(self.calib_file)
+            final_out = dict(rep_dict)
+            final_out["recommended_calib_delta_rpy_deg"] = [float(v) for v in pending["recommended"]]
+            final_out["verification"] = list(pending["checks"])
+            final_out["recalibrated"] = True
+            if written_path:
+                final_out["written_local_calib"] = written_path
+            with self._lock:
+                self._pending_calib_verify = None
+                self._ground_resp = (pending["req_id"], final_out)
+            return
+
+        assert req is not None
+        req_id, write_calib = req
+        with self._lock:
+            self._ground_req = None
+        rep = calibrate_d435_from_ground_plane(
+            dep_m, self.intr, kin_snap, self.box_estimator.T_torso_opt, nominal_link=nominal_link
+        )
+        out_dict = dict(vars(rep), camera=camera_name)
+        out_dict["recommended_calib_delta_rpy_deg"] = list(rep.recommended_calib_delta_rpy_deg)
+        if write_calib and rep.valid:
+            candidate = build_pose(
+                calib_rpy_rad=tuple(math.radians(float(v)) for v in rep.recommended_calib_delta_rpy_deg),
+                calib_xyz_m=self.calib_xyz_m,
+            )
+            with self._lock:
+                self._pending_calib_verify = {
+                    "req_id": req_id,
+                    "candidate": candidate,
+                    "recommended": list(rep.recommended_calib_delta_rpy_deg),
+                    "checks": [],
+                    "out_dict": out_dict,
+                }
+            return
+        with self._lock:
+            self._ground_resp = (req_id, out_dict)
 
     def update_kinematics(
         self,
@@ -291,13 +426,20 @@ class RealSenseDepthThread:
         det: BoxDetectionResult | None = None
         det_ms = 0.0
         if self.box_estimator is not None and kin_snap is not None:
+            self._step_online_ground_check(dep_m, kin_snap)
             t0 = time.perf_counter()
             if self.carton_masks is not None and not self._acquired.is_set():
-                det = self._acquire(dep_m, rgb, kin_snap)
+                if self._acquisition_enabled.is_set() and rgb is not None:
+                    det = self._acquire(dep_m, rgb, kin_snap)
             elif self._focus is not None:
                 det = self.box_estimator.track(dep_m, self.intr, kin_snap, self._focus, prev_pos_snap)
                 if det.valid and det.confidence >= 0.35:
                     self._focus = det
+                    self._loss_streak = 0
+                elif self.allow_reacquire and not self._reacquire_blocked.is_set():
+                    self._loss_streak += 1
+                    if self._loss_streak >= self.reacquire_loss_frames:
+                        self._reset_acquisition_state()
             else:
                 det = self.box_estimator.detect(dep_m, self.intr, kin_snap, prev_obj_pos_b=prev_pos_snap)
             if det is not None:
@@ -310,7 +452,7 @@ class RealSenseDepthThread:
             self._latest_det_ms = det_ms
             self.last_capture_sec = capture_sec
             self._latest_seq += 1
-            if self.carton_masks is not None and det is not None and not self._acquired.is_set():
+            if self.carton_masks is not None and det is not None and det.valid and not self._acquired.is_set():
                 self._acquired.set()
             self._frame_ready.set()
         return det
@@ -532,10 +674,17 @@ class GeminiDepthThread(RealSenseDepthThread):
             k = stream.K / 2
             self.intr = DepthIntrinsics(424, 240, k[0, 0], k[1, 1], k[0, 2], k[1, 2])
         self._raw_depth_frames += 1
+        with self._lock:
+            has_ground_work = (self._ground_req is not None) or (self._pending_calib_verify is not None)
         if acquiring and (self._rgb_warmup_done < self.rgb_warmup_frames
                           or not self._acquisition_enabled.is_set()):
             self._rgb_warmup_done += 1
             self.last_capture_sec = captured
+            if has_ground_work:
+                with self._lock:
+                    kin_snap = self._latest_kin
+                if kin_snap is not None:
+                    self._step_online_ground_check(dep, kin_snap)
         else:
             self.process_frame_once(dep, rgb, captured)
         return True
@@ -571,9 +720,19 @@ class GeminiDepthThread(RealSenseDepthThread):
         import multiprocessing as mp
         ctx = mp.get_context("spawn")
         parent, child = ctx.Pipe()
-        config = dict(box_estimator=self.box_estimator, carton_masks=self.carton_masks,
-                      pickup_xy=self.pickup_xy, box_spec=self.box_spec,
-                      rgb_warmup_frames=self.rgb_warmup_frames, acquisition_enabled=False)
+        config = dict(
+            box_estimator=self.box_estimator,
+            carton_masks=self.carton_masks,
+            pickup_xy=self.pickup_xy,
+            box_spec=self.box_spec,
+            rgb_warmup_frames=self.rgb_warmup_frames,
+            acquisition_enabled=self._acquisition_enabled.is_set(),
+            allow_reacquire=self.allow_reacquire,
+            reacquire_loss_frames=self.reacquire_loss_frames,
+            calib_file=self.calib_file,
+            calib_xyz_m=self.calib_xyz_m,
+            gemini_mode=True,
+        )
         proc = ctx.Process(target=_gemini_detect, args=(child, mode, config),
                            name="gemini335_detect", daemon=True)
         proc.start()
@@ -582,21 +741,36 @@ class GeminiDepthThread(RealSenseDepthThread):
         self.ready_wait_timeout_sec = 20.0
 
         def relay():
-            last_kin, enabled = None, False
+            last_kin, enabled, last_blocked = None, False, False
+            last_reacq_seq, last_greq_seq = 0, 0
             try:
                 while not self._stop_evt.is_set():
                     with self._lock:
                         kin, hint = self._latest_kin, self._latest_prev_pos_b
+                        reacq_seq = self._reacquire_seq
+                        greq = self._ground_req
+                        greq_seq = self._ground_req_seq
                     acquire = self._acquisition_enabled.is_set()
-                    if kin is not last_kin or acquire != enabled:
-                        parent.send((kin, hint, acquire))
-                        last_kin, enabled = kin, acquire
+                    blocked = self._reacquire_blocked.is_set()
+                    send_greq = greq if (greq is not None and greq_seq != last_greq_seq) else None
+                    if (
+                        kin is not last_kin
+                        or acquire != enabled
+                        or blocked != last_blocked
+                        or reacq_seq != last_reacq_seq
+                        or send_greq is not None
+                    ):
+                        parent.send((kin, hint, acquire, blocked, reacq_seq, send_greq))
+                        last_kin, enabled, last_blocked = kin, acquire, blocked
+                        last_reacq_seq = reacq_seq
+                        if send_greq is not None:
+                            last_greq_seq = greq_seq
                     if not parent.poll(0.004):
                         continue
                     packet = parent.recv()
                     if isinstance(packet, str):
                         raise RuntimeError(packet)
-                    captured, seq, det, ms, locked, fetch_ms = packet
+                    captured, seq, det, ms, locked, fetch_ms, gresp = packet
                     with self._lock:
                         self.last_capture_sec = captured
                         self._latest_seq, self._latest_det = seq, det
@@ -604,6 +778,10 @@ class GeminiDepthThread(RealSenseDepthThread):
                         self.fetch_ms = fetch_ms
                         if locked:
                             self._acquired.set()
+                        elif self.allow_reacquire:
+                            self._acquired.clear()
+                        if gresp is not None:
+                            self._ground_resp = gresp
                         self._frame_ready.set()
             except Exception as exc:
                 if not self._stop_evt.is_set():
@@ -633,17 +811,35 @@ def _gemini_detect(conn, mode, config):
             config["carton_masks"] = CartonMasks(config["carton_masks"])
         worker = GeminiDepthThread(**config)
         stream = GeminiStream(mode)
+        last_reacq_seq = 0
+        last_sent_gresp_id = 0
         while True:
             while conn.poll():
-                kin, hint, acquire = conn.recv()
+                kin, hint, acquire, blocked, reacq_seq, greq = conn.recv()
                 worker.update_kinematics(kin, hint)
                 if acquire:
                     worker.enable_acquisition()
+                worker.set_reacquire_blocked(blocked)
+                if reacq_seq != last_reacq_seq:
+                    last_reacq_seq = reacq_seq
+                    worker.request_reacquire()
+                if greq is not None:
+                    req_id, write_calib = greq
+                    with worker._lock:
+                        worker._ground_req_seq = req_id
+                        worker._ground_req = (req_id, bool(write_calib))
+                        worker._ground_resp = None
+                        worker._pending_calib_verify = None
             if not worker._consume(stream):
                 time.sleep(0.002)
                 continue
+            gresp = worker.poll_ground_check()
+            emit_gresp = None
+            if gresp is not None and gresp[0] != last_sent_gresp_id:
+                last_sent_gresp_id = gresp[0]
+                emit_gresp = gresp
             conn.send((worker.last_capture_sec, worker._latest_seq, worker._latest_det,
-                       worker._latest_det_ms, worker._acquired.is_set(), worker.fetch_ms))
+                       worker._latest_det_ms, worker._acquired.is_set(), worker.fetch_ms, emit_gresp))
     except (BrokenPipeError, EOFError, ConnectionResetError):
         pass
     except Exception as exc:
@@ -918,6 +1114,7 @@ class UnitreeG1LowLevelBridge:
         self.last_tx_kd_sdk: np.ndarray = np.zeros(29, dtype=np.float64)
 
         self._sub: Any = None
+        self._sub_polling: bool = False
         self._sdk_pub: Any = None
         self._sdk_cmd: Any = None
         self._crc_fn: Any = None
@@ -955,6 +1152,11 @@ class UnitreeG1LowLevelBridge:
         """Serialize validation of the latest staged LowState across control and TX."""
         with self._ingest_lock:
             from scripts.sim2real.kinematics_np import quat_normalize_np
+
+            if self._sub_polling and self._sub is not None:
+                polled = self._sub.Read(0.005)
+                if polled is not None:
+                    self._on_raw_lowstate(polled)
 
             with self._lock:
                 msg = self._latest_raw_msg
@@ -1051,14 +1253,19 @@ class UnitreeG1LowLevelBridge:
                 self._lowstate_connected = True
             return
 
-        from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber  # type: ignore
+        from cyclonedds.qos import Policy, Qos  # type: ignore
+        from unitree_sdk2py.core.channel import ChannelFactory, ChannelFactoryInitialize  # type: ignore
         from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_  # type: ignore
         from unitree_sdk2py.utils.crc import CRC  # type: ignore
 
         ChannelFactoryInitialize(0, self.network_interface)
         self._lowstate_crc_fn = CRC().Crc
-        self._sub = ChannelSubscriber("rt/lowstate", LowState_)
-        self._sub.Init(self._on_raw_lowstate, 10)
+        # Poll KeepLast(1) on demand (50Hz) instead of registering a 500Hz Python callback
+        # that deserializes LowState_ twice across two threads and starves the Python GIL.
+        ch = ChannelFactory().CreateChannel("rt/lowstate", LowState_)
+        ch.SetReader(Qos(Policy.History.KeepLast(1)), None, 0)
+        self._sub = ch
+        self._sub_polling = True
         t_wait = time.monotonic()
         while time.monotonic() - t_wait < 2.0:
             self._ingest_latest_msg()
@@ -1190,7 +1397,7 @@ class UnitreeG1LowLevelBridge:
                 with self._lock:
                     need_refresh = (
                         self._cmd_armed and not self._damping_latched
-                        and self._raw_rx_seq != self._ingested_rx_seq
+                        and (self._sub_polling or self._raw_rx_seq != self._ingested_rx_seq)
                         and time.monotonic() - self._last_rx_sec > 0.5 * self.lowstate_timeout_sec
                     )
                 if need_refresh:
@@ -1348,6 +1555,53 @@ class UnitreeG1LowLevelBridge:
         if self._tx_thread is not None:
             self._tx_thread.join(timeout=0.5)
             self._tx_thread = None
+        if self._sub is not None:
+            try:
+                if hasattr(self._sub, "CloseReader"):
+                    self._sub.CloseReader()
+                elif hasattr(self._sub, "Close"):
+                    self._sub.Close()
+            except Exception:
+                pass
+            self._sub = None
+            self._sub_polling = False
+
+    def hold_damping_until_enter(self) -> int:
+        """Keep sending pure damping (kp=0, kd>=floor) in debug mode until operator presses Enter."""
+        if self.dry_run or not self._lowcmd_active or not sys.stdin.isatty():
+            return 0
+        with self._lock:
+            self._damping_latched = True
+            self._cmd_armed = True
+        tx_dt = 1.0 / self.tx_hz
+        start_cnt = self.damping_packet_count
+        print(
+            "\n[G1 Onboard] 已进入调试纯阻尼保持模式（kp=0 持续阻尼，不切回原厂）。"
+            "确认机器人已挂稳/放妥后，按 [Enter]（或 Ctrl+C）停止阻尼并退出...",
+            flush=True,
+        )
+        fd = sys.stdin.fileno()
+        try:
+            import termios
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except Exception:
+            pass
+        try:
+            while True:
+                t0 = time.monotonic()
+                try:
+                    self._write_lowcmd_once()
+                except Exception:
+                    pass
+                rem = max(0.001, tx_dt - (time.monotonic() - t0))
+                ready, _, _ = select.select([fd], [], [], rem)
+                if ready:
+                    data = os.read(fd, 4096)
+                    if not data or b"\n" in data or b"\r" in data:
+                        break
+        except KeyboardInterrupt:
+            pass
+        return self.damping_packet_count - start_cnt
 
 
 # -----------------------------------------------------------------------------
@@ -1538,13 +1792,15 @@ def build_inference_backends(
 def _parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Unitree G1_edu_u2 ROS-Free 50Hz Onboard Controller (v6.0).")
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_YAML), help="Path to `g1edu_u2_v6_onboard.yaml`.")
-    p.add_argument("--level", choices=["1_hanging", "2_stand", "3_stand_vision", "4_autonomous"], default="2_stand")
+    p.add_argument("--level", choices=["1_hanging", "2_stand", "3_stand_vision", "4_autonomous", "5_session"], default="2_stand")
     p.add_argument("--export_dir", type=str, default=None, help="Override `release_baseline.export_dir` from YAML.")
     p.add_argument("--tracker_ckpt", type=str, default=None, help="Optional fallback `.pt` when running dry-run without ONNX.")
     p.add_argument("--generator_ckpt", type=str, default=None, help="Optional fallback `.ckpt` when running dry-run without TRT.")
     p.add_argument("--net_if", type=str, default=None, help="Override `hardware.eth_interface` (`eth0`).")
     p.add_argument("--release_motion_switcher", action="store_true", help="Explicitly release Unitree native motion controller.")
-    p.add_argument("--target_pos_w", type=float, nargs=3, default=[1.25, 0.0, 0.14], metavar=("X", "Y", "Z"))
+    p.add_argument("--target_pos_w", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"))
+    p.add_argument("--move_xy", type=float, nargs=2, default=None, metavar=("DX", "DY"),
+                   help="Relative world XY displacement from detected box center for `5_session` (default 0.90 0.0).")
     p.add_argument("--target_yaw_deg", type=float, default=0.0)
     p.add_argument("--yoloe", help="Frozen single-class YOLOE-11s-seg .onnx or .engine for preflight pickup")
     p.add_argument("--pickup_xy", type=float, nargs=2, metavar=("X", "Y"),
@@ -1557,6 +1813,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--damping_hold_sec", type=float, default=None, help="Override `safety.damping_hold_sec` (`1.0s`).")
     p.add_argument("--no_wait_ground", action="store_true",
                    help="Skip suspended pre-ground hold & Enter confirmation (auto-enabled in --dry_run and 1_hanging).")
+    p.add_argument("--no_auto_damping", action="store_true",
+                   help="Never auto-drop to damping on step count or task completion; stay holding until [o] or L2+B.")
+    p.add_argument("--box_settle_sec", type=float, default=1.5,
+                   help="Seconds a detected box must remain stationary before auto-starting carry in `5_session`.")
     p.add_argument("--max_steps", type=int, default=1500, help="Max 50Hz control steps (`1500 = 30s`).")
     p.add_argument("--log_out", type=str, default=str(_FUSION_ROOT / "sim2real" / "logs" / "onboard_run.npz"))
     p.add_argument("--check_ground_calib", action="store_true", help="Run zero-tool ground RANSAC vs FK extrinsic check & exit.")
@@ -1661,10 +1921,25 @@ def main(argv=None) -> dict | None:
     tracker_hz = float(rt_yaml.get("tracker_hz", 50.0))
     control_dt = 1.0 / max(10.0, tracker_hz)
 
-    enable_gen = args.level == "4_autonomous"
-    enable_cam = (args.level in ("3_stand_vision", "4_autonomous") or args.check_ground_calib) and (not args.dry_run)
+    is_session = args.level == "5_session"
+    if args.move_xy is not None and args.target_pos_w is not None:
+        raise ValueError("Specify either --move_xy or --target_pos_w, not both")
+    if is_session and args.move_xy is None and args.target_pos_w is None:
+        move_xy: tuple[float, float] | None = (0.90, 0.0)
+    elif args.move_xy is not None:
+        move_xy = (float(args.move_xy[0]), float(args.move_xy[1]))
+    else:
+        move_xy = None
+    if move_xy is not None and not np.isfinite(move_xy).all():
+        raise ValueError("Nonfinite --move_xy displacement")
+    if args.target_pos_w is None:
+        args.target_pos_w = [1.25, 0.0, float(box_cfg.get("rest_center_z_m", 0.14))]
+
+    enable_gen = args.level in ("4_autonomous", "5_session")
+    enable_cam = (args.level in ("3_stand_vision", "4_autonomous", "5_session") or args.check_ground_calib) and (not args.dry_run)
     is_grounded_mode = args.level != "1_hanging"
     wait_ground = is_grounded_mode and (not args.dry_run) and (not args.no_wait_ground)
+    no_auto_damping = (not args.dry_run) and (bool(args.no_auto_damping) or is_session)
 
     if not args.yoloe and (args.pickup_xy is not None or args.check_box):
         raise ValueError("--pickup_xy and --check_box require --yoloe")
@@ -1687,7 +1962,10 @@ def main(argv=None) -> dict | None:
     box_estimator = DepthBoxEstimator(box_dims_xyz=box_dims, T_torso_from_opt=T_torso_opt)
 
     def make_camera(
-        *, drop_color_after_acquire: bool = True, acquisition_enabled: bool = True,
+        *,
+        drop_color_after_acquire: bool = True,
+        acquisition_enabled: bool = True,
+        allow_reacquire: bool = False,
     ) -> RealSenseDepthThread:
         camera_type = GeminiDepthThread if gemini else RealSenseDepthThread
         return camera_type(
@@ -1700,6 +1978,10 @@ def main(argv=None) -> dict | None:
             rgb_warmup_frames=rgb_warmup_frames,
             drop_color_after_acquire=drop_color_after_acquire,
             acquisition_enabled=acquisition_enabled,
+            allow_reacquire=allow_reacquire,
+            calib_file=calib_file,
+            calib_xyz_m=tuple(float(v) for v in calib_xyz_m),
+            gemini_mode=gemini,
         )
 
     # Both checks use LowState only, without loading policies or activating LowCmd.
@@ -1891,23 +2173,30 @@ def main(argv=None) -> dict | None:
         raise ValueError("The v6 controller requires 50 Hz and positive step counts")
     if not args.dry_run and (startup_ramp_sec <= 0 or damping_hold_sec <= 0):
         raise ValueError("A positive ramp and damping hold are required for hardware")
-    if not args.dry_run and max_delay > 4:
-        raise ValueError("Hardware planner deadline exceeds four control periods")
+    if not args.dry_run and max_delay > 6:
+        raise ValueError("Hardware planner deadline exceeds six control periods")
     if not 1 <= max_delay < runtime.act_buf_len - runtime.gen_interval:
         raise ValueError("Insufficient reserve for async Generator")
     if not np.isfinite([*args.target_pos_w, args.target_yaw_deg, tracker_hz, startup_ramp_sec,
-                        damping_hold_sec, lio_watchdog_timeout_sec, lio_startup_timeout_sec]).all():
+                        damping_hold_sec, lio_watchdog_timeout_sec, lio_startup_timeout_sec,
+                        args.box_settle_sec]).all() or args.box_settle_sec < 0.0:
         raise ValueError("Nonfinite target or timing")
-    wait_support = not args.dry_run and args.level in ("2_stand", "3_stand_vision")
+    wait_support = not args.dry_run and (args.level in ("2_stand", "3_stand_vision") or no_auto_damping)
     support_confirmed = False
     support_armed = False
     fault = ""
+    exit_reason = ""
     first_block_ready = False
     camera_streak = 0
     last_good_camera = -math.inf
     previous_action = None
     last_lio_stamp = -math.inf
     camera_timeout = fusion_fsm.max_vision_dropout_steps * control_dt
+    session_state = "GROUND_VERIFY" if is_session else ""
+    ground_verified = not is_session
+    pause_events = 0
+    reacquire_events = 0
+    completed_cycles = 0
     logs: dict[str, list[Any]] = {
         "t": [],
         "loop_dt_ms": [],
@@ -1916,6 +2205,8 @@ def main(argv=None) -> dict | None:
         "obj_pos_b": [],
         "fsm_state": [],
         "safety_mode": [],
+        "session_state": [],
+        "contact_intent": [],
     }
 
     prev_sig_handlers: dict[int, Any] = {}
@@ -1959,13 +2250,17 @@ def main(argv=None) -> dict | None:
         kin_st = kin_engine.compute_state(q_sdk, project_gravity_pelvis=proj_grav)
 
         if enable_cam:
-            cam_thread = make_camera(drop_color_after_acquire=True, acquisition_enabled=not wait_ground)
+            cam_thread = make_camera(
+                drop_color_after_acquire=not is_session,
+                acquisition_enabled=(not wait_ground) and (not is_session),
+                allow_reacquire=is_session,
+            )
             cam_thread.update_kinematics(kin_st, prev_obj_pos_b=None)
             cam_thread.start()
-            if masks is not None and not wait_ground:
+            if masks is not None and not wait_ground and not is_session:
                 cam_thread.wait_for_carton(sdk, kin_engine)
                 time.sleep(0.4)
-            elif not wait_ground:
+            elif not wait_ground and not is_session:
                 time.sleep(0.4)
 
         if enable_gen and (not args.dry_run):
@@ -1991,7 +2286,7 @@ def main(argv=None) -> dict | None:
             camera_error = camera_fault(cam_thread, time.monotonic(), camera_timeout)
             if camera_error:
                 raise RuntimeError(camera_error)
-            if masks is not None and not wait_ground:
+            if masks is not None and not wait_ground and not is_session:
                 cam_thread.require_carton(kin_st, camera_timeout)
         rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
         if enable_gen and not args.dry_run and time.monotonic() - last_lio_rx_sec >= lio_watchdog_timeout_sec:
@@ -2030,12 +2325,14 @@ def main(argv=None) -> dict | None:
                         break
                     ch = key_reader.poll_key()
                     if ch in ("o", "O"):
+                        if is_session:
+                            exit_reason = "operator_estop_key"
                         safety.trigger_estop("operator_estop_key")
                     packet = read_new_lio(lio_sock, last_lio_stamp) if enable_gen and not args.dry_run else None
                     if packet is not None:
                         last_lio_stamp, T_wlio_mid_latest = packet
                         last_lio_rx_sec = t_tick
-                    elif enable_gen and not args.dry_run and t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
+                    elif enable_gen and not args.dry_run and not is_session and t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
                         safety.trigger_estop("lio_timeout")
 
                     rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
@@ -2065,11 +2362,19 @@ def main(argv=None) -> dict | None:
                         break
                     if safe_cmd.mode == "ACTIVE":
                         if not prompt_printed:
-                            print(
-                                "[G1 Onboard] 悬空预备就绪：已保持默认站姿。"
-                                "请缓慢下放吊绳至双脚稳固触地（吊绳微松），确认安全后按 [Enter]（或 ]）无缝切入 50Hz 闭环站立，"
-                                "按 [o] 或遥控器 L2+B 阻尼退出..."
-                            )
+                            if is_session:
+                                err_deg = float(np.degrees(np.max(np.abs(q_sdk - def_q_sdk))))
+                                print(
+                                    f"[PRE_HANGING OK] 悬空预检通过（29关节最大跟随偏差 {err_deg:.1f}°；无限保持不自动阻尼）。"
+                                    "请缓慢下放双脚稳固触地后按 [Enter]（或 ]）无缝切入 50Hz 闭环站立与在线核验，"
+                                    "按 [o] 或遥控器 L2+B 切阻尼..."
+                                )
+                            else:
+                                print(
+                                    "[G1 Onboard] 悬空预备就绪：已保持默认站姿。"
+                                    "请缓慢下放吊绳至双脚稳固触地（吊绳微松），确认安全后按 [Enter]（或 ]）无缝切入 50Hz 闭环站立，"
+                                    "按 [o] 或遥控器 L2+B 阻尼退出..."
+                                )
                             prompt_printed = True
                         if ch in ("\r", "\n", "]"):
                             print("[G1 Onboard] 收到落地确认，正在无缝切入 50Hz 闭环控制...")
@@ -2078,7 +2383,7 @@ def main(argv=None) -> dict | None:
                     if rem > 0.0:
                         time.sleep(rem)
 
-                if not aborted_in_pre_ground and cam_thread is not None:
+                if not aborted_in_pre_ground and cam_thread is not None and not is_session:
                     cam_thread.enable_acquisition()
 
             rx_sec, q_sdk, qd_sdk, quat_p, gyro_p = sdk.read_state()
@@ -2116,15 +2421,24 @@ def main(argv=None) -> dict | None:
             runtime_active = False
             fusion_initialized = False
             hold_safe_stand_no_box = False
-            fixed_stand_bfs: np.ndarray | None = None if enable_gen else runtime.build_stand_cmd_bfs(def_q_pol)
+            stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
+            fixed_stand_bfs: np.ndarray | None = None if enable_gen else stand_bfs
             last_cam_seq = -1
             last_det: BoxDetectionResult | None = None
+            ground_req_id = 0
+            ground_warned_req = 0
+            ground_ok = not is_session or args.dry_run or (cam_thread is None)
+            settle_anchor_gt: np.ndarray | None = None
+            box_settle_ticks = 0
+            last_near_warn_sec = -math.inf
+            preplan_mode = ""
+            last_active_box_b: np.ndarray | None = None
 
             if not aborted_in_pre_ground:
                 print(
                     f"[G1 Onboard] Started level='{args.level}' | mode_machine={sdk.mode_machine} | "
                     f"startup_ramp={startup_ramp_sec:.2f}s | dry_run={args.dry_run} | max_steps={args.max_steps} | "
-                    "press [o] or remote L2+B for immediate damping"
+                    f"no_auto_damping={no_auto_damping} | press [o] or remote L2+B for immediate damping"
                 )
 
             # =================================================================
@@ -2132,23 +2446,35 @@ def main(argv=None) -> dict | None:
             # =================================================================
             # Continue the very same Tracker loop during the support handoff.
             for step_idx in count():
-                if aborted_in_pre_ground or (step_idx >= args.max_steps and not wait_support):
+                if aborted_in_pre_ground:
+                    break
+                if (not no_auto_damping) and step_idx >= args.max_steps and not wait_support:
                     break
                 t_tick = time.monotonic()
                 t_perf = time.perf_counter()
 
                 ch = key_reader.poll_key()
                 if ch in ("o", "O"):
+                    exit_reason = "operator_estop_key"
                     safety.trigger_estop("operator_estop_key")
                     break
-                if step_idx == args.max_steps:
-                    print("[WAIT_SUPPORT] 测试结束，仍在闭环站立。确认吊架可靠承重、双脚仍接地后按 y 再按 Enter 退场。急停 o / L2+B。")
-                elif step_idx > args.max_steps:
-                    if support_armed and ch in ("\r", "\n"):
-                        support_confirmed = True
-                        break
-                    if ch is not None:
-                        support_armed = ch == "y"
+                if not is_session:
+                    if step_idx == args.max_steps:
+                        if no_auto_damping:
+                            if is_grounded_mode and enable_gen and not runtime.is_latched:
+                                runtime.trigger_safe_stand()
+                            print(
+                                f"[HOLD] 已达 {args.max_steps} 步，绝不自动切阻尼（保持当前悬空/50Hz闭环站立）。"
+                                "确认吊架可靠承重后按 [o] 或遥控器 L2+B 切阻尼退场。"
+                            )
+                        else:
+                            print("[WAIT_SUPPORT] 测试结束，仍在闭环站立。确认吊架可靠承重、双脚仍接地后按 y 再按 Enter 退场。急停 o / L2+B。")
+                    elif step_idx > args.max_steps and not no_auto_damping:
+                        if support_armed and ch in ("\r", "\n"):
+                            support_confirmed = True
+                            break
+                        if ch is not None:
+                            support_armed = ch == "y"
 
                 # 1. Drain latest 10Hz FAST-LIO2 UDP packet (non-blocking)
                 packet = read_new_lio(lio_sock, last_lio_stamp) if enable_gen and not args.dry_run else None
@@ -2175,7 +2501,11 @@ def main(argv=None) -> dict | None:
                 # 3. Publish kinematics snapshot to background camera worker & read latest detection (< 0.02 ms)
                 has_new_cam = False
                 if cam_thread is not None:
-                    prev_hint = fusion_fsm._last_pos_b if fusion_initialized else None
+                    prev_hint = (
+                        fusion_fsm._last_pos_b
+                        if (fusion_initialized and ((not is_session) or session_state == "CARRY_ACTIVE"))
+                        else None
+                    )
                     cam_thread.update_kinematics(kin_st, prev_obj_pos_b=prev_hint)
                     seq, det, _ = cam_thread.read_latest_detection()
                     if det is not None and seq != last_cam_seq:
@@ -2198,7 +2528,7 @@ def main(argv=None) -> dict | None:
 
                 now_ramp_check = time.monotonic()
                 camera_error = camera_fault(cam_thread, now_ramp_check, camera_timeout) if cam_thread is not None else ""
-                if camera_error:
+                if camera_error and not is_session:
                     # Record even a transient stream failure during ramp or Level 3.
                     fault = fault or camera_error
                 if last_det is not None and last_det.capture_sec is not None:
@@ -2296,6 +2626,472 @@ def main(argv=None) -> dict | None:
                     holding = not is_grounded_mode and safe_cmd.mode == "ACTIVE"
                     logs["fsm_state"].append("HANGING_HOLD" if holding else "STARTUP_RAMP")
                     logs["safety_mode"].append(safe_cmd.mode)
+                    logs["session_state"].append(session_state if is_session else "")
+                    logs["contact_intent"].append(0.0)
+
+                    if safe_cmd.mode == "DAMPING_FAULT":
+                        print(f"[SAFETY FAULT @ step={step_idx}] Tripped pure damping: {safe_cmd.fault_reason}")
+                        break
+                    rem = control_dt - (time.monotonic() - t_tick)
+                    if rem > 0.0:
+                        time.sleep(rem)
+                    continue
+
+                if is_session:
+                    def _make_stand_obs() -> RuntimeObservation:
+                        sb = (
+                            last_det.obj_pos_b
+                            if (last_det is not None and last_det.valid)
+                            else np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64)
+                        )
+                        so = (
+                            last_det.obj_ori_6d
+                            if (last_det is not None and last_det.valid)
+                            else np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+                        )
+                        return RuntimeObservation(
+                            base_ang_vel=gyro_p,
+                            project_gravity=proj_grav,
+                            q_pol=q_sdk[sdk_to_pol],
+                            qd_pol=qd_sdk[sdk_to_pol],
+                            tracker_obj_pos_b=sb,
+                            tracker_obj_ori_6d=so,
+                            gen_obj_pos_b=sb,
+                            gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                            target_obj_pos_b=sb,
+                            target_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                            pelvis_z_m=kin_st.pelvis_height_above_floor_m,
+                            max_ankle_z_m=kin_st.max_ankle_height_m,
+                            obj_z_m=box_rest_z,
+                            obj_speed_mps=0.0,
+                            goal_dist_xy_m=0.0,
+                        )
+
+                    def _make_fused_obs(f_out) -> RuntimeObservation:
+                        tp_b, tq_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
+                        bp_w = T_W_torso[:3, :3] @ f_out.tracker_obj_pos_b + T_W_torso[:3, 3]
+                        return RuntimeObservation(
+                            base_ang_vel=gyro_p,
+                            project_gravity=proj_grav,
+                            q_pol=q_sdk[sdk_to_pol],
+                            qd_pol=qd_sdk[sdk_to_pol],
+                            tracker_obj_pos_b=f_out.tracker_obj_pos_b,
+                            tracker_obj_ori_6d=f_out.tracker_obj_ori_6d,
+                            gen_obj_pos_b=f_out.gen_obj_pos_b,
+                            gen_obj_quat_b=f_out.gen_obj_quat_b,
+                            target_obj_pos_b=tp_b,
+                            target_obj_quat_b=tq_b,
+                            pelvis_z_m=kin_st.pelvis_height_above_floor_m,
+                            max_ankle_z_m=kin_st.max_ankle_height_m,
+                            obj_z_m=f_out.est_obj_z_above_floor_m,
+                            obj_speed_mps=f_out.est_obj_speed_mps,
+                            goal_dist_xy_m=float(np.linalg.norm(bp_w[:2] - target_pos_w[:2])),
+                        )
+
+                    step_obs: RuntimeObservation
+                    step_override: np.ndarray | None = stand_bfs
+                    step_fsm_label = session_state
+                    step_pos_log = np.zeros(3, dtype=np.float32)
+
+                    if session_state == "GROUND_VERIFY":
+                        step_obs = _make_stand_obs()
+                        lio_ok = args.dry_run or (t_tick - last_lio_rx_sec < lio_watchdog_timeout_sec)
+                        if not ground_ok and cam_thread is not None:
+                            if ground_req_id == 0:
+                                ground_req_id = cam_thread.request_ground_check(write_calib=False)
+                            gresp = cam_thread.poll_ground_check()
+                            if gresp is not None and gresp[0] == ground_req_id:
+                                g_dict = gresp[1]
+                                if ground_gate.within_limits(g_dict):
+                                    ground_ok = True
+                                    print(
+                                        f"[GROUND_VERIFY OK] tilt={g_dict['tilt_error_deg']:.3f}deg "
+                                        f"height_err={g_dict['height_error_m']*1000:.1f}mm"
+                                    )
+                                    if gemini and not args.dry_run and not g_dict.get("written_local_calib"):
+                                        try:
+                                            gid = ground_gate.config_id(Path(args.config), calib_file, net_if)
+                                            ground_gate.record(_FUSION_ROOT / "sim2real/logs/real", gid, g_dict, "session_online")
+                                        except Exception:
+                                            pass
+                                else:
+                                    if ground_warned_req != ground_req_id:
+                                        ground_warned_req = ground_req_id
+                                        print(
+                                            f"[GROUND_VERIFY] 地面外参超限 (valid={g_dict.get('valid')}, "
+                                            f"tilt={g_dict.get('tilt_error_deg')}, height_err={g_dict.get('height_error_m')})，"
+                                            "机器人保持 50Hz 稳站。按 [c] 原地稳站自动标定并复核 3 帧，按 [r] 重测，按 [o] 切阻尼。"
+                                        )
+                                    if ch in ("c", "C"):
+                                        print("[GROUND_VERIFY] 正在原地稳站执行地面外参标定与 3 帧复核...")
+                                        ground_req_id = cam_thread.request_ground_check(write_calib=True)
+                                    elif ch in ("r", "R"):
+                                        ground_req_id = cam_thread.request_ground_check(write_calib=False)
+                        if ground_ok and lio_ok:
+                            ground_verified = True
+                            if cam_thread is not None:
+                                cam_thread.enable_acquisition()
+                            session_state = "SEARCH_AND_STAND"
+                            step_fsm_label = session_state
+                            print(
+                                "[READY] 站立/地面/雷达全部验收通过！进入原地稳站等箱(SEARCH_AND_STAND)。"
+                                "请先一次性放足 40~45 cm 弯腰吊绳松弛余量，再放入纸箱（静止 1.5s 免按键自动启动）。"
+                                "控制：[p]/[Space] 暂停与恢复 | [o] 全局纯阻尼。"
+                            )
+                        if previous_action is not None:
+                            runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=stand_bfs)
+                            runtime.step_count = 0
+
+                    elif session_state == "SEARCH_AND_STAND":
+                        if cam_thread is not None:
+                            cam_thread.set_reacquire_blocked(False)
+                        if ch in ("p", "P", " "):
+                            if planner is not None:
+                                planner.cancel()
+                            preplan_mode = ""
+                            settle_anchor_gt = None
+                            box_settle_ticks = 0
+                            pause_events += 1
+                            runtime.pause_to_stand(holding_box=False)
+                            session_state = "PAUSED_STAND"
+                            step_fsm_label = session_state
+                            step_obs = _make_stand_obs()
+                            step_override = None if runtime.is_paused else stand_bfs
+                            print("[PAUSED · STAND] 已暂停自动搜箱，双脚稳站中。按 [p]/[Space] 恢复 | 按 [o] 切阻尼。")
+                            if previous_action is not None:
+                                runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=step_override, planner=None)
+                        else:
+                            if preplan_mode == "start" and fusion_initialized:
+                                fused = fusion_fsm.update(
+                                    vision_det=last_det,
+                                    has_new_vision_frame=has_new_cam,
+                                    kin=kin_st,
+                                    contact_intent=0.0,
+                                    T_W_torso=T_W_torso,
+                                    settled=False,
+                                )
+                                step_obs = _make_fused_obs(fused)
+                                step_pos_log = fused.tracker_obj_pos_b.astype(np.float32)
+                                res = planner.poll(step_idx, runtime.act_buf_len) if planner is not None else None
+                                if res is not None:
+                                    runtime.activate_autonomous_from_stand(step_obs, precomputed_init_plan_bfs=res[1])
+                                    first_block_ready = True
+                                    preplan_mode = ""
+                                    last_active_box_b = fused.tracker_obj_pos_b.copy()
+                                    session_state = "CARRY_ACTIVE"
+                                    step_fsm_label = fused.state
+                                    step_override = None
+                                    print("[CARRY_ACTIVE] 箱子静止锁定完成，自动启动搬运！按 [p]/[Space] 随时暂停 | 按 [o] 全局纯阻尼。")
+                                elif planner is not None and planner.error:
+                                    print(f"[SEARCH_AND_STAND] 初始规划未就绪 ({planner.error})，保持稳站等待重试。")
+                                    planner.cancel()
+                                    preplan_mode = ""
+                                    box_settle_ticks = 0
+                                    settle_anchor_gt = None
+                                    step_override = None if runtime.is_paused else stand_bfs
+                                else:
+                                    step_override = None if runtime.is_paused else stand_bfs
+                                if previous_action is not None and session_state != "CARRY_ACTIVE":
+                                    runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=step_override, planner=None)
+                                    if not runtime.is_paused:
+                                        runtime.step_count = 0
+                            else:
+                                step_obs = _make_stand_obs()
+                                if last_det is not None and last_det.valid:
+                                    step_pos_log = last_det.obj_pos_b.astype(np.float32)
+                                if (
+                                    last_det is not None
+                                    and (not vision_stale)
+                                    and (not camera_error)
+                                    and valid_start_box(last_det, kin_st, box_cfg)
+                                ):
+                                    p_gt = kin_st.R_g_torso @ last_det.obj_pos_b
+                                    if settle_anchor_gt is None or float(np.linalg.norm(p_gt - settle_anchor_gt)) > 0.03:
+                                        settle_anchor_gt = p_gt.copy()
+                                        box_settle_ticks = 1
+                                    else:
+                                        box_settle_ticks += 1
+                                    if box_settle_ticks * control_dt >= args.box_settle_sec:
+                                        if not args.dry_run:
+                                            g_in_wlio = compute_gravity_in_wlio(proj_grav, kin_st, lio_mapper, T_wlio_mid_latest)
+                                            lio_mapper.calibrate_startup_world(g_in_wlio, kin_st, T_wlio_mid_latest)
+                                            T_W_torso = lio_mapper.map_lio_pose_to_torso_world(T_wlio_mid_latest)
+                                        box_pos_w = T_W_torso[:3, :3] @ last_det.obj_pos_b + T_W_torso[:3, 3]
+                                        if move_xy is not None:
+                                            target_pos_w = np.array(
+                                                [box_pos_w[0] + move_xy[0], box_pos_w[1] + move_xy[1], box_rest_z],
+                                                dtype=np.float64,
+                                            )
+                                        gdist = float(np.linalg.norm(target_pos_w[:2] - box_pos_w[:2]))
+                                        if gdist < 0.55:
+                                            if t_tick - last_near_warn_sec >= 2.0:
+                                                last_near_warn_sec = t_tick
+                                                print(
+                                                    f"[SEARCH_AND_STAND] 箱子距目标过近 ({gdist:.2f}m < 0.55m)，"
+                                                    "拒绝启动并保持原地稳站，请调整箱位或目标。"
+                                                )
+                                        elif planner is not None and planner.can_request():
+                                            ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
+                                            fusion_fsm.reset(
+                                                init_pos_b=last_det.obj_pos_b,
+                                                init_quat_b=last_det.obj_quat_b,
+                                                ref_forward_quat_b=ref_fwd_q,
+                                            )
+                                            fusion_initialized = True
+                                            target_quat_w = synchronize_target_quat_c4(
+                                                raw_target_quat_w, T_W_torso, fusion_fsm._last_quat_b
+                                            )
+                                            fused_init = fusion_fsm.update(
+                                                vision_det=last_det,
+                                                has_new_vision_frame=True,
+                                                kin=kin_st,
+                                                contact_intent=0.0,
+                                                T_W_torso=T_W_torso,
+                                                settled=False,
+                                            )
+                                            init_obs = _make_fused_obs(fused_init)
+                                            seed_cmd = runtime.build_stand_cmd_bfs(init_obs.q_pol)
+                                            if runtime._resolve_init_cmd_mode() != "zero_stand":
+                                                seed_cmd = runtime.build_walk_guide_cmd_bfs(init_obs.q_pol, init_obs.gen_obj_pos_b)
+                                            runtime._init_cmd_exec_hist(seed_cmd)
+                                            runtime._fill_gen_obs_buffer(init_obs)
+                                            planner.request(step_idx, runtime.gen_obs_buffer, runtime.default_seed)
+                                            preplan_mode = "start"
+                                else:
+                                    settle_anchor_gt = None
+                                    box_settle_ticks = 0
+                                step_override = None if runtime.is_paused else stand_bfs
+                                if previous_action is not None:
+                                    runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=step_override, planner=None)
+                                    if not runtime.is_paused:
+                                        runtime.step_count = 0
+
+                    elif session_state == "CARRY_ACTIVE":
+                        fused = fusion_fsm.update(
+                            vision_det=last_det,
+                            has_new_vision_frame=has_new_cam,
+                            kin=kin_st,
+                            contact_intent=float(runtime.current_cmd_36_pol[35]),
+                            T_W_torso=T_W_torso,
+                            settled=runtime.is_latched and not runtime.is_safe_standing,
+                        )
+                        step_obs = _make_fused_obs(fused)
+                        step_pos_log = fused.tracker_obj_pos_b.astype(np.float32)
+                        step_fsm_label = fused.state
+                        step_override = None
+                        holding_now = (fused.state == "BLIND_FK_LOCK") or (
+                            runtime.has_lifted_box and float(runtime.current_cmd_36_pol[35]) > 0.5
+                        )
+                        if cam_thread is not None:
+                            cam_thread.set_reacquire_blocked(holding_now)
+
+                        if ch in ("p", "P", " "):
+                            if planner is not None:
+                                planner.cancel()
+                            runtime.pause_to_stand(holding_box=holding_now, q_hold_pol=runtime.current_cmd_36_pol[:29])
+                            pause_events += 1
+                            session_state = "PAUSED_STAND"
+                            step_fsm_label = session_state
+                            if holding_now:
+                                print("[PAUSED · HOLDING BOX] 双手抱箱双脚稳站中！按 [p]/[Space] 恢复继续搬运 | 按 [o] 切阻尼。")
+                            else:
+                                print("[PAUSED · STAND] 空手双脚稳站暂停中！按 [p]/[Space] 恢复搜箱/搬运 | 按 [o] 切阻尼。")
+                            if previous_action is not None:
+                                runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=None, planner=None)
+                        elif (not holding_now) and (vision_stale or fused.vision_lost_timeout or bool(camera_error)):
+                            reacquire_events += 1
+                            if planner is not None:
+                                planner.cancel()
+                            if cam_thread is not None:
+                                cam_thread.request_reacquire()
+                            runtime.pause_to_stand(holding_box=False)
+                            settle_anchor_gt = None
+                            box_settle_ticks = 0
+                            preplan_mode = ""
+                            last_active_box_b = None
+                            session_state = "SEARCH_AND_STAND"
+                            step_fsm_label = session_state
+                            print("[VISION REACQUIRE] 箱子移出视野，平滑退回原地双脚稳站并重启 YOLOE 搜箱...")
+                            if previous_action is not None:
+                                runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=None, planner=None)
+                        else:
+                            if (
+                                (not holding_now)
+                                and has_new_cam
+                                and last_det is not None
+                                and last_det.valid
+                                and last_active_box_b is not None
+                                and float(np.linalg.norm(last_det.obj_pos_b - last_active_box_b)) > 0.15
+                            ):
+                                reacquire_events += 1
+                                ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
+                                fusion_fsm.reset(
+                                    init_pos_b=last_det.obj_pos_b,
+                                    init_quat_b=last_det.obj_quat_b,
+                                    ref_forward_quat_b=ref_fwd_q,
+                                )
+                                fused = fusion_fsm.update(
+                                    vision_det=last_det,
+                                    has_new_vision_frame=True,
+                                    kin=kin_st,
+                                    contact_intent=float(runtime.current_cmd_36_pol[35]),
+                                    T_W_torso=T_W_torso,
+                                    settled=False,
+                                )
+                                if move_xy is not None:
+                                    new_box_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+                                    target_pos_w = np.array(
+                                        [new_box_w[0] + move_xy[0], new_box_w[1] + move_xy[1], box_rest_z],
+                                        dtype=np.float64,
+                                    )
+                                target_quat_w = synchronize_target_quat_c4(
+                                    raw_target_quat_w, T_W_torso, fusion_fsm._last_quat_b
+                                )
+                                step_obs = _make_fused_obs(fused)
+                                step_pos_log = fused.tracker_obj_pos_b.astype(np.float32)
+                                if planner is not None:
+                                    planner.cancel()
+                                runtime.gen_plan_step = runtime.step_count - runtime.gen_interval
+                                last_active_box_b = fused.tracker_obj_pos_b.copy()
+                                print("[VISION REACQUIRE] 检测到箱子移动至新位置，已实时重锚目标并重新规划！")
+                            elif not holding_now and last_det is not None and last_det.valid:
+                                last_active_box_b = fused.tracker_obj_pos_b.copy()
+
+                            lio_lost = (not args.dry_run) and (t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec)
+                            if lio_lost:
+                                if planner is not None:
+                                    planner.cancel()
+                                runtime.pause_to_stand(holding_box=holding_now, q_hold_pol=runtime.current_cmd_36_pol[:29])
+                                session_state = "SAFE_STAND"
+                                step_fsm_label = session_state
+                                print("[SAFE_STAND] 雷达 LIO 超时，已平滑降级为 50Hz 双脚稳站（绝不自动切阻尼）。按 [p] 重试 | 按 [o] 切阻尼。")
+                                if previous_action is not None:
+                                    runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=None, planner=None)
+                            else:
+                                if previous_action is not None:
+                                    runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=None, planner=planner)
+                                if planner is not None and planner.error:
+                                    soft_err = planner.error
+                                    planner.cancel()
+                                    runtime.pause_to_stand(holding_box=holding_now, q_hold_pol=runtime.current_cmd_36_pol[:29])
+                                    session_state = "SAFE_STAND"
+                                    step_fsm_label = session_state
+                                    print(
+                                        f"[SAFE_STAND] 规划软异常 ({soft_err})，已平滑降级为 50Hz 双脚稳站（绝不自动切阻尼）。"
+                                        "按 [p] 重试 | 按 [o] 切阻尼。"
+                                    )
+                                elif runtime.is_latched and not runtime.is_safe_standing:
+                                    completed_cycles += 1
+                                    if planner is not None:
+                                        planner.cancel()
+                                    session_state = "SAFE_STAND"
+                                    step_fsm_label = session_state
+                                    print(
+                                        f"[TASK DONE] 第 {completed_cycles} 轮搬箱完成！保持 50Hz 双脚稳站（绝不自动切阻尼）。"
+                                        "按 [p]/[Space] 进入下一轮搜箱 | 拉紧吊架后按 [o] 切阻尼退场。"
+                                    )
+
+                    elif session_state == "PAUSED_STAND":
+                        holding_pause = bool(runtime.is_paused and runtime.pause_holding_box)
+                        if cam_thread is not None:
+                            cam_thread.set_reacquire_blocked(holding_pause)
+                        if fusion_initialized:
+                            fused = fusion_fsm.update(
+                                vision_det=last_det,
+                                has_new_vision_frame=has_new_cam,
+                                kin=kin_st,
+                                contact_intent=1.0 if holding_pause else 0.0,
+                                T_W_torso=T_W_torso,
+                                settled=False,
+                            )
+                            step_obs = _make_fused_obs(fused)
+                            step_pos_log = fused.tracker_obj_pos_b.astype(np.float32)
+                        else:
+                            step_obs = _make_stand_obs()
+                        step_override = None if runtime.is_paused else stand_bfs
+
+                        if preplan_mode == "resume_hold":
+                            res = planner.poll(step_idx, runtime.act_buf_len) if planner is not None else None
+                            if res is not None:
+                                runtime.resume_from_pause(step_obs, precomputed_init_plan_bfs=res[1])
+                                preplan_mode = ""
+                                session_state = "CARRY_ACTIVE"
+                                step_fsm_label = fusion_fsm.state
+                                step_override = None
+                                print("[RESUMED · HOLDING BOX] 已从抱箱稳站恢复自主搬运！")
+                            elif planner is not None and planner.error:
+                                print(f"[PAUSED · HOLDING BOX] 恢复规划未就绪 ({planner.error})，继续抱箱稳站，可再按 [p] 重试。")
+                                planner.cancel()
+                                preplan_mode = ""
+                        elif ch in ("p", "P", " "):
+                            if holding_pause:
+                                if planner is not None and planner.can_request():
+                                    hold_cmd = runtime.current_cmd_36_bfs.copy()
+                                    hold_cmd[29:35] = 0.0
+                                    hold_cmd[35] = 1.0
+                                    runtime._init_cmd_exec_hist(hold_cmd)
+                                    runtime._fill_gen_obs_buffer(step_obs)
+                                    planner.request(step_idx, runtime.gen_obs_buffer, runtime.default_seed)
+                                    preplan_mode = "resume_hold"
+                            else:
+                                if planner is not None:
+                                    planner.cancel()
+                                preplan_mode = ""
+                                settle_anchor_gt = None
+                                box_settle_ticks = 0
+                                if cam_thread is not None:
+                                    cam_thread.request_reacquire()
+                                session_state = "SEARCH_AND_STAND"
+                                step_fsm_label = session_state
+                                print("[RESUMED] 已恢复原地稳站自动搜箱。")
+                        if previous_action is not None and session_state == "PAUSED_STAND":
+                            runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=step_override, planner=None)
+
+                    else:  # SAFE_STAND
+                        if cam_thread is not None:
+                            cam_thread.set_reacquire_blocked(False)
+                        step_obs = _make_stand_obs()
+                        step_override = None if (runtime.is_paused or runtime.is_latched) else stand_bfs
+                        if ch in ("p", "P", " "):
+                            if planner is not None:
+                                planner.cancel()
+                            preplan_mode = ""
+                            settle_anchor_gt = None
+                            box_settle_ticks = 0
+                            runtime.is_latched = False
+                            runtime.is_safe_standing = False
+                            runtime.is_paused = False
+                            runtime.pause_holding_box = False
+                            if cam_thread is not None:
+                                cam_thread.request_reacquire()
+                            session_state = "SEARCH_AND_STAND"
+                            step_fsm_label = session_state
+                            step_override = stand_bfs
+                            print("[SEARCH_AND_STAND] 已重新进入原地稳站等箱。")
+                        if previous_action is not None:
+                            runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=step_override, planner=None)
+
+                    _, q_target_sdk, previous_action, _, _ = runtime.step(step_obs, override_cmd_bfs=step_override)
+                    safe_cmd = safety.filter_command(
+                        now_sec=time.monotonic(),
+                        last_lowstate_sec=rx_sec,
+                        q_measured_sdk=q_sdk,
+                        qd_measured_sdk=qd_sdk,
+                        proj_grav_pelvis=proj_grav,
+                        pelvis_height_fk_m=kin_st.pelvis_height_above_floor_m,
+                        q_policy_target_sdk=q_target_sdk,
+                        allow_ground_checks=True,
+                    )
+                    sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
+                    logs["t"].append(float(t_tick))
+                    logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))
+                    logs["q_sdk"].append(q_sdk.astype(np.float32))
+                    logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
+                    logs["obj_pos_b"].append(step_pos_log)
+                    logs["fsm_state"].append(step_fsm_label)
+                    logs["safety_mode"].append(safe_cmd.mode)
+                    logs["session_state"].append(session_state)
+                    logs["contact_intent"].append(float(runtime.current_cmd_36_pol[35]))
 
                     if safe_cmd.mode == "DAMPING_FAULT":
                         print(f"[SAFETY FAULT @ step={step_idx}] Tripped pure damping: {safe_cmd.fault_reason}")
@@ -2326,7 +3122,11 @@ def main(argv=None) -> dict | None:
                         hold_safe_stand_no_box = True
                         fault = fault or "initial_box_unconfirmed"
                         fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
-                        print("[G1 Onboard] Box not confirmed, autonomous start refused.")
+                        print(
+                            f"[G1 Onboard] Box not confirmed, autonomous start refused "
+                            f"(missing={carton_missing}, streak={camera_streak}, stale={vision_stale}, "
+                            f"det={None if last_det is None else (last_det.valid, round(last_det.confidence, 2), np.round(kin_st.R_g_torso @ last_det.obj_pos_b - np.array([0, 0, kin_st.z_floor_in_g_torso]), 3).tolist())})."
+                        )
                     elif args.level == "3_stand_vision" and carton_missing:
                         fault = fault or "initial_box_unconfirmed"
                     confirmed = last_det is not None and last_det.valid and not hold_safe_stand_no_box
@@ -2442,6 +3242,8 @@ def main(argv=None) -> dict | None:
                 logs["obj_pos_b"].append(fused.tracker_obj_pos_b.astype(np.float32))
                 logs["fsm_state"].append(fused.state if runtime_active else "ACTIVE_PREPLAN")
                 logs["safety_mode"].append(safe_cmd.mode)
+                logs["session_state"].append("")
+                logs["contact_intent"].append(float(runtime.current_cmd_36_pol[35]))
 
                 if safe_cmd.mode == "DAMPING_FAULT":
                     print(f"[SAFETY FAULT @ step={step_idx}] Tripped pure damping: {safe_cmd.fault_reason}")
@@ -2469,13 +3271,22 @@ def main(argv=None) -> dict | None:
         # PHASE 4: attempt the configured damping hold and record any write failures
         # =====================================================================
         damped_frames = sdk.enter_damping_and_hold(duration_sec=damping_hold_sec)
-        fault = getattr(sdk, "fault_reason", "") or safety.fault_reason or fault
-        if enable_gen and not first_block_ready:
-            fault = fault or "no_autonomous_plan_executed"
-        elif enable_gen and not args.dry_run and not runtime.is_latched:
-            fault = fault or "task_incomplete"
+        sdk_fault = getattr(sdk, "fault_reason", "")
+        safety_fault = safety.fault_reason
+        if is_session and safety_fault == "operator_estop_key" and not sdk_fault and not fault:
+            exit_reason = exit_reason or "operator_estop_key"
+            fault = ""
+        else:
+            fault = sdk_fault or safety_fault or fault
+            if not is_session:
+                if enable_gen and not first_block_ready:
+                    fault = fault or "no_autonomous_plan_executed"
+                elif enable_gen and not args.dry_run and not runtime.is_latched:
+                    fault = fault or "task_incomplete"
         if damped_frames > 0:
             print(f"[G1 Onboard] {damped_frames} pure-damping (kp=0) writes accepted locally (dry_run={args.dry_run}).")
+        if not args.dry_run and isinstance(sdk, UnitreeG1LowLevelBridge) and getattr(sdk, "_lowcmd_active", False):
+            sdk.hold_damping_until_enter()
         sdk.stop()
         if cam_thread is not None:
             cam_thread.stop()
@@ -2493,6 +3304,11 @@ def main(argv=None) -> dict | None:
                 support_confirmed=np.asarray(support_confirmed),
                 support_wait_ticks=np.asarray(max(0, len(logs["t"]) - args.max_steps)),
                 fault_reason=np.asarray(fault),
+                exit_reason=np.asarray(exit_reason or fault),
+                ground_verified=np.asarray(ground_verified),
+                pause_events=np.asarray(pause_events),
+                reacquire_events=np.asarray(reacquire_events),
+                completed_cycles=np.asarray(completed_cycles),
                 damping_writes=np.asarray(damped_frames),
                 write_failures=np.asarray(getattr(sdk, "write_failures", 0)),
                 task_latched=np.asarray(runtime.is_latched and not runtime.is_safe_standing),
@@ -2506,6 +3322,8 @@ def main(argv=None) -> dict | None:
                 obj_pos_b=np.asarray(logs["obj_pos_b"]),
                 fsm_state=np.asarray(logs["fsm_state"]),
                 safety_mode=np.asarray(logs["safety_mode"]),
+                session_state=np.asarray(logs["session_state"]),
+                contact_intent=np.asarray(logs["contact_intent"], dtype=np.float32),
             )
             p99_ms = float(np.percentile(logs["loop_dt_ms"], 99.0))
             print(

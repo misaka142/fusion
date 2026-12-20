@@ -479,5 +479,34 @@ class EntryTests(unittest.TestCase):
                 loc.launch("imu", Path(td))
 
 
+    def test_readonly_tracker_never_activates_lowcmd(self):
+        from scripts.sim2real import real_test as rt
+        from scripts.sim2real.kinematics_np import G1_29DOF_SDK_JOINT_NAMES
+
+        meta = dict(
+            joint_names=list(G1_29DOF_SDK_JOINT_NAMES),
+            default_joint_pos=[0.0] * 29,
+            action_scale=[0.25] * 29,
+            supports_stand_start=True,
+        )
+        fake_state = (0.0, np.zeros(29), np.zeros(29), np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3))
+        args = rt.parse(["tracker", "--net_if", "eth0", "--steps", "12"])
+        self.assertEqual(args.steps, 12)
+        with tempfile.TemporaryDirectory() as td, patch.object(rt.socket, "if_nametoindex"), \
+                patch.object(app, "build_inference_backends", return_value=(meta, lambda obs: np.zeros((1, 29), dtype=np.float32), None, None)), \
+                patch.object(app, "UnitreeG1LowLevelBridge") as factory, \
+                patch.object(rt.time, "sleep"):
+            bridge = factory.return_value
+            bridge.read_state.return_value = fake_state
+            rep = rt.check_tracker_readonly("mock", steps=12, out=Path(td))
+            self.assertTrue(rep["all_finite"])
+            self.assertEqual(rep["steps"], 12)
+            self.assertTrue((Path(td) / "tracker_readonly.npz").is_file())
+            bridge.connect_lowstate.assert_called_once()
+            bridge.activate_lowcmd.assert_not_called()
+            bridge.send_command.assert_not_called()
+            bridge.stop.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
