@@ -185,7 +185,7 @@ class RealSenseDepthThread:
         fps: int = 30,
         fovy_deg: float = 58.0,
         box_estimator: DepthBoxEstimator | None = None,
-        carton_masks: CartonMasks | None = None,
+        carton_masks: CartonMasks | Path | None = None,
         pickup_xy: np.ndarray | None = None,
         box_spec: dict | None = None,
         startup_frame_timeout_ms: int = 2500,
@@ -293,17 +293,12 @@ class RealSenseDepthThread:
             t0 = time.perf_counter()
             if self.carton_masks is not None and not self._acquired.is_set():
                 det = self._acquire(dep_m, rgb, kin_snap)
+            elif self._focus is not None:
+                det = self.box_estimator.track(dep_m, self.intr, kin_snap, self._focus, prev_pos_snap)
+                if det.valid and det.confidence >= 0.35:
+                    self._focus = det
             else:
                 det = self.box_estimator.detect(dep_m, self.intr, kin_snap, prev_obj_pos_b=prev_pos_snap)
-                if self._focus is not None:
-                    # Keep the original fit when it agrees. Cropping a moving box biases its edges.
-                    center = self._focus.obj_pos_b if prev_pos_snap is None else prev_pos_snap
-                    if not det.valid or np.linalg.norm(det.obj_pos_b - center) > DepthBoxEstimator.MAX_LOCK_STEP_M:
-                        det = self.box_estimator.detect(
-                            dep_m, self.intr, kin_snap, prev_obj_pos_b=prev_pos_snap, locked_box=self._focus,
-                        )
-                    if det.valid and det.confidence >= 0.35:
-                        self._focus = det
             if det is not None:
                 det.capture_sec = capture_sec
             det_ms = (time.perf_counter() - t0) * 1000.0
@@ -463,7 +458,7 @@ class RealSenseDepthThread:
         """Read-only post-acquisition timing with live kinematics, excluding YOLO."""
         start = time.monotonic()
         last = self.read_latest_detection()[0]
-        compute = []
+        compute, fractions, ages = [], [], []
         while len(compute) < frames:
             if self.error or time.monotonic() - start > 6:
                 raise RuntimeError(self.error or "Timed out sampling Gemini tracking")
@@ -479,9 +474,15 @@ class RealSenseDepthThread:
                     raise RuntimeError("Carton lost during read-only tracking test")
                 last = seq
                 compute.append(ms)
+                fractions.append(det.roi_fraction)
+                ages.append((time.monotonic() - det.capture_sec) * 1000.0)
             time.sleep(0.005)
+        elapsed = time.monotonic() - start
         return dict(tracking_p99_ms=float(np.percentile(compute, 99)),
-                    tracking_fps=frames / (time.monotonic() - start))
+                    tracking_median_ms=float(np.median(compute)), tracking_frames=frames,
+                    tracking_fps=frames / elapsed, tracking_age_p99_ms=float(np.percentile(ages, 99)),
+                    roi_hits=sum(value < 1.0 for value in fractions),
+                    mean_search_fraction=float(np.mean(fractions)))
 
     def require_carton(self, kin: OnboardKinematicsState, timeout: float) -> dict:
         _, det, _ = self.read_latest_detection()
@@ -516,41 +517,140 @@ class RealSenseDepthThread:
 
 
 class GeminiDepthThread(RealSenseDepthThread):
-    """Use synchronized snapshots from the sole camera owner. No USB restarts."""
+    """Shared frames stay in the reader. Only poses and detections cross processes."""
+
+    def _consume(self, stream):
+        acquiring = self.carton_masks is not None and not self._acquired.is_set()
+        t0 = time.monotonic()
+        pair = stream.read(color=acquiring)
+        if pair is None:
+            return False
+        self.fetch_ms = (time.monotonic() - t0) * 1e3
+        dep, rgb, captured = pair
+        if not self._raw_depth_frames:
+            k = stream.K / 2
+            self.intr = DepthIntrinsics(424, 240, k[0, 0], k[1, 1], k[0, 2], k[1, 2])
+        self._raw_depth_frames += 1
+        if acquiring and (self._rgb_warmup_done < self.rgb_warmup_frames
+                          or not self._acquisition_enabled.is_set()):
+            self._rgb_warmup_done += 1
+            self.last_capture_sec = captured
+        else:
+            self.process_frame_once(dep, rgb, captured)
+        return True
 
     def start(self):
-        from scripts.sim2real.gemini335 import GeminiStream
+        from scripts.sim2real.gemini335 import GeminiStream, transport
         if (self.width, self.height) != (424, 240):
             raise ValueError("Gemini requires the 424x240 output grid")
-        stream = GeminiStream()
+        mode = transport()
+        print(f"[Gemini] transport={mode}")
+        if self.box_estimator is not None:
+            self._start_detection(mode)
+            return
 
+        # Ground calibration needs the raw map, but no detector or CUDA context.
+        stream = GeminiStream(mode)
         def loop():
             try:
                 while not self._stop_evt.is_set():
-                    acquiring = self.carton_masks is not None and not self._acquired.is_set()
-                    pair = stream.read(color=acquiring)
-                    if pair is None:
-                        self._stop_evt.wait(0.003)
-                        continue
-                    dep, rgb, captured = pair
-                    if not self._raw_depth_frames:
-                        k = stream.K / 2
-                        self.intr = DepthIntrinsics(424, 240, k[0, 0], k[1, 1], k[0, 2], k[1, 2])
-                    self._raw_depth_frames += 1
-                    if acquiring and (self._rgb_warmup_done < self.rgb_warmup_frames
-                                      or not self._acquisition_enabled.is_set()):
-                        self._rgb_warmup_done += 1
-                        with self._lock:
-                            self.last_capture_sec = captured
-                            self._frame_ready.set()
-                        continue
-                    self.process_frame_once(dep, rgb, captured)
+                    if not self._consume(stream):
+                        self._stop_evt.wait(0.002)
             except Exception as exc:
                 self.error = f"gemini_worker({type(exc).__name__}: {exc})"
             finally:
+                stream.close()
                 self._worker_done.set()
 
-        self._start_worker(loop, "gemini335_box_perception")
+        self._start_worker(loop, "gemini335_ground")
+
+    def _start_detection(self, mode):
+        # Spawn instead of forking DDS/CUDA threads. Never send a GPU model or
+        # block the control loop on IPC. LowState and control stay in this process.
+        import multiprocessing as mp
+        ctx = mp.get_context("spawn")
+        parent, child = ctx.Pipe()
+        config = dict(box_estimator=self.box_estimator, carton_masks=self.carton_masks,
+                      pickup_xy=self.pickup_xy, box_spec=self.box_spec,
+                      rgb_warmup_frames=self.rgb_warmup_frames, acquisition_enabled=False)
+        proc = ctx.Process(target=_gemini_detect, args=(child, mode, config),
+                           name="gemini335_detect", daemon=True)
+        proc.start()
+        child.close()
+        self._process = proc
+        self.ready_wait_timeout_sec = 20.0
+
+        def relay():
+            last_kin, enabled = None, False
+            try:
+                while not self._stop_evt.is_set():
+                    with self._lock:
+                        kin, hint = self._latest_kin, self._latest_prev_pos_b
+                    acquire = self._acquisition_enabled.is_set()
+                    if kin is not last_kin or acquire != enabled:
+                        parent.send((kin, hint, acquire))
+                        last_kin, enabled = kin, acquire
+                    if not parent.poll(0.004):
+                        continue
+                    packet = parent.recv()
+                    if isinstance(packet, str):
+                        raise RuntimeError(packet)
+                    captured, seq, det, ms, locked, fetch_ms = packet
+                    with self._lock:
+                        self.last_capture_sec = captured
+                        self._latest_seq, self._latest_det = seq, det
+                        self._latest_det_ms = ms
+                        self.fetch_ms = fetch_ms
+                        if locked:
+                            self._acquired.set()
+                        self._frame_ready.set()
+            except Exception as exc:
+                if not self._stop_evt.is_set():
+                    self.error = f"gemini_worker({type(exc).__name__}: {exc})"
+            finally:
+                parent.close()
+                self._worker_done.set()
+
+        self._start_worker(relay, "gemini335_results")
+
+    def stop(self):
+        super().stop()
+        proc = getattr(self, "_process", None)
+        if proc is not None:
+            proc.join(timeout=1.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=1.0)
+            self._process = None
+
+
+def _gemini_detect(conn, mode, config):
+    from scripts.sim2real.gemini335 import GeminiStream
+    stream = None
+    try:
+        if isinstance(config["carton_masks"], Path):
+            config["carton_masks"] = CartonMasks(config["carton_masks"])
+        worker = GeminiDepthThread(**config)
+        stream = GeminiStream(mode)
+        while True:
+            while conn.poll():
+                kin, hint, acquire = conn.recv()
+                worker.update_kinematics(kin, hint)
+                if acquire:
+                    worker.enable_acquisition()
+            if not worker._consume(stream):
+                time.sleep(0.002)
+                continue
+            conn.send((worker.last_capture_sec, worker._latest_seq, worker._latest_det,
+                       worker._latest_det_ms, worker._acquired.is_set(), worker.fetch_ms))
+    except (BrokenPipeError, EOFError, ConnectionResetError):
+        pass
+    except Exception as exc:
+        conn.send(f"{type(exc).__name__}: {exc}")
+    finally:
+        if stream is not None:
+            stream.close()
+        conn.close()
 
 
 RealSenseBoxPerceptionThread = RealSenseDepthThread
@@ -1526,7 +1626,9 @@ def main(argv=None) -> dict | None:
     pickup_xy = None if args.pickup_xy is None else np.asarray(args.pickup_xy)
     if pickup_xy is not None and not np.isfinite(pickup_xy).all():
         raise ValueError("Nonfinite pickup center")
-    masks = CartonMasks(_resolve_repo_path(args.yoloe)) if args.yoloe else None
+    masks = _resolve_repo_path(args.yoloe) if args.yoloe else None
+    if masks is not None and not gemini:
+        masks = CartonMasks(masks)
     box_dims = tuple(float(v) for v in box_cfg.get("dimensions_xyz_m", [0.34, 0.30, 0.28]))
     kin_engine = G1NumpyKinematics(box_center_from_palm_mid=box_cfg.get(
         "box_center_from_palm_mid_m", [0.1054, 0.0, 0.0962]))

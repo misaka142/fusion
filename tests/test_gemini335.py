@@ -1,6 +1,8 @@
 """Synthetic rectified Gemini RGB-D packets, no connection to PC2."""
 from __future__ import annotations
 
+import os
+import tempfile
 import base64
 from pathlib import Path
 import sys
@@ -30,7 +32,7 @@ class GeminiTests(unittest.TestCase):
                          ego_view_jpg_b64=encoded(np.full((480, 848, 3), [10, 20, 30], np.uint8)))
 
     def test_pair_units_grid_and_duplicates(self):
-        stream = g.GeminiStream()
+        stream = g.GeminiStream("http")
         dep, rgb, _ = stream.decode(self.data, time.monotonic())
         self.assertEqual(dep.shape, (240, 424))
         self.assertAlmostEqual(float(dep[0, 0]), 1.25)
@@ -46,13 +48,13 @@ class GeminiTests(unittest.TestCase):
                         dict(ego_depth_png_b64=encoded(np.zeros((480, 848), np.uint16))),
                         dict(ego_depth_png_b64=encoded(np.ones((480, 848), np.uint8)))]:
             with self.assertRaises(ValueError):
-                g.GeminiStream().decode(dict(self.data, **changes), time.monotonic())
+                g.GeminiStream("http").decode(dict(self.data, **changes), time.monotonic())
         with self.assertRaises(RuntimeError):
-            g.GeminiStream().decode(self.data, time.monotonic() - 0.5)
+            g.GeminiStream("http").decode(self.data, time.monotonic() - 0.5)
 
     def test_worker_intrinsics(self):
         health = dict(cameras=dict(head_rgb_ready=True, head_depth_ready=True, ages_sec={"head_depth": .01}))
-        with patch.object(g, "_get", side_effect=lambda p: health if p == "/health" else self.data):
+        with patch.object(g, "transport", return_value="http"), patch.object(g, "_get", side_effect=lambda p: health if p == "/health" else self.data):
             cam = app.GeminiDepthThread()
             try:
                 cam.start()
@@ -60,6 +62,53 @@ class GeminiTests(unittest.TestCase):
                 self.assertEqual(cam.read_latest()[0], 1)
             finally:
                 cam.stop()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux shared memory")
+    def test_shm_pairs_locking_and_stale_guard(self):
+        from scripts.sim2real.gemini_shm import Mailbox
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "camera"
+            pub = Mailbox(path, writer=True)
+            sub = g.GeminiStream("shm", path)
+            try:
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertIsNone(sub.read())
+                depth = np.full((480,848), 1250, np.uint16)
+                depth[::2, 2] = 650
+                bgr = np.full((480,848,3), [10, 20, 30], np.uint8)
+                bgr[0, 2] = [4, 5, 6]
+                K = np.asarray(self.data["head_K"])
+                def publish(seq, age=0):
+                    return pub.publish(seq, (1000*seq, 1000*seq+1), time.monotonic()-age, K, depth, bgr)
+                self.assertTrue(publish(1))
+                with patch.object(g, "_get", side_effect=AssertionError("HTTP not allowed")):
+                    dep, rgb, stamp = sub.read()
+                    self.assertAlmostEqual(float(dep[0, 1]), 0.65)
+                    self.assertEqual(rgb[0, 1].tolist(), [6, 5, 4])
+                    self.assertIsNone(sub.read())
+                self.assertTrue(sub.box._try_lock(False))
+                try:
+                    self.assertFalse(publish(2))
+                finally:
+                    sub.box.lock.flock(sub.box.file, sub.box.lock.LOCK_UN)
+                depth.fill(2000)
+                self.assertTrue(publish(3))
+                self.assertIsNone(sub.read(color=False)[1])
+                self.assertAlmostEqual(float(dep[0, 1]), 0.65)
+                self.assertTrue(publish(4, age=1.0))
+                with self.assertRaisesRegex(RuntimeError, "Stale"):
+                    sub.read()
+            finally:
+                sub.close()
+                pub.close()
+            self.assertFalse(path.exists())
+
+    def test_auto_does_not_change_transport_mid_session(self):
+        with patch.dict(os.environ, FUSION_GEMINI_TRANSPORT="http"):
+            stream = g.GeminiStream()
+            os.environ["FUSION_GEMINI_TRANSPORT"] = "shm"
+            self.assertEqual(stream.mode, "http")
+            self.assertIsNone(stream.box)
 
     def test_visual_motion_requires_matching_check(self):
         from scripts.sim2real import real_test as rt

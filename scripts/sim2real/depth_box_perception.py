@@ -29,6 +29,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
+from . import depth_native
 from .kinematics_np import (
     LIVOX_MID360_EXT_T_IMU,
     OnboardKinematicsState,
@@ -91,6 +92,12 @@ def deproject_depth_to_optical_points(
     b = max(0, int(border_crop_px))
     s = max(1, int(stride))
     sub = depth_m[b : H - b : s, b : W - b : s]
+    if height_band is not None:
+        up, low, high = height_band
+        points = depth_native.project(sub, (intr.fx, intr.fy, intr.cx-b, intr.cy-b, s,
+                                            min_depth_m, max_depth_m, *up, low-1e-6, high+1e-6))
+        if points is not None:
+            return points
     valid = np.isfinite(sub) & (sub >= min_depth_m) & (sub <= max_depth_m)
     if not np.any(valid):
         return np.zeros((0, 3), dtype=np.float64)
@@ -262,6 +269,7 @@ class BoxDetectionResult:
     R_g_torso_at_capture: np.ndarray | None = None
     capture_sec: float | None = None
     side_rest_center_z_m: float | None = None
+    roi_fraction: float = 1.0  # Fraction of pixels on an accepted local search, 1 for full-frame.
 
 
 def _cluster_2d_points(xy: np.ndarray, radius_m: float = 0.045, min_pts: int = 25) -> list[np.ndarray]:
@@ -296,6 +304,9 @@ def _neighbor_distances_sq(points: np.ndarray) -> np.ndarray:
 def _radius_labels(points: np.ndarray) -> np.ndarray:
     """Exact 55 mm components, in first-point order, for raster-ordered depth samples."""
     radius = 0.055
+    native = depth_native.label(points, radius)
+    if native is not None:
+        return native
     max_breaks = 384  # bound the adjacency matrices used for chains
 
     def find_breaks(p):
@@ -380,6 +391,12 @@ class DepthBoxEstimator:
         self.lz = float(box_dims_xyz[2])
         self.T_torso_opt = build_d435_optical_to_torso() if T_torso_from_opt is None else np.asarray(T_torso_from_opt, dtype=np.float64)
         self.stride = int(stride)
+        # Allow rotation, a full accepted one-frame motion and a cluster-radius halo.
+        pad = self.MAX_LOCK_STEP_M + 0.055
+        xy = math.hypot(self.lx, self.ly) / 2 + pad
+        z = self.lz / 2 + pad
+        self._roi_offsets = np.array([(i, j, k) for i in (-xy, xy) for j in (-xy, xy)
+                                      for k in (-z, z)], dtype=np.float64)
         self.arm_filter_radius_sq = float(arm_filter_radius_m) ** 2
         self.work_x_range = (float(work_x_range[0]), float(work_x_range[1]))
         self.work_y_limit = float(work_y_limit)
@@ -533,6 +550,42 @@ class DepthBoxEstimator:
         conf = max(0.0, min(0.92, 1.0 - 4.0 * best_loss))
         return best_center, best_yaw, conf
 
+    def _tracking_window(self, intr, kin, center):
+        """Project the gravity-aligned search volume; retain full-frame pixel phase."""
+        rot, origin = self.T_torso_opt[:3, :3], self.T_torso_opt[:3, 3]
+        corners = (self._roi_offsets @ kin.R_g_torso + (center - origin)) @ rot
+        if not np.isfinite(corners).all() or corners[:, 2].min() <= 0.01:
+            return None
+        uv = corners[:, :2] / corners[:, 2:3]
+        uv *= (intr.fx, intr.fy)
+        uv += (intr.cx, intr.cy)
+        # detect() crops three border pixels. Round the origin down to an exact
+        # stride multiple and extend both edges so this crop loses no ROI samples.
+        stride = max(1, self.stride)
+        lo = np.maximum(0, np.floor((uv.min(0)-4)/stride)*stride)
+        hi = np.minimum((intr.width, intr.height), np.ceil(uv.max(0)+5))
+        if (hi <= lo).any() or np.prod(hi-lo) >= 0.9*intr.width*intr.height:
+            return None
+        return int(lo[0]), int(lo[1]), int(hi[0]), int(hi[1])
+
+    def track(self, depth_m, intr, kin, focus, prev_obj_pos_b=None):
+        """Only after semantic confirmation. Never accept an unconstrained recovery."""
+        center = focus.obj_pos_b if prev_obj_pos_b is None else prev_obj_pos_b
+        roi = self._tracking_window(intr, kin, center)
+        if roi is not None:
+            x0, y0, x1, y1 = roi
+            local = DepthIntrinsics(x1-x0, y1-y0, intr.fx, intr.fy, intr.cx-x0, intr.cy-y0)
+            det = self.detect(depth_m[y0:y1, x0:x1], local, kin, prev_obj_pos_b=prev_obj_pos_b)
+            if (det.valid and det.confidence >= 0.35
+                    and np.linalg.norm(det.obj_pos_b-center) <= self.MAX_LOCK_STEP_M):
+                det.roi_fraction = (x1 - x0) * (y1 - y0) / depth_m.size
+                return det
+        # Original search for out-of-view, clipped, ambiguous or lost targets.
+        det = self.detect(depth_m, intr, kin, prev_obj_pos_b=prev_obj_pos_b)
+        if det.valid and np.linalg.norm(det.obj_pos_b-center) <= self.MAX_LOCK_STEP_M:
+            return det
+        return self.detect(depth_m, intr, kin, prev_obj_pos_b=prev_obj_pos_b, locked_box=focus)
+
     def detect(
         self,
         depth_m: np.ndarray,
@@ -651,13 +704,13 @@ class DepthBoxEstimator:
             fit_xy = box_3d[:, :2]
             z_center_gt = max(kin.z_floor_in_g_torso + 0.5 * self.lz, z_top_95 - 0.5 * self.lz)
 
-        center_xy_gt, yaw_gt, conf = self._fit_known_box_xy(fit_xy, ref_origin_xy, is_top_face=is_top)
         if prev_gt is None:
             # Startup requires positive evidence for a full grounded box.
             spans = sorted(cv2.minAreaRect(fit_xy.astype(np.float32))[1])
             if (not is_top or abs(z_center_gt - kin.z_floor_in_g_torso - 0.5 * self.lz) > 0.045
                     or max(abs(a - b) for a, b in zip(spans, sorted((self.lx, self.ly)))) > 0.065):
                 return empty
+        center_xy_gt, yaw_gt, conf = self._fit_known_box_xy(fit_xy, ref_origin_xy, is_top_face=is_top)
         center_gt = np.array([center_xy_gt[0], center_xy_gt[1], z_center_gt], dtype=np.float64)
         if locked_box is not None and np.linalg.norm(center_gt - focus_gt) > self.MAX_LOCK_STEP_M:
             return empty

@@ -34,6 +34,8 @@ def check(out):
         raise SystemExit("Check the board version. This deployment targets TensorRT 8.5.x")
     if (ROOT / "SHA256SUMS").is_file():
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=ROOT, check=True)
+    from . import depth_native
+    depth_native.build()
     for test in ("test_gemini335", "test_onboard_faults", "test_yoloe_pickup", "test_real_entry", "test_depth_equivalence"):
         print("Offline tests:", test)
         subprocess.run([sys.executable, "-B", str(ROOT / "tests" / (test + ".py"))],

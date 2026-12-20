@@ -5,12 +5,43 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import sys
+import time
 import unittest
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.sim2real import deploy_g1_onboard as app
+
+
+def _single_mask(rgb):
+    return [rgb[:, :, 0] > 0]
+
+
+def _synthetic_gemini_worker(conn, mode, config):
+    """Run the actual spawn/relay path without importing DDS or opening a camera."""
+    from scripts.sim2real import gemini335
+    v, u = np.indices((240, 424))
+    dep = ((abs(u - 255) <= 42) & (abs(v - 120) <= 37)).astype(np.float32)
+    rgb = np.repeat(dep[:, :, None].astype(np.uint8), 3, axis=2)
+
+    class Stream:
+        K = np.array([[500, 0, 424], [0, 500, 240], [0, 0, 1]])
+        depth_only = 0
+
+        def read(self, color):
+            time.sleep(.02)
+            if not color:
+                self.depth_only += 1
+                if self.depth_only > 5:
+                    raise RuntimeError("test stream stopped")
+            return dep, rgb if color else None, time.monotonic()
+
+        def close(self):
+            pass
+
+    with patch.object(gemini335, "GeminiStream", return_value=Stream()):
+        app._gemini_detect(conn, mode, config)
 
 
 class PickupTests(unittest.TestCase):
@@ -60,6 +91,55 @@ class PickupTests(unittest.TestCase):
         cam.update_kinematics(self.kin, tracked.obj_pos_b)
         self.assertFalse(cam.process_frame_once(self.near.astype(np.float32)).valid)
         self.assertEqual(self.model.call_count, 3)
+
+    def test_roi_only_after_lock_and_reject_foreign_target(self):
+        cam = self.camera(np.array([.92, 0.]))
+        with patch.object(self.est, "track", wraps=self.est.track) as track:
+            for _ in range(3):
+                first = cam.process_frame_once(self.dep, self.rgb)
+            track.assert_not_called()
+            with patch.object(self.est, "detect", wraps=self.est.detect) as detect:
+                current = cam.process_frame_once(self.dep)
+                self.assertTrue(current.valid)
+                np.testing.assert_allclose(first.obj_pos_b, current.obj_pos_b, atol=.01)
+                self.assertLess(detect.call_args_list[0][0][0].size, self.dep.size)
+            self.assertFalse(cam.process_frame_once(self.near.astype(np.float32)).valid)
+            self.assertTrue(cam.process_frame_once(self.dep).valid)
+            self.assertEqual(self.model.call_count, 3)
+
+    def test_roi_projection_preserves_sampling_on_moving_box(self):
+        cam = self.camera(np.array([.92, 0.]))
+        focus = self.est.detect(self.far.astype(np.float32), cam.intr, self.kin)
+        self.assertTrue(focus.valid)
+        for dx in (-18, -8, 0, 15, 25):
+            dep = np.roll(self.far, dx, axis=1).astype(np.float32)
+            ref = self.est.detect(dep, cam.intr, self.kin, prev_obj_pos_b=focus.obj_pos_b)
+            roi = self.est.track(dep, cam.intr, self.kin, focus, focus.obj_pos_b)
+            self.assertTrue(ref.valid and roi.valid)
+            self.assertLess(roi.roi_fraction, 1.0)
+            self.assertEqual(ref.roi_fraction, 1.0)
+            np.testing.assert_allclose(roi.obj_pos_b, ref.obj_pos_b, atol=1e-6)
+            self.assertEqual(roi.num_cluster_points, ref.num_cluster_points)
+
+    def test_gemini_process_gates_acquisition_and_propagates_failure(self):
+        cam = app.GeminiDepthThread(box_estimator=self.est, carton_masks=_single_mask,
+                                    acquisition_enabled=False, rgb_warmup_frames=1)
+        cam.update_kinematics(self.kin)
+        try:
+            with patch.object(app, "_gemini_detect", _synthetic_gemini_worker):
+                cam.start()
+            proc = cam._process
+            self.assertFalse(cam._acquired.wait(.12))
+            cam.enable_acquisition()
+            self.assertTrue(cam._acquired.wait(3), cam.error)
+            self.assertTrue(cam._worker_done.wait(3))
+            self.assertIn("test stream stopped", app.camera_fault(cam, time.monotonic(), .4))
+            _, det, _ = cam.read_latest_detection()
+            self.assertTrue(det.valid)
+            self.assertLess(det.roi_fraction, 1.0)
+        finally:
+            cam.stop()
+        self.assertFalse(proc.is_alive())
 
     def test_alternating_instances_reset_confirmation(self):
         cam = self.camera()

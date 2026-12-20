@@ -90,6 +90,7 @@ def build_bundle(out_dir: Path, bundle_name: str = "fusion-g1-runner") -> dict[s
             "docs/G1_YOLOE_PICKUP.md",
             "docs/G1_TEST_REPORT_AND_SIM2REAL_ISSUES.md",
             "run_real.sh",
+            "scripts/sim2real/depth_native.cpp",
             "sim2real/configs/g1edu_u2_v6_onboard.yaml",
             "sim2real/env/requirements_orin_py38.txt",
             "sim2real/env/setup_orin_env.sh",

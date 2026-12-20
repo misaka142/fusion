@@ -65,6 +65,19 @@ class DepthGeometry(unittest.TestCase):
                 labels = depth._radius_labels(pts)
                 self.assertEqual(labels[0] == labels[1], expected_same)
 
+    def test_depth_projection_matches_numpy_for_strided_roi(self):
+        from unittest.mock import patch
+        rng = np.random.default_rng(99)
+        image = rng.uniform(.2, 2.5, (480, 848)).astype(np.float32)
+        image[:8] = np.nan
+        intr = depth.DepthIntrinsics(424, 240, 229.91, 230.05, 212.9, 119.96)
+        for view in (image[::2, ::2], image[1::2, 1::2], image[3:243, 35:459]):
+            args = dict(height_band=(np.array([.01, -.8, -.6]), -1.18, -.78))
+            with patch.object(depth.depth_native, "library", return_value=None):
+                expected = depth.deproject_depth_to_optical_points(view, intr, **args)
+            actual = depth.deproject_depth_to_optical_points(view, intr, **args)
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-13)
+
     def test_preflight_rejects_fast_missing_or_nonfinite_detections(self):
         from scripts.sim2real import orin_check
         self.assertFalse(orin_check.valid_depth_sample(None))

@@ -187,6 +187,10 @@ def fingerprint():
              *(EXPORT / name for name in GENERATOR_TRT_ENGINES)]
     if YOLO_ENGINE.is_file():
         files.append(YOLO_ENGINE)
+    from . import depth_native
+    files.append(depth_native.SOURCE)
+    if depth_native.LIB.is_file():
+        files.append(depth_native.LIB)
     for calib in (LOCAL_CALIB, LOCAL_CALIB.with_name("gemini335_calib.yaml")):
         if calib.is_file():
             files.append(calib)
@@ -204,8 +208,14 @@ def gemini_selected():
 
 
 def vision_config_id():
+    from .gemini335 import transport
     from . import deploy_g1_onboard as app
     h = hashlib.sha256(app.DEFAULT_CONFIG_YAML.read_bytes())
+    from . import depth_native
+    h.update(transport().encode())
+    h.update(depth_native.SOURCE.read_bytes())
+    if depth_native.LIB.is_file():
+        h.update(depth_native.LIB.read_bytes())
     calib = LOCAL_CALIB.with_name("gemini335_calib.yaml")
     if calib.is_file():
         h.update(calib.read_bytes())
