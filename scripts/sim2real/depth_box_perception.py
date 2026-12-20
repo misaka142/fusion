@@ -450,6 +450,8 @@ class DepthBoxEstimator:
         cam_xy_gt: np.ndarray,
         *,
         is_top_face: bool,
+        bottom_clipped: bool = False,
+        prior_yaw_gt: float | None = None,
     ) -> tuple[np.ndarray, float, float]:
         """Fit known `(lx, ly)` rectangle in gravity-aligned XY plane, compensating partial/frustum occlusion.
 
@@ -461,7 +463,7 @@ class DepthBoxEstimator:
         w_min = min(float(w_r), float(h_r))
 
         # Fast path: complete top rectangle cleanly visible!
-        if is_top_face and (0.27 <= w_max <= 0.40) and (0.23 <= w_min <= 0.36):
+        if is_top_face and (not bottom_clipped) and (0.27 <= w_max <= 0.40) and (0.23 <= w_min <= 0.36):
             th_base = math.radians(float(angle_deg))
             # OpenCV `minAreaRect`: `w_r` corresponds to axis `[cos(th), sin(th)]`, `h_r` to `[-sin(th), cos(th)]`
             yaw = th_base if w_r >= h_r else (th_base + 0.5 * math.pi)
@@ -486,8 +488,19 @@ class DepthBoxEstimator:
         U = np.outer(cos_t, xy[:, 0]) + np.outer(sin_t, xy[:, 1])   # (K, N)
         V = np.outer(-sin_t, xy[:, 0]) + np.outer(cos_t, xy[:, 1])  # (K, N)
 
-        u_lo, u_hi = np.percentile(U, [3., 97.], axis=1)
-        v_lo, v_hi = np.percentile(V, [3., 97.], axis=1)
+        use_far_edge = is_top_face and bottom_clipped
+        if use_far_edge:
+            u_lo, u_hi = np.percentile(U, [2., 98.], axis=1)
+            v_lo, v_hi = np.percentile(V, [2., 98.], axis=1)
+            ray = np.mean(xy, axis=0) - cam_xy_gt
+            ray /= max(float(np.linalg.norm(ray)), 1e-6)
+            u_fwd = np.abs(cos_t * ray[0] + sin_t * ray[1])
+            v_fwd = np.abs(-sin_t * ray[0] + cos_t * ray[1])
+            w_lat_u = np.maximum(0.0, 1.0 - 2.0 * u_fwd)
+            w_lat_v = np.maximum(0.0, 1.0 - 2.0 * v_fwd)
+        else:
+            u_lo, u_hi = np.percentile(U, [3., 97.], axis=1)
+            v_lo, v_hi = np.percentile(V, [3., 97.], axis=1)
         span_u = u_hi - u_lo
         span_v = v_hi - v_lo
 
@@ -506,14 +519,17 @@ class DepthBoxEstimator:
             # Penalize spans exceeding physical box dimensions + 5cm margin
             over_pen = np.maximum(0.0, span_u - (Lu + 0.045)) + np.maximum(0.0, span_v - (Lv + 0.045))
 
-            # Anchor each axis either by midpoint (if full span >= 85% visible) or from camera-facing edge inward
-            full_u = span_u >= 0.86 * Lu
-            uc_from_near = np.where(u_cam <= u_mid, u_lo + 0.5 * Lu, u_hi - 0.5 * Lu)
-            uc = np.where(full_u, u_mid, uc_from_near)
-
-            full_v = span_v >= 0.86 * Lv
-            vc_from_near = np.where(v_cam <= v_mid, v_lo + 0.5 * Lv, v_hi - 0.5 * Lv)
-            vc = np.where(full_v, v_mid, vc_from_near)
+            # A clipped top loses its camera-facing edge at the image boundary.
+            if use_far_edge:
+                uc_from_edge = np.where(u_cam <= u_mid, u_hi - 0.5 * Lu, u_lo + 0.5 * Lu)
+                vc_from_edge = np.where(v_cam <= v_mid, v_hi - 0.5 * Lv, v_lo + 0.5 * Lv)
+                uc = np.where((span_u >= 0.94 * Lu) | (u_fwd <= 0.25), u_mid, uc_from_edge)
+                vc = np.where((span_v >= 0.94 * Lv) | (v_fwd <= 0.25), v_mid, vc_from_edge)
+            else:
+                uc_from_edge = np.where(u_cam <= u_mid, u_lo + 0.5 * Lu, u_hi - 0.5 * Lu)
+                vc_from_edge = np.where(v_cam <= v_mid, v_lo + 0.5 * Lv, v_hi - 0.5 * Lv)
+                uc = np.where(span_u >= 0.86 * Lu, u_mid, uc_from_edge)
+                vc = np.where(span_v >= 0.86 * Lv, v_mid, vc_from_edge)
 
             if is_top_face:
                 # Top-face points lie INSIDE rectangle `|U - uc| <= Lu/2, |V - vc| <= Lv/2` with sharp boundary fit
@@ -522,6 +538,13 @@ class DepthBoxEstimator:
                 loss = np.mean(out_u + out_v, axis=1) + 0.20 * (span_u + span_v) * 0.0 + 2.0 * over_pen
                 # Prefer tight bounding area among valid orientations
                 loss = loss + 0.15 * (np.maximum(span_u, Lu) * np.maximum(span_v, Lv))
+                if use_far_edge:
+                    # The visible lateral width distinguishes the two axis assignments.
+                    loss += 0.25 * (w_lat_u * np.abs(span_u - Lu) + w_lat_v * np.abs(span_v - Lv))
+                    if prior_yaw_gt is not None:
+                        loss += 0.06 * (1.0 - np.cos(2.0 * ((thetas + yaw_offset) - prior_yaw_gt)))
+                    else:
+                        loss += 0.05 * (span_u + span_v)
             else:
                 # Side-face points lie ON the perimeter `max(|U-uc|-Lu/2, |V-vc|-Lv/2) == 0`
                 du = np.abs(np.abs(U - uc[:, None]) - 0.5 * Lu)
@@ -571,20 +594,27 @@ class DepthBoxEstimator:
     def track(self, depth_m, intr, kin, focus, prev_obj_pos_b=None):
         """Only after semantic confirmation. Never accept an unconstrained recovery."""
         center = focus.obj_pos_b if prev_obj_pos_b is None else prev_obj_pos_b
+        R_gt_f = kin.R_g_torso @ quat_to_rotmat_np(focus.obj_quat_b)
+        prior_yaw = math.atan2(float(R_gt_f[1, 0]), float(R_gt_f[0, 0]))
         roi = self._tracking_window(intr, kin, center)
         if roi is not None:
             x0, y0, x1, y1 = roi
             local = DepthIntrinsics(x1-x0, y1-y0, intr.fx, intr.fy, intr.cx-x0, intr.cy-y0)
-            det = self.detect(depth_m[y0:y1, x0:x1], local, kin, prev_obj_pos_b=prev_obj_pos_b)
+            det = self.detect(
+                depth_m[y0:y1, x0:x1], local, kin, prev_obj_pos_b=prev_obj_pos_b,
+                full_bottom_margin_px=int(depth_m.shape[0] - y1),
+                prior_yaw_gt=prior_yaw,
+            )
             if (det.valid and det.confidence >= 0.35
                     and np.linalg.norm(det.obj_pos_b-center) <= self.MAX_LOCK_STEP_M):
                 det.roi_fraction = (x1 - x0) * (y1 - y0) / depth_m.size
                 return det
         # Original search for out-of-view, clipped, ambiguous or lost targets.
-        det = self.detect(depth_m, intr, kin, prev_obj_pos_b=prev_obj_pos_b)
+        det = self.detect(depth_m, intr, kin, prev_obj_pos_b=prev_obj_pos_b, prior_yaw_gt=prior_yaw)
         if det.valid and np.linalg.norm(det.obj_pos_b-center) <= self.MAX_LOCK_STEP_M:
             return det
-        return self.detect(depth_m, intr, kin, prev_obj_pos_b=prev_obj_pos_b, locked_box=focus)
+        return self.detect(depth_m, intr, kin, prev_obj_pos_b=prev_obj_pos_b,
+                           locked_box=focus, prior_yaw_gt=prior_yaw)
 
     def detect(
         self,
@@ -594,6 +624,8 @@ class DepthBoxEstimator:
         *,
         prev_obj_pos_b: np.ndarray | None = None,
         locked_box: BoxDetectionResult | None = None,
+        full_bottom_margin_px: int = 0,
+        prior_yaw_gt: float | None = None,
     ) -> BoxDetectionResult:
         """Estimate `(obj_pos_b, obj_quat_b, obj_ori_6d)` directly in `torso_link` from a single depth frame."""
         empty = BoxDetectionResult(
@@ -710,7 +742,22 @@ class DepthBoxEstimator:
             if (not is_top or abs(z_center_gt - kin.z_floor_in_g_torso - 0.5 * self.lz) > 0.045
                     or max(abs(a - b) for a, b in zip(spans, sorted((self.lx, self.ly)))) > 0.065):
                 return empty
-        center_xy_gt, yaw_gt, conf = self._fit_known_box_xy(fit_xy, ref_origin_xy, is_top_face=is_top)
+        bottom_clipped = False
+        if is_top and prev_gt is not None:
+            pts_t = top_slice @ kin.R_g_torso
+            pts_opt = (pts_t - trans) @ rot
+            vs_px = pts_opt[:, 1] / np.maximum(pts_opt[:, 2], 1e-6) * intr.fy + intr.cy
+            v_full_bottom = (intr.height - 1) + max(0, int(full_bottom_margin_px))
+            s = max(1, self.stride)
+            # Allow for the three-pixel projection border and sampling phase.
+            bottom_clipped = bool(
+                float(np.max(vs_px)) >= v_full_bottom - (3 + s + 2)
+                and float(np.min(vs_px)) > (3 + s + 4)
+            )
+        center_xy_gt, yaw_gt, conf = self._fit_known_box_xy(
+            fit_xy, ref_origin_xy, is_top_face=is_top, bottom_clipped=bottom_clipped,
+            prior_yaw_gt=prior_yaw_gt,
+        )
         center_gt = np.array([center_xy_gt[0], center_xy_gt[1], z_center_gt], dtype=np.float64)
         if locked_box is not None and np.linalg.norm(center_gt - focus_gt) > self.MAX_LOCK_STEP_M:
             return empty

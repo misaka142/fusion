@@ -14,7 +14,7 @@ import numpy as np
 
 from . import deploy_g1_onboard as app
 from .generator_numpy_runtime import GENERATOR_TRT_ENGINES
-from .real_test import ROOT, EXPORT, resolve_yolo_model
+from .real_test import ROOT, EXPORT, YOLO, YOLO_ENGINE, resolve_yolo_model
 
 
 def check(out):
@@ -43,6 +43,8 @@ def check(out):
     if not (EXPORT / "sim_depth.npz").is_file():
         raise SystemExit("Use the deployment bundle with sim_depth.npz in the export directory")
     engines = [EXPORT / name for name in GENERATOR_TRT_ENGINES]
+    if YOLO.is_file():
+        engines.append(YOLO_ENGINE)
     if not all(e.is_file() and e.stat().st_size for e in engines):
         subprocess.run(["bash", str(EXPORT / "build_trt85_engines.sh")], check=True)
     if not all(e.is_file() and e.stat().st_size for e in engines):

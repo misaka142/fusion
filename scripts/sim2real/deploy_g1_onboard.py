@@ -855,6 +855,7 @@ class UnitreeG1LowLevelBridge:
 
         self._lock = threading.Lock()
         self._tx_hw_lock = threading.Lock()
+        self._ingest_lock = threading.Lock()  # Lock order: TX hardware -> ingest -> state.
         self._q_sdk = (
             np.zeros(29, dtype=np.float64)
             if default_q_sdk is None
@@ -951,93 +952,94 @@ class UnitreeG1LowLevelBridge:
                     self._damping_latched = True
 
     def _ingest_latest_msg(self) -> bool:
-        """Validate latest staged `LowState_` at 50Hz: CRC32, monotonic `tick`, `mode_machine`, `mode_pr`, `motorstate`."""
-        from scripts.sim2real.kinematics_np import quat_normalize_np
+        """Serialize validation of the latest staged LowState across control and TX."""
+        with self._ingest_lock:
+            from scripts.sim2real.kinematics_np import quat_normalize_np
 
-        with self._lock:
-            msg = self._latest_raw_msg
-            rx_now = self._latest_raw_rx_sec
-            seq = self._raw_rx_seq
-            if msg is None or seq == self._ingested_rx_seq:
-                return False
-
-        # 1. CRC32 integrity verification on the consumed sample (avoids 1kHz Python pack overhead / GIL contention).
-        if self._lowstate_crc_fn is not None and hasattr(msg, "crc"):
-            try:
-                calc_crc = int(self._lowstate_crc_fn(msg)) & 0xFFFFFFFF
-                msg_crc = int(msg.crc) & 0xFFFFFFFF
-                crc_ok = calc_crc == msg_crc
-            except Exception:
-                crc_ok = False
-            if not crc_ok:
-                with self._lock:
-                    self._ingested_rx_seq = seq
-                    self.crc_error_count += 1
-                    self._consec_crc_errors += 1
-                    if self._consec_crc_errors >= self._max_consec_crc_errors:
-                        self.fault_reason = self.fault_reason or "lowstate_crc_error"
-                        self._damping_latched = True
-                return False
             with self._lock:
-                self._consec_crc_errors = 0
-
-        # 2. Strictly advancing 1ms `tick` freshness guard (rejects replayed/frozen PC1 frames).
-        tick_val: int | None = None
-        if hasattr(msg, "tick"):
-            try:
-                tick_val = int(msg.tick) & 0xFFFFFFFF
-            except (TypeError, ValueError, OverflowError):
-                self._latch_fault("invalid_lowstate_tick")
-                with self._lock:
-                    self._ingested_rx_seq = seq
-                return False
-            with self._lock:
-                prev_tick = self._last_rx_tick
-            if prev_tick is not None:
-                delta = (tick_val - prev_tick) & 0xFFFFFFFF
-                if delta == 0 or delta >= 0x80000000:
-                    with self._lock:
-                        self._ingested_rx_seq = seq
-                        self.stale_tick_count += 1
+                msg = self._latest_raw_msg
+                rx_now = self._latest_raw_rx_sec
+                seq = self._raw_rx_seq
+                if msg is None or seq == self._ingested_rx_seq:
                     return False
 
-        # 3. Extract and validate 29 joints, IMU, hardware mode metadata, and per-motor fault flags.
-        try:
-            q = np.array([msg.motor_state[i].q for i in range(29)], dtype=np.float64)
-            qd = np.array([msg.motor_state[i].dq for i in range(29)], dtype=np.float64)
-            motor_states = [int(msg.motor_state[i].motorstate) for i in range(29)]
-            raw_quat = np.asarray(msg.imu_state.quaternion, dtype=np.float64)
-            gyro = np.asarray(msg.imu_state.gyroscope, dtype=np.float64).copy()
-            mode_m = int(msg.mode_machine)
-            mode_pr = int(msg.mode_pr)
-            validate_lowstate(q, qd, raw_quat, gyro)
-            validate_lowstate_meta(
-                mode_m,
-                mode_pr,
-                motor_states,
-                expected_mode_machine=self.expected_mode_machine,
-                expected_mode_pr=self.expected_mode_pr,
-            )
-        except (IndexError, TypeError, AttributeError, ValueError, OverflowError) as exc:
-            detail = str(exc).strip()
-            self._latch_fault(detail or "invalid_lowstate")
-            with self._lock:
-                self._ingested_rx_seq = seq
-            return False  # Keep the last finite sample for damping.
+            # 1. CRC32 integrity verification on the consumed sample (avoids 1kHz Python pack overhead / GIL contention).
+            if self._lowstate_crc_fn is not None and hasattr(msg, "crc"):
+                try:
+                    calc_crc = int(self._lowstate_crc_fn(msg)) & 0xFFFFFFFF
+                    msg_crc = int(msg.crc) & 0xFFFFFFFF
+                    crc_ok = calc_crc == msg_crc
+                except Exception:
+                    crc_ok = False
+                if not crc_ok:
+                    with self._lock:
+                        self._ingested_rx_seq = seq
+                        self.crc_error_count += 1
+                        self._consec_crc_errors += 1
+                        if self._consec_crc_errors >= self._max_consec_crc_errors:
+                            self.fault_reason = self.fault_reason or "lowstate_crc_error"
+                            self._damping_latched = True
+                    return False
+                with self._lock:
+                    self._consec_crc_errors = 0
 
-        valid, keys = decode_wireless_remote_keys(getattr(msg, "wireless_remote", None))
-        quat = quat_normalize_np(raw_quat)
-        with self._lock:
-            self._validated_keys = keys if valid else None
-            self._q_sdk = q
-            self._qd_sdk = qd
-            self._quat_wxyz = quat
-            self._gyro = gyro
-            self._mode_machine = mode_m
-            self._last_rx_tick = tick_val
-            self._last_rx_sec = rx_now
-            self._ingested_rx_seq = seq
-        return True
+            # 2. Strictly advancing 1ms `tick` freshness guard (rejects replayed/frozen PC1 frames).
+            tick_val: int | None = None
+            if hasattr(msg, "tick"):
+                try:
+                    tick_val = int(msg.tick) & 0xFFFFFFFF
+                except (TypeError, ValueError, OverflowError):
+                    self._latch_fault("invalid_lowstate_tick")
+                    with self._lock:
+                        self._ingested_rx_seq = seq
+                    return False
+                with self._lock:
+                    prev_tick = self._last_rx_tick
+                if prev_tick is not None:
+                    delta = (tick_val - prev_tick) & 0xFFFFFFFF
+                    if delta == 0 or delta >= 0x80000000:
+                        with self._lock:
+                            self._ingested_rx_seq = seq
+                            self.stale_tick_count += 1
+                        return False
+
+            # 3. Extract and validate 29 joints, IMU, hardware mode metadata, and per-motor fault flags.
+            try:
+                q = np.array([msg.motor_state[i].q for i in range(29)], dtype=np.float64)
+                qd = np.array([msg.motor_state[i].dq for i in range(29)], dtype=np.float64)
+                motor_states = [int(msg.motor_state[i].motorstate) for i in range(29)]
+                raw_quat = np.asarray(msg.imu_state.quaternion, dtype=np.float64)
+                gyro = np.asarray(msg.imu_state.gyroscope, dtype=np.float64).copy()
+                mode_m = int(msg.mode_machine)
+                mode_pr = int(msg.mode_pr)
+                validate_lowstate(q, qd, raw_quat, gyro)
+                validate_lowstate_meta(
+                    mode_m,
+                    mode_pr,
+                    motor_states,
+                    expected_mode_machine=self.expected_mode_machine,
+                    expected_mode_pr=self.expected_mode_pr,
+                )
+            except (IndexError, TypeError, AttributeError, ValueError, OverflowError) as exc:
+                detail = str(exc).strip()
+                self._latch_fault(detail or "invalid_lowstate")
+                with self._lock:
+                    self._ingested_rx_seq = seq
+                return False  # Keep the last finite sample for damping.
+
+            valid, keys = decode_wireless_remote_keys(getattr(msg, "wireless_remote", None))
+            quat = quat_normalize_np(raw_quat)
+            with self._lock:
+                self._validated_keys = keys if valid else None
+                self._q_sdk = q
+                self._qd_sdk = qd
+                self._quat_wxyz = quat
+                self._gyro = gyro
+                self._mode_machine = mode_m
+                self._last_rx_tick = tick_val
+                self._last_rx_sec = rx_now
+                self._ingested_rx_seq = seq
+            return True
 
     def connect_lowstate(self) -> None:
         """Subscribe to `rt/lowstate` without touching `MotionSwitcher` or publishing `rt/lowcmd`."""
@@ -1184,6 +1186,15 @@ class UnitreeG1LowLevelBridge:
 
     def _write_lowcmd_once(self) -> None:
         with self._tx_hw_lock:
+            if not self.dry_run:
+                with self._lock:
+                    need_refresh = (
+                        self._cmd_armed and not self._damping_latched
+                        and self._raw_rx_seq != self._ingested_rx_seq
+                        and time.monotonic() - self._last_rx_sec > 0.5 * self.lowstate_timeout_sec
+                    )
+                if need_refresh:
+                    self._ingest_latest_msg()
             with self._lock:
                 if not self._cmd_armed:
                     return

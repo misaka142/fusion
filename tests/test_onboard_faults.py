@@ -5,7 +5,8 @@ from __future__ import annotations
 import sys
 import unittest
 import tempfile
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Barrier, Event
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -214,6 +215,80 @@ class ControlFaults(unittest.TestCase):
             wireless_remote=wr,
             crc=crc,
         )
+
+    def _armed_bridge(self):
+        b = app.UnitreeG1LowLevelBridge(dry_run=False)
+        b._sdk_cmd = SimpleNamespace(motor_cmd=[SimpleNamespace() for _ in range(29)])
+        b._sdk_pub = Mock()
+        b._sdk_pub.Write.return_value = True
+        b._crc_fn = lambda _: 0
+        b._lowstate_crc_fn = Mock(return_value=12345)
+        remote = [0x55, 0x51] + [0] * 38
+        b._on_raw_lowstate(self._make_fake_lowstate(remote=remote), now=1.0)
+        self.assertTrue(b._ingest_latest_msg())
+        with patch.object(app.time, "monotonic", return_value=1.0):
+            b.send_command(Q, Q + 40, Q + 2)
+        self.assertTrue((b.last_tx_kp_sdk > 0).all())
+        return b, remote
+
+    def test_tx_refreshes_validated_state_during_control_stall(self):
+        b, remote = self._armed_bridge()
+        for ms in range(1, 31):
+            b._on_raw_lowstate(self._make_fake_lowstate(tick=100 + ms, remote=remote),
+                               now=1.0 + ms / 1000)
+        with patch.object(app.time, "monotonic", return_value=1.030):
+            b._write_lowcmd_once()
+        self.assertEqual(b._lowstate_crc_fn.call_count, 2)
+        self.assertEqual(b._last_rx_tick, 130)
+        self.assertEqual(b._last_rx_sec, 1.030)
+        for now in (1.045, 1.051):
+            with patch.object(app.time, "monotonic", return_value=now):
+                b._write_lowcmd_once()
+            if now < 1.050:
+                self.assertFalse(b.fault_reason)
+                self.assertTrue((b.last_tx_kp_sdk > 0).all())
+        self.assertEqual(b.fault_reason, "command_watchdog")
+        self.assertFalse(b.last_tx_kp_sdk.any())
+
+    def test_tx_expires_on_silence_or_replayed_tick(self):
+        for replay in (False, True):
+            with self.subTest(replay=replay):
+                b, remote = self._armed_bridge()
+                for now in (1.030, 1.041):
+                    if replay:
+                        b._on_raw_lowstate(self._make_fake_lowstate(remote=remote), now=now)
+                    with patch.object(app.time, "monotonic", return_value=now):
+                        b._write_lowcmd_once()
+                self.assertEqual(b._last_rx_sec, 1.0)
+                self.assertEqual(b.stale_tick_count, 2 if replay else 0)
+                self.assertEqual(b.fault_reason, "lowstate_expired")
+                self.assertTrue(b._damping_latched)
+                self.assertFalse(b.last_tx_kp_sdk.any())
+                self.assertTrue((b.last_tx_kd_sdk > 0).all())
+
+    def test_concurrent_ingest_validates_each_sequence_once(self):
+        b = app.UnitreeG1LowLevelBridge(dry_run=False)
+        b._on_raw_lowstate(self._make_fake_lowstate(), now=1.0)
+        start = Barrier(2)
+        duplicate = Event()
+
+        def crc(msg):
+            # Give a competing reader time to enter CRC if ingestion is unlocked.
+            if b._lowstate_crc_fn.call_count > 1:
+                duplicate.set()
+            duplicate.wait(0.05)
+            return msg.crc
+
+        def consume():
+            start.wait(timeout=2)
+            return b._ingest_latest_msg()
+
+        b._lowstate_crc_fn = Mock(side_effect=crc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(consume) for _ in range(2)]
+            self.assertEqual(sum(f.result(timeout=2) for f in results), 1)
+        self.assertEqual(b._lowstate_crc_fn.call_count, 1)
+        self.assertEqual(b.stale_tick_count, 0)
 
     def test_lowstate_crc_error_rejects_and_latches_after_three_consecutive(self):
         b = app.UnitreeG1LowLevelBridge(dry_run=False, max_consecutive_crc_errors=3)

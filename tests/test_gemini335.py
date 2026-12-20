@@ -22,6 +22,31 @@ def encoded(image):
     return base64.b64encode(cv2.imencode(".png", image)[1]).decode()
 
 
+def clipped_top(pitch, x, yaw):
+    kin = SimpleNamespace(R_g_torso=np.eye(3), z_floor_in_g_torso=-0.77,
+                          arm_sphere_centers_torso=np.empty((0, 3)))
+    intr = app.DepthIntrinsics(424, 240, 230, 230, 213, 120)
+    pose = app.build_gemini_optical_to_torso(np.radians([0, pitch - 35, 0]))
+    est = app.DepthBoxEstimator(T_torso_from_opt=pose)
+    center = np.array([x, 0., kin.z_floor_in_g_torso + est.lz / 2])
+    # Intersect optical rays with the grounded carton's top plane.
+    v, u = np.mgrid[:intr.height, :intr.width]
+    rays = np.stack(((u-intr.cx)/intr.fx, (v-intr.cy)/intr.fy, np.ones_like(u)), axis=2)
+    rays = rays @ pose[:3, :3].T
+    depth = (center[2] + est.lz / 2 - pose[2, 3]) / rays[:, :, 2]
+    dx, dy = (pose[:2, 3] + depth[:, :, None] * rays[:, :, :2] - center[:2]).transpose(2, 0, 1)
+    c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+    inside = (abs(c*dx + s*dy) <= est.lx/2) & (abs(c*dy - s*dx) <= est.ly/2)
+    return est, np.where(inside, depth, 0.).astype(np.float32), intr, kin, center
+
+
+def yaw_error_deg(det, yaw):
+    # The synthetic torso is level and the box is equivalent after a half turn.
+    w, _, _, z = det.obj_quat_b
+    estimated = np.degrees(2 * np.arctan2(z, w))
+    return abs((estimated - yaw + 90) % 180 - 90)
+
+
 class GeminiTests(unittest.TestCase):
     def setUp(self):
         self.data = dict(ok=True, head_source="gemini335", head_depth_unit="mm",
@@ -121,6 +146,46 @@ class GeminiTests(unittest.TestCase):
             rt.verify_vision_pass(path, [0.8, 0])
             with self.assertRaises(SystemExit):
                 rt.verify_vision_pass(path, [0.5, 0])
+
+    def test_clipped_top_tracks_from_far_edge(self):
+        for pitch in (35, 39.7):
+            for x in (0.43, 0.48, 0.55):
+                for yaw in (-30, 0, 25):
+                    with self.subTest(pitch=pitch, x=x, yaw=yaw):
+                        est, depth, intr, kin, center = clipped_top(pitch, x, yaw)
+                        self.assertTrue(depth[-1].any())
+                        prev = center + np.array([0.01, 0., 0.])
+                        self.assertEqual(est._tracking_window(intr, kin, prev)[3], intr.height)
+                        half = np.radians(yaw + 3) / 2
+                        focus = SimpleNamespace(obj_pos_b=prev, obj_quat_b=np.array(
+                            [np.cos(half), 0., 0., np.sin(half)]))
+                        tracked = est.track(depth, intr, kin, focus, prev_obj_pos_b=prev)
+                        self.assertTrue(tracked.valid)
+                        self.assertLess(np.linalg.norm(tracked.obj_pos_b - center), 0.025)
+                        self.assertLess(yaw_error_deg(tracked, yaw), 10)
+                        self.assertLess(np.linalg.norm(tracked.obj_pos_b - prev), est.MAX_LOCK_STEP_M)
+                        self.assertLess(tracked.roi_fraction, 1.0)
+
+    def test_clipped_top_without_yaw_prior_keeps_axes(self):
+        for pitch in (35, 39.7):
+            with self.subTest(pitch=pitch):
+                est, depth, intr, kin, center = clipped_top(pitch, 0.48, 0)
+                det = est.detect(depth, intr, kin, prev_obj_pos_b=center)
+                self.assertTrue(det.valid)
+                self.assertLess(np.linalg.norm(det.obj_pos_b - center), 0.015)
+                self.assertLess(yaw_error_deg(det, 0), 5)
+
+    def test_roi_edge_above_full_bottom_keeps_near_anchor(self):
+        est, depth, intr, kin, center = clipped_top(35, 0.48, 0)
+        with patch.object(est, "_fit_known_box_xy", wraps=est._fit_known_box_xy) as fit:
+            det = est.detect(depth, intr, kin, prev_obj_pos_b=center, full_bottom_margin_px=30)
+            self.assertTrue(det.valid)
+            self.assertFalse(fit.call_args.kwargs["bottom_clipped"])
+
+    def test_clipped_top_rejected_at_startup(self):
+        for pitch in (35, 39.7):
+            est, depth, intr, kin, _ = clipped_top(pitch, 0.48, 0)
+            self.assertFalse(est.detect(depth, intr, kin, prev_obj_pos_b=None).valid)
 
     def test_gemini_ground(self):
         kin = SimpleNamespace(R_g_torso=np.eye(3), z_floor_in_g_torso=-0.8)
