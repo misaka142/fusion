@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 import subprocess
 import tarfile
+import time
 
 FUSION_ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,6 +36,7 @@ BUNDLE_TESTS = (
     "tests/test_onboard_faults.py",
     "tests/test_real_entry.py",
     "tests/test_yoloe_pickup.py",
+    "tests/test_session_workflow.py",
 )
 
 
@@ -101,7 +103,9 @@ def build_bundle(out_dir: Path, bundle_name: str = "fusion-g1-runner") -> dict[s
     )
 
     entries: dict[str, bytes] = {}
-    entries["REVISION.txt"] = f"{branch}\n{rev}\n".encode("utf-8")
+    built_ts = int(time.time())
+    built_iso = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(built_ts))
+    entries["REVISION.txt"] = f"{branch}\n{rev}\nbuilt_at: {built_iso}\n".encode("utf-8")
     entries["scripts/__init__.py"] = b""
     for rel in rel_paths:
         src = FUSION_ROOT / rel
@@ -119,6 +123,7 @@ def build_bundle(out_dir: Path, bundle_name: str = "fusion-g1-runner") -> dict[s
             payload = entries[rel]
             info = tarfile.TarInfo(name=f"{bundle_name}/{rel}")
             info.size = len(payload)
+            info.mtime = built_ts
             info.mode = 0o755 if rel.endswith(".sh") else 0o644
             info.uid = 0
             info.gid = 0
