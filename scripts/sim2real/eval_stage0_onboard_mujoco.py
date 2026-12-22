@@ -167,6 +167,8 @@ class OnboardHomologousMuJoCoHarness:
         self.def_q_sdk = self.def_q_pol[self.pol_to_sdk]
         self.kp_sdk = trk_b.stiffness.detach().cpu().numpy().astype(np.float64)[self.pol_to_sdk]
         self.kd_sdk = trk_b.damping.detach().cpu().numpy().astype(np.float64)[self.pol_to_sdk]
+        self.arm_gain_scale = float(rt_yaml.get("arm_gain_scale", 1.0))
+        self.standup_kd_scale = float(rt_yaml.get("standup_kd_scale", 1.0))
         self.eff_sdk = trk_b.effort_limit.detach().cpu().numpy().astype(np.float64)[self.pol_to_sdk]
         lo_sdk = act_params.soft_lower.numpy().astype(np.float64)[self.pol_to_sdk]
         hi_sdk = act_params.soft_upper.numpy().astype(np.float64)[self.pol_to_sdk]
@@ -198,7 +200,9 @@ class OnboardHomologousMuJoCoHarness:
         )
         self.palm_box_offset = palm_off
         self.box_rest_z = float(box_cfg.get("rest_center_z_m", 0.14))
+        self.grasp_x_offset_m = float(box_cfg.get("grasp_x_offset_m", 0.0))
         box_dims = tuple(float(v) for v in box_cfg.get("dimensions_xyz_m", [0.34, 0.30, 0.28]))
+        fk_span_pair = fsm_cfg.get("fk_palm_span_range_m", [0.21, 0.42])
 
         self.kin_engine = G1NumpyKinematics(box_center_from_palm_mid=palm_off)
         T_torso_opt = build_d435_optical_to_torso()
@@ -206,6 +210,7 @@ class OnboardHomologousMuJoCoHarness:
         self.fusion_fsm = BoxPoseFusionFSM(
             box_rest_z_m=self.box_rest_z,
             fk_entry_dist_m=float(fsm_cfg.get("fk_entry_dist_m", 0.36)),
+            fk_palm_span_range_m=(float(fk_span_pair[0]), float(fk_span_pair[1])),
             fk_entry_contact_thresh=float(fsm_cfg.get("fk_entry_contact_thresh", 0.50)),
             fk_exit_contact_thresh=float(fsm_cfg.get("fk_exit_contact_thresh", 0.25)),
             reacquire_vision_frames=int(fsm_cfg.get("reacquire_vision_frames", 3)),
@@ -427,6 +432,10 @@ class OnboardHomologousMuJoCoHarness:
         settled_xy_err = float("nan")
         aborted_at_active_step = -1
         stoop_pelvis_z_at_abort = 999.0
+        cur_grasp_bias_m = 0.0
+        cur_arm_scale = 1.0
+        cur_standup_kd = 1.0
+        post_place_rising = False
 
         for loop_idx in range(total_loop_budget):
             sim_now = float(loop_idx) * self.control_dt
@@ -579,6 +588,8 @@ class OnboardHomologousMuJoCoHarness:
                 t_pos_b, t_quat_b = self.lio_mapper.project_world_target_to_torso(
                     T_W_torso, target_pos_arr, target_quat_arr
                 )
+                cur_grasp_bias_m = self.grasp_x_offset_m if fused.state == "VISION_TRACK" else 0.0
+                fwd_bias_b = cur_grasp_bias_m * kin_st.R_g_torso[0]
                 box_pos_w_est = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
                 goal_dist_est = float(np.linalg.norm(box_pos_w_est[:2] - target_pos_arr[:2]))
                 rt_obs = RuntimeObservation(
@@ -586,7 +597,7 @@ class OnboardHomologousMuJoCoHarness:
                     project_gravity=proj_grav,
                     q_pol=q_sdk[self.sdk_to_pol],
                     qd_pol=qd_sdk[self.sdk_to_pol],
-                    tracker_obj_pos_b=fused.tracker_obj_pos_b,
+                    tracker_obj_pos_b=fused.tracker_obj_pos_b + fwd_bias_b,
                     tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
                     gen_obj_pos_b=fused.gen_obj_pos_b,
                     gen_obj_quat_b=fused.gen_obj_quat_b,
@@ -617,12 +628,38 @@ class OnboardHomologousMuJoCoHarness:
                 )
                 box_pos_w_est = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
                 goal_dist_est = float(np.linalg.norm(box_pos_w_est[:2] - target_pos_arr[:2]))
+                if (
+                    (not post_place_rising)
+                    and (not self.runtime.is_latched)
+                    and self.runtime.has_lifted_box
+                    and (self.runtime.max_obj_z > self.box_rest_z + 0.15)
+                    and (fused.est_obj_z_above_floor_m < self.box_rest_z + 0.04)
+                    and (float(self.runtime.current_cmd_36_pol[35]) < 0.25)
+                    and (goal_dist_est < self.rt_cfg.settle_latch_xy_thresh)
+                ):
+                    post_place_rising = True
+                want_bias_m = (
+                    self.grasp_x_offset_m
+                    if (
+                        self.grasp_x_offset_m != 0.0
+                        and fused.state == "VISION_TRACK"
+                        and (not post_place_rising)
+                        and (not self.runtime.is_latched)
+                        and (not self.runtime.is_safe_standing)
+                    )
+                    else 0.0
+                )
+                delta_b = want_bias_m - cur_grasp_bias_m
+                cur_grasp_bias_m = (
+                    want_bias_m if abs(delta_b) <= 0.015 else cur_grasp_bias_m + (0.015 if delta_b > 0.0 else -0.015)
+                )
+                fwd_bias_b = cur_grasp_bias_m * kin_st.R_g_torso[0]
                 rt_obs = RuntimeObservation(
                     base_ang_vel=gyro_p,
                     project_gravity=proj_grav,
                     q_pol=q_sdk[self.sdk_to_pol],
                     qd_pol=qd_sdk[self.sdk_to_pol],
-                    tracker_obj_pos_b=fused.tracker_obj_pos_b,
+                    tracker_obj_pos_b=fused.tracker_obj_pos_b + fwd_bias_b,
                     tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
                     gen_obj_pos_b=fused.gen_obj_pos_b,
                     gen_obj_quat_b=fused.gen_obj_quat_b,
@@ -663,19 +700,58 @@ class OnboardHomologousMuJoCoHarness:
                 safety_fault_reason = safe_cmd.fault_reason
                 break
 
-            self._step_mujoco_500hz(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
+            want_arm_s = (
+                self.arm_gain_scale
+                if (
+                    runtime_active
+                    and (not post_place_rising)
+                    and (not self.runtime.is_latched)
+                    and (not self.runtime.is_safe_standing)
+                )
+                else 1.0
+            )
+            delta_s = want_arm_s - cur_arm_scale
+            cur_arm_scale = (
+                want_arm_s if abs(delta_s) <= 0.03 else cur_arm_scale + (0.03 if delta_s > 0.0 else -0.03)
+            )
+            want_kd_s = (
+                self.standup_kd_scale
+                if (
+                    runtime_active
+                    and (
+                        (post_place_rising and kin_st.pelvis_height_above_floor_m >= 0.54)
+                        or (self.runtime.is_latched and not self.runtime.is_safe_standing)
+                    )
+                )
+                else 1.0
+            )
+            delta_k = want_kd_s - cur_standup_kd
+            cur_standup_kd = (
+                want_kd_s if abs(delta_k) <= 0.03 else cur_standup_kd + (0.03 if delta_k > 0.0 else -0.03)
+            )
+            kp_tx = safe_cmd.kp_cmd_sdk.copy()
+            kd_tx = safe_cmd.kd_cmd_sdk.copy()
+            if safe_cmd.mode == "ACTIVE":
+                if cur_arm_scale != 1.0:
+                    kp_tx[15:29] *= cur_arm_scale
+                    kd_tx[15:29] *= cur_arm_scale
+                if cur_standup_kd != 1.0:
+                    kd_tx[:15] *= cur_standup_kd
+
+            self._step_mujoco_500hz(safe_cmd.q_cmd_sdk, kp_tx, kd_tx)
 
             # 7. Post-physics state & `PolicyRuntime.advance_after_step`
             q_next, qd_next, quat_p_next, gyro_next = self._read_lowstate_from_mujoco()
             proj_grav_next = quat_to_rotmat_np(quat_p_next).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
             kin_next = self.kin_engine.compute_state(q_next, project_gravity_pelvis=proj_grav_next)
+            fwd_bias_next_b = cur_grasp_bias_m * kin_next.R_g_torso[0]
 
             next_obs = RuntimeObservation(
                 base_ang_vel=gyro_next,
                 project_gravity=proj_grav_next,
                 q_pol=q_next[self.sdk_to_pol],
                 qd_pol=qd_next[self.sdk_to_pol],
-                tracker_obj_pos_b=fused.tracker_obj_pos_b,
+                tracker_obj_pos_b=fused.tracker_obj_pos_b + fwd_bias_next_b,
                 tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
                 gen_obj_pos_b=fused.gen_obj_pos_b,
                 gen_obj_quat_b=fused.gen_obj_quat_b,

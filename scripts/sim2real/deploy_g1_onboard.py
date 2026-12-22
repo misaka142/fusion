@@ -2081,13 +2081,40 @@ def main(argv=None) -> dict | None:
     def_q_sdk = def_q_pol[pol_to_sdk]
     kp_sdk = np.asarray(meta["kp"], dtype=np.float64)[pol_to_sdk]
     kd_sdk = np.asarray(meta["kd"], dtype=np.float64)[pol_to_sdk]
+    arm_gain_scale = float(rt_yaml.get("arm_gain_scale", 1.0))
+    standup_kd_scale = float(rt_yaml.get("standup_kd_scale", 1.0))
     lo_sdk = np.asarray(meta["soft_lower"], dtype=np.float64)[pol_to_sdk]
     hi_sdk = np.asarray(meta["soft_upper"], dtype=np.float64)[pol_to_sdk]
 
     box_rest_z = float(box_cfg.get("rest_center_z_m", 0.14))
+    grasp_x_offset_m = float(box_cfg.get("grasp_x_offset_m", 0.0))
+    fk_span_pair = fsm_cfg.get("fk_palm_span_range_m", [0.21, 0.42])
+
+    def _step_grasp_bias_m(cur_m: float, active_vision: bool) -> float:
+        want_m = grasp_x_offset_m if (grasp_x_offset_m != 0.0 and active_vision) else 0.0
+        delta = want_m - cur_m
+        if abs(delta) <= 0.015:
+            return want_m
+        return cur_m + (0.015 if delta > 0.0 else -0.015)
+
+    def _step_arm_scale(cur_s: float, active_carry: bool) -> float:
+        want_s = arm_gain_scale if active_carry else 1.0
+        delta = want_s - cur_s
+        if abs(delta) <= 0.03:
+            return want_s
+        return cur_s + (0.03 if delta > 0.0 else -0.03)
+
+    def _step_standup_kd(cur_k: float, active_damp: bool) -> float:
+        want_k = standup_kd_scale if active_damp else 1.0
+        delta = want_k - cur_k
+        if abs(delta) <= 0.03:
+            return want_k
+        return cur_k + (0.03 if delta > 0.0 else -0.03)
+
     fusion_fsm = BoxPoseFusionFSM(
         box_rest_z_m=box_rest_z,
         fk_entry_dist_m=float(fsm_cfg.get("fk_entry_dist_m", 0.36)),
+        fk_palm_span_range_m=(float(fk_span_pair[0]), float(fk_span_pair[1])),
         fk_entry_contact_thresh=float(fsm_cfg.get("fk_entry_contact_thresh", 0.50)),
         fk_exit_contact_thresh=float(fsm_cfg.get("fk_exit_contact_thresh", 0.25)),
         reacquire_vision_frames=int(fsm_cfg.get("reacquire_vision_frames", 3)),
@@ -2432,7 +2459,12 @@ def main(argv=None) -> dict | None:
             box_settle_ticks = 0
             last_near_warn_sec = -math.inf
             preplan_mode = ""
-            last_active_box_b: np.ndarray | None = None
+            last_active_box_w: np.ndarray | None = None
+            box_shift_streak = 0
+            cur_grasp_bias_m = 0.0
+            cur_arm_scale = 1.0
+            cur_standup_kd = 1.0
+            post_place_rising = False
 
             if not aborted_in_pre_ground:
                 print(
@@ -2670,12 +2702,13 @@ def main(argv=None) -> dict | None:
                     def _make_fused_obs(f_out) -> RuntimeObservation:
                         tp_b, tq_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
                         bp_w = T_W_torso[:3, :3] @ f_out.tracker_obj_pos_b + T_W_torso[:3, 3]
+                        fwd_bias_b = cur_grasp_bias_m * kin_st.R_g_torso[0]
                         return RuntimeObservation(
                             base_ang_vel=gyro_p,
                             project_gravity=proj_grav,
                             q_pol=q_sdk[sdk_to_pol],
                             qd_pol=qd_sdk[sdk_to_pol],
-                            tracker_obj_pos_b=f_out.tracker_obj_pos_b,
+                            tracker_obj_pos_b=f_out.tracker_obj_pos_b + fwd_bias_b,
                             tracker_obj_ori_6d=f_out.tracker_obj_ori_6d,
                             gen_obj_pos_b=f_out.gen_obj_pos_b,
                             gen_obj_quat_b=f_out.gen_obj_quat_b,
@@ -2694,6 +2727,7 @@ def main(argv=None) -> dict | None:
                     step_pos_log = np.zeros(3, dtype=np.float32)
 
                     if session_state == "GROUND_VERIFY":
+                        cur_grasp_bias_m = _step_grasp_bias_m(cur_grasp_bias_m, False)
                         step_obs = _make_stand_obs()
                         lio_ok = args.dry_run or (t_tick - last_lio_rx_sec < lio_watchdog_timeout_sec)
                         if not ground_ok and cam_thread is not None:
@@ -2770,6 +2804,7 @@ def main(argv=None) -> dict | None:
                                     T_W_torso=T_W_torso,
                                     settled=False,
                                 )
+                                cur_grasp_bias_m = grasp_x_offset_m if fused.state == "VISION_TRACK" else 0.0
                                 step_obs = _make_fused_obs(fused)
                                 step_pos_log = fused.tracker_obj_pos_b.astype(np.float32)
                                 res = planner.poll(step_idx, runtime.act_buf_len) if planner is not None else None
@@ -2777,7 +2812,11 @@ def main(argv=None) -> dict | None:
                                     runtime.activate_autonomous_from_stand(step_obs, precomputed_init_plan_bfs=res[1])
                                     first_block_ready = True
                                     preplan_mode = ""
-                                    last_active_box_b = fused.tracker_obj_pos_b.copy()
+                                    last_active_box_w = (
+                                        T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+                                    ).copy()
+                                    box_shift_streak = 0
+                                    post_place_rising = False
                                     session_state = "CARRY_ACTIVE"
                                     step_fsm_label = fused.state
                                     step_override = None
@@ -2796,6 +2835,7 @@ def main(argv=None) -> dict | None:
                                     if not runtime.is_paused:
                                         runtime.step_count = 0
                             else:
+                                cur_grasp_bias_m = _step_grasp_bias_m(cur_grasp_bias_m, False)
                                 step_obs = _make_stand_obs()
                                 if last_det is not None and last_det.valid:
                                     step_pos_log = last_det.obj_pos_b.astype(np.float32)
@@ -2849,6 +2889,7 @@ def main(argv=None) -> dict | None:
                                                 T_W_torso=T_W_torso,
                                                 settled=False,
                                             )
+                                            cur_grasp_bias_m = grasp_x_offset_m if fused_init.state == "VISION_TRACK" else 0.0
                                             init_obs = _make_fused_obs(fused_init)
                                             seed_cmd = runtime.build_stand_cmd_bfs(init_obs.q_pol)
                                             if runtime._resolve_init_cmd_mode() != "zero_stand":
@@ -2874,6 +2915,24 @@ def main(argv=None) -> dict | None:
                             contact_intent=float(runtime.current_cmd_36_pol[35]),
                             T_W_torso=T_W_torso,
                             settled=runtime.is_latched and not runtime.is_safe_standing,
+                        )
+                        if (
+                            (not post_place_rising)
+                            and (not runtime.is_latched)
+                            and runtime.has_lifted_box
+                            and (runtime.max_obj_z > box_rest_z + 0.15)
+                            and (fused.est_obj_z_above_floor_m < box_rest_z + 0.04)
+                            and (float(runtime.current_cmd_36_pol[35]) < 0.25)
+                        ):
+                            _bpw_rel = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+                            if float(np.linalg.norm(_bpw_rel[:2] - target_pos_w[:2])) < rt_cfg.settle_latch_xy_thresh:
+                                post_place_rising = True
+                        cur_grasp_bias_m = _step_grasp_bias_m(
+                            cur_grasp_bias_m,
+                            fused.state == "VISION_TRACK"
+                            and (not post_place_rising)
+                            and (not runtime.is_latched)
+                            and (not runtime.is_safe_standing),
                         )
                         step_obs = _make_fused_obs(fused)
                         step_pos_log = fused.tracker_obj_pos_b.astype(np.float32)
@@ -2908,21 +2967,40 @@ def main(argv=None) -> dict | None:
                             settle_anchor_gt = None
                             box_settle_ticks = 0
                             preplan_mode = ""
-                            last_active_box_b = None
+                            last_active_box_w = None
+                            box_shift_streak = 0
                             session_state = "SEARCH_AND_STAND"
                             step_fsm_label = session_state
                             print("[VISION REACQUIRE] 箱子移出视野，平滑退回原地双脚稳站并重启 YOLOE 搜箱...")
                             if previous_action is not None:
                                 runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=None, planner=None)
                         else:
+                            det_box_w = (
+                                T_W_torso[:3, :3] @ last_det.obj_pos_b + T_W_torso[:3, 3]
+                                if (last_det is not None and last_det.valid)
+                                else None
+                            )
+                            grasp_closing = float(runtime.current_cmd_36_pol[35]) > 0.30
                             if (
                                 (not holding_now)
+                                and (not grasp_closing)
                                 and has_new_cam
-                                and last_det is not None
-                                and last_det.valid
-                                and last_active_box_b is not None
-                                and float(np.linalg.norm(last_det.obj_pos_b - last_active_box_b)) > 0.15
+                                and det_box_w is not None
+                                and last_active_box_w is not None
                             ):
+                                shift_xy = float(np.linalg.norm(det_box_w[:2] - last_active_box_w[:2]))
+                                if shift_xy > 0.20:
+                                    box_shift_streak += 1
+                                else:
+                                    box_shift_streak = 0
+                                    if shift_xy <= 0.05:
+                                        last_active_box_w[:2] = 0.95 * last_active_box_w[:2] + 0.05 * det_box_w[:2]
+                                        last_active_box_w[2] = det_box_w[2]
+                            elif holding_now or grasp_closing:
+                                box_shift_streak = 0
+
+                            if box_shift_streak >= 3 and last_det is not None and last_det.valid:
+                                box_shift_streak = 0
                                 reacquire_events += 1
                                 ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
                                 fusion_fsm.reset(
@@ -2952,10 +3030,12 @@ def main(argv=None) -> dict | None:
                                 if planner is not None:
                                     planner.cancel()
                                 runtime.gen_plan_step = runtime.step_count - runtime.gen_interval
-                                last_active_box_b = fused.tracker_obj_pos_b.copy()
-                                print("[VISION REACQUIRE] 检测到箱子移动至新位置，已实时重锚目标并重新规划！")
-                            elif not holding_now and last_det is not None and last_det.valid:
-                                last_active_box_b = fused.tracker_obj_pos_b.copy()
+                                last_active_box_w = (
+                                    T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+                                ).copy()
+                                print("[VISION REACQUIRE] 检测到箱子在世界系移动 >20cm，已实时重锚目标并重新规划！")
+                            elif (not holding_now) and det_box_w is not None and last_active_box_w is None:
+                                last_active_box_w = det_box_w.copy()
 
                             lio_lost = (not args.dry_run) and (t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec)
                             if lio_lost:
@@ -2992,6 +3072,7 @@ def main(argv=None) -> dict | None:
                                     )
 
                     elif session_state == "PAUSED_STAND":
+                        cur_grasp_bias_m = _step_grasp_bias_m(cur_grasp_bias_m, False)
                         holding_pause = bool(runtime.is_paused and runtime.pause_holding_box)
                         if cam_thread is not None:
                             cam_thread.set_reacquire_blocked(holding_pause)
@@ -3039,6 +3120,8 @@ def main(argv=None) -> dict | None:
                                 preplan_mode = ""
                                 settle_anchor_gt = None
                                 box_settle_ticks = 0
+                                last_active_box_w = None
+                                box_shift_streak = 0
                                 if cam_thread is not None:
                                     cam_thread.request_reacquire()
                                 session_state = "SEARCH_AND_STAND"
@@ -3048,6 +3131,7 @@ def main(argv=None) -> dict | None:
                             runtime.advance_after_step(step_obs, previous_action, override_next_cmd_bfs=step_override, planner=None)
 
                     else:  # SAFE_STAND
+                        cur_grasp_bias_m = _step_grasp_bias_m(cur_grasp_bias_m, False)
                         if cam_thread is not None:
                             cam_thread.set_reacquire_blocked(False)
                         step_obs = _make_stand_obs()
@@ -3058,6 +3142,8 @@ def main(argv=None) -> dict | None:
                             preplan_mode = ""
                             settle_anchor_gt = None
                             box_settle_ticks = 0
+                            last_active_box_w = None
+                            box_shift_streak = 0
                             runtime.is_latched = False
                             runtime.is_safe_standing = False
                             runtime.is_paused = False
@@ -3082,7 +3168,30 @@ def main(argv=None) -> dict | None:
                         q_policy_target_sdk=q_target_sdk,
                         allow_ground_checks=True,
                     )
-                    sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
+                    active_carry_arm = (
+                        (
+                            session_state == "CARRY_ACTIVE"
+                            and (not post_place_rising)
+                            and (not runtime.is_latched)
+                            and (not runtime.is_safe_standing)
+                        )
+                        or (session_state == "PAUSED_STAND" and runtime.is_paused and runtime.pause_holding_box)
+                    )
+                    active_standup_damp = (
+                        (session_state == "CARRY_ACTIVE" and post_place_rising and kin_st.pelvis_height_above_floor_m >= 0.54)
+                        or (session_state == "SAFE_STAND" and runtime.is_latched and not runtime.is_safe_standing)
+                    )
+                    cur_arm_scale = _step_arm_scale(cur_arm_scale, active_carry_arm)
+                    cur_standup_kd = _step_standup_kd(cur_standup_kd, active_standup_damp)
+                    kp_tx = safe_cmd.kp_cmd_sdk.copy()
+                    kd_tx = safe_cmd.kd_cmd_sdk.copy()
+                    if safe_cmd.mode == "ACTIVE":
+                        if cur_arm_scale != 1.0:
+                            kp_tx[15:29] *= cur_arm_scale
+                            kd_tx[15:29] *= cur_arm_scale
+                        if cur_standup_kd != 1.0:
+                            kd_tx[:15] *= cur_standup_kd
+                    sdk.send_command(safe_cmd.q_cmd_sdk, kp_tx, kd_tx)
                     logs["t"].append(float(t_tick))
                     logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))
                     logs["q_sdk"].append(q_sdk.astype(np.float32))
@@ -3151,12 +3260,35 @@ def main(argv=None) -> dict | None:
                 )
                 t_pos_b, t_quat_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
                 box_pos_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+                if (
+                    enable_gen
+                    and runtime_active
+                    and (not post_place_rising)
+                    and (not runtime.is_latched)
+                    and runtime.has_lifted_box
+                    and (runtime.max_obj_z > box_rest_z + 0.15)
+                    and (fused.est_obj_z_above_floor_m < box_rest_z + 0.04)
+                    and (float(runtime.current_cmd_36_pol[35]) < 0.25)
+                    and (float(np.linalg.norm(box_pos_w[:2] - target_pos_w[:2])) < rt_cfg.settle_latch_xy_thresh)
+                ):
+                    post_place_rising = True
+                if not runtime_active:
+                    cur_grasp_bias_m = grasp_x_offset_m if fused.state == "VISION_TRACK" else 0.0
+                else:
+                    cur_grasp_bias_m = _step_grasp_bias_m(
+                        cur_grasp_bias_m,
+                        fused.state == "VISION_TRACK"
+                        and (not post_place_rising)
+                        and (not runtime.is_latched)
+                        and (not runtime.is_safe_standing),
+                    )
+                fwd_bias_b = cur_grasp_bias_m * kin_st.R_g_torso[0]
                 rt_obs = RuntimeObservation(
                     base_ang_vel=gyro_p,
                     project_gravity=proj_grav,
                     q_pol=q_sdk[sdk_to_pol],
                     qd_pol=qd_sdk[sdk_to_pol],
-                    tracker_obj_pos_b=fused.tracker_obj_pos_b,
+                    tracker_obj_pos_b=fused.tracker_obj_pos_b + fwd_bias_b,
                     tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
                     gen_obj_pos_b=fused.gen_obj_pos_b,
                     gen_obj_quat_b=fused.gen_obj_quat_b,
@@ -3233,7 +3365,33 @@ def main(argv=None) -> dict | None:
                     q_policy_target_sdk=q_target_sdk,
                     allow_ground_checks=is_grounded_mode,
                 )
-                sdk.send_command(safe_cmd.q_cmd_sdk, safe_cmd.kp_cmd_sdk, safe_cmd.kd_cmd_sdk)
+                active_carry_arm = (
+                    enable_gen
+                    and runtime_active
+                    and (not post_place_rising)
+                    and (not hold_safe_stand_no_box)
+                    and (not runtime.is_latched)
+                    and (not runtime.is_safe_standing)
+                )
+                active_standup_damp = (
+                    enable_gen
+                    and runtime_active
+                    and (
+                        (post_place_rising and kin_st.pelvis_height_above_floor_m >= 0.54)
+                        or (runtime.is_latched and not runtime.is_safe_standing)
+                    )
+                )
+                cur_arm_scale = _step_arm_scale(cur_arm_scale, active_carry_arm)
+                cur_standup_kd = _step_standup_kd(cur_standup_kd, active_standup_damp)
+                kp_tx = safe_cmd.kp_cmd_sdk.copy()
+                kd_tx = safe_cmd.kd_cmd_sdk.copy()
+                if safe_cmd.mode == "ACTIVE":
+                    if cur_arm_scale != 1.0:
+                        kp_tx[15:29] *= cur_arm_scale
+                        kd_tx[15:29] *= cur_arm_scale
+                    if cur_standup_kd != 1.0:
+                        kd_tx[:15] *= cur_standup_kd
+                sdk.send_command(safe_cmd.q_cmd_sdk, kp_tx, kd_tx)
 
                 logs["t"].append(float(t_tick))
                 logs["loop_dt_ms"].append(float((time.perf_counter() - t_perf) * 1000.0))

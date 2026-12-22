@@ -21,6 +21,7 @@ box_spec:
   nominal_mass_kg: 0.75
   first_test_mass_range_kg: [0.40, 0.75]
   rest_center_z_m: 0.14
+  grasp_x_offset_m: 0.030                                # Tracker-only smooth level forward reach offset (+3.0cm shifts hand contact toward box center without walking too close)
   box_center_from_palm_mid_m: [0.1054, 0.0, 0.0962]    # Stage-0 v6.0 V-cradle calibrated (1.36cm median err vs 8.42cm for legacy [0.112,0,0.020]); re-verify with tape in Phase 4
   safe_initial_workspace:
     x_range_m: [0.35, 1.40]
@@ -64,6 +65,7 @@ sensors:
 fusion_fsm:
   fk_entry_contact_thresh: 0.50
   fk_entry_dist_m: 0.36                                # Aligned with `trainer.py` L1569-1573
+  fk_palm_span_range_m: [0.21, 0.42]                   # Accommodates compliant passive rubber finger compression during real-world bilateral clamp
   fk_exit_contact_thresh: 0.25                         # Immediate exit to `RELEASE_HOLD` ground snapshot
   reacquire_vision_frames: 3
   max_vision_dropout_steps: 20                         # 0.4s -> `TRACKER_SAFE_STAND`
@@ -71,6 +73,8 @@ fusion_fsm:
 
 runtime:
   tracker_hz: 50
+  arm_gain_scale: 1.25                                 # Proportional upper-limb (SDK 15..28) kp/kd scale compensating arm stiction/gravity lag & passive clamp force
+  standup_kd_scale: 1.50                               # Post-place stand-up & latched lower-body/waist (SDK 0..14) kd boost to damp inverted-pendulum wobble
   generator_interval_steps: 20                         # Strict 2.5 Hz
   max_planner_delay_steps: 6                          # Stop using an overdue generator result (relaxed from 4 -> 6 / 120 ms)
   cmd_lag_steps: 5

@@ -285,10 +285,13 @@ class BoxPoseFusionFSM:
             and (palm_vs_vis < self.fk_palm_consistency_m)
         )
         # Vision-first principle: enter `BLIND_FK_LOCK` ONLY when inside `< 0.36m` D435i near-chest blind zone
-        # OR when D435i actually loses clean view (`not vision_valid`) while hands clamp the box!
+        # OR when D435i loses clean 6D view (`not vision_valid` or persistent arm-occluded top-face yaw ambiguity)
+        # while bilateral palms actively clamp the box!
+        yaw_occluded = self._yaw_reject_steps >= self.max_vision_dropout_steps
         near_chest = (
             (cur_dist < self.fk_entry_dist_m)
             or ((not vision_valid) and ((palm_dist < self.fk_entry_dist_m) or valid_clamp_grasp))
+            or (yaw_occluded and valid_clamp_grasp)
         )
 
         prev_state = self.state
@@ -415,8 +418,22 @@ class BoxPoseFusionFSM:
             win_spd = float(np.linalg.norm(p_head - p_tail)) / max(dt_span, 0.10)
             self._est_speed_mps = 0.65 * self._est_speed_mps + 0.35 * min(win_spd, 3.0)
 
+        # When standing back up after placing the box on the floor right in front of the robot's toes,
+        # the 35-deg head camera naturally tilts up past the grounded box; allow up to 3x dropout window
+        # (1.2s) using the static world ground snapshot so smooth stand-up finishes cleanly into latch.
+        post_place_ground_hold = (
+            self._had_contact_intent
+            and (contact_intent < self.fk_exit_contact_thresh)
+            and (est_z_above_floor < self.box_rest_z_m + 0.05)
+        )
+        dropout_limit = (
+            max(self.max_vision_dropout_steps * 3, 60)
+            if post_place_ground_hold
+            else self.max_vision_dropout_steps
+        )
         lost_timeout = self.state != "BLIND_FK_LOCK" and (
-            max(self._vision_dropout_steps, self._yaw_reject_steps) >= self.max_vision_dropout_steps
+            (self._vision_dropout_steps >= dropout_limit)
+            or (self._yaw_reject_steps >= self.max_vision_dropout_steps)
         )
         return FusedBoxPoseOutput(
             state=self.state,

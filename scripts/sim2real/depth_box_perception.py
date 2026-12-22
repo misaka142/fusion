@@ -462,8 +462,16 @@ class DepthBoxEstimator:
         w_max = max(float(w_r), float(h_r))
         w_min = min(float(w_r), float(h_r))
 
-        # Fast path: complete top rectangle cleanly visible!
-        if is_top_face and (not bottom_clipped) and (0.27 <= w_max <= 0.40) and (0.23 <= w_min <= 0.36):
+        # Fast path: complete top rectangle cleanly visible (tight +/-3.5cm tolerance around true box dims
+        # so arm-occluded or border-clipped tops NEVER bypass boundary completion and jump toward robot!)
+        nom_max = max(self.lx, self.ly)
+        nom_min = min(self.lx, self.ly)
+        if (
+            is_top_face
+            and (not bottom_clipped)
+            and (abs(w_max - nom_max) <= 0.035)
+            and (abs(w_min - nom_min) <= 0.035)
+        ):
             th_base = math.radians(float(angle_deg))
             # OpenCV `minAreaRect`: `w_r` corresponds to axis `[cos(th), sin(th)]`, `h_r` to `[-sin(th), cos(th)]`
             yaw = th_base if w_r >= h_r else (th_base + 0.5 * math.pi)
@@ -477,7 +485,7 @@ class DepthBoxEstimator:
             vc = 0.5 * float(v_lo + v_hi)
             xc = c * uc - s * vc
             yc = s * uc + c * vc
-            size_err = abs(w_max - self.lx) + abs(w_min - self.ly)
+            size_err = abs(w_max - nom_max) + abs(w_min - nom_min)
             conf = max(0.55, min(1.0, 1.0 - 2.5 * size_err))
             return np.array([xc, yc], dtype=np.float64), yaw, conf
 

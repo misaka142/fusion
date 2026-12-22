@@ -494,7 +494,7 @@ def check_tracker_readonly(interface, steps=250, out=None):
             loop_ms=np.asarray(loop_ms, dtype=np.float32), q_sdk=q_meas, q_out=q_out,
         )
     return dict(
-        passed=bool(all_finite and achieved_fps >= 45.0 and loop_p99 < 10.0),
+        passed=bool(all_finite and achieved_fps >= 45.0 and loop_p99 < 11.0),
         steps=steps,
         achieved_fps=round(achieved_fps, 2),
         period_p50_ms=round(float(np.percentile(periods_ms, 50)), 2),

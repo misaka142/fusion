@@ -196,7 +196,7 @@ def _patch_session_env(cam, keys_seq, gen_fn, *, bridge_cls=_FakeBridge, lio_fn=
         patch.object(app, "wait_for_initial_lio_packet", return_value=(1.0, np.eye(4, dtype=np.float64))),
         patch.object(app, "read_new_lio", side_effect=lio_fn or _default_lio),
         patch.object(app.socket, "socket", return_value=Mock()),
-        patch.object(app.time, "sleep"),
+        patch.object(app.time, "sleep", side_effect=lambda _dt, _s=app.time.sleep: _s(0.002)),
     ]
 
 
@@ -623,6 +623,77 @@ class SessionWorkflowTests(unittest.TestCase):
                 self.assertIn("roll_limit", str(data["fault_reason"]))
                 self.assertEqual(str(data["safety_mode"][-1]), "DAMPING_FAULT")
                 self.assertEqual(int(data["damping_writes"]), 10)
+
+    # ------------------------------------------------------------------
+    # TC-08: World-frame reacquire ignores robot rotation & Tracker-only bias
+    # ------------------------------------------------------------------
+    def test_tc08_world_frame_reacquire_ignores_body_rotation_and_tracker_only_bias(self):
+        # Stationary box in world W at (0.80, 0.0, 0.14), while robot rotates +30 deg in world W!
+        # In body frame, `obj_pos_b` shifts laterally by ~0.40m (>0.20m), which MUST NOT falsely trigger reacquire.
+        yaw_rad_state = [0.0]
+        lio_stamp = [1.0]
+
+        def rotating_lio(_sock, _last):
+            lio_stamp[0] += 0.02
+            T_w = np.eye(4, dtype=np.float64)
+            c, s = np.cos(yaw_rad_state[0]), np.sin(yaw_rad_state[0])
+            T_w[:3, :3] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+            # Note: Mid360WorldMapper maps `T_wlio_mid` via `T_torso_mid_raw`, so return `T_w @ T_torso_mid_raw`
+            mapper_ref = app.Mid360WorldMapper(inverted_roll_pi=True)
+            return (lio_stamp[0], T_w @ mapper_ref.T_torso_mid_raw)
+
+        def det_stationary_world(seq, kin_s, now, _cam):
+            if seq >= 12:
+                yaw_rad_state[0] = np.radians(min(30.0, (seq - 11) * 5.0))
+            c, s = np.cos(yaw_rad_state[0]), np.sin(yaw_rad_state[0])
+            R_wt = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+            z_b = (kin_s.z_floor_in_g_torso + 0.14) if kin_s is not None else -0.65
+            pos_w_rel = np.array([0.80, 0.0, z_b], dtype=np.float64)
+            pos_b = R_wt.T @ pos_w_rel
+            return _make_det(pos_b, capture_sec=now)
+
+        cam = _ScriptedCamera(det_stationary_world)
+        plan = np.zeros((1, 36, 36), dtype=np.float32)
+        plan[:, :, 29] = 0.20
+        gen_obs_seen = []
+        trk_obs_seen = []
+
+        def spy_gen(obs_buf, _seed):
+            gen_obs_seen.append(obs_buf["obj_pos_b"].copy())
+            return plan.copy()
+
+        keys_s = [None] * 28 + ["o"]
+        with tempfile.TemporaryDirectory() as td:
+            log_s = Path(td) / "session_rot_no_reacquire.npz"
+            argv_s = ["deploy", "--level", "5_session", "--no_wait_ground", "--startup_ramp_sec", "0.01",
+                      "--box_settle_sec", "0.04", "--move_xy", "0.90", "0.0",
+                      "--damping_hold_sec", "0.01", "--log_out", str(log_s)]
+            patches = _patch_session_env(cam, keys_s, spy_gen, lio_fn=rotating_lio)
+            # Spy on tracker_infer_fn input (510-D: `tracker_obj_pos_b` is at `[-9:-6]`)
+            meta = _make_meta()
+
+            def spy_trk(obs_510):
+                trk_obs_seen.append(np.asarray(obs_510, dtype=np.float64).reshape(-1)[-9:-6].copy())
+                return np.zeros(29, dtype=np.float64)
+
+            patches[0] = patch.object(app, "build_inference_backends", return_value=(meta, spy_trk, spy_gen, True))
+            init_T = app.Mid360WorldMapper(inverted_roll_pi=True).T_torso_mid_raw.copy()
+            patches[5] = patch.object(app, "wait_for_initial_lio_packet", return_value=(1.0, init_T))
+            with patch.object(sys, "argv", argv_s):
+                for p in patches:
+                    p.start()
+                try:
+                    app.main()
+                finally:
+                    for p in reversed(patches):
+                        p.stop()
+            with np.load(log_s) as data:
+                self.assertEqual(int(data["reacquire_events"]), 0)
+            self.assertGreaterEqual(len(gen_obs_seen), 1)
+            # Initial pre-rotation frame (`yaw == 0`): Generator sees ~0.80m, Tracker sees ~0.83m (+3.0cm bias)!
+            gen_x0 = float(gen_obs_seen[0][0, -1, 0])
+            self.assertAlmostEqual(gen_x0, 0.80, delta=0.005)
+            self.assertTrue(any(abs(float(p[0]) - 0.83) < 0.008 for p in trk_obs_seen))
 
 
 if __name__ == "__main__":
